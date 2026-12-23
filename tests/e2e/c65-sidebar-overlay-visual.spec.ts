@@ -7696,6 +7696,92 @@ for (const side of SIDES) {
 }
 
 /**
+ * #1215 PR 3 (part of #799): a project's agent stays in its project. Real engine, both sides. The backend
+ * saves a target it did not show as `offered`; the reply here carries one, as a loaded chat does.
+ */
+const OFFER_NOTE_1215 = { note_id: 'note_j', note_title: 'Garden plan', project_id: 'proj_2', project_name: 'Personal Journal', folder_id: null, folder_name: '' };
+const OFFER_LONG_NAME_1215 = 'Quarterly planning for the whole crew and every follow up';
+
+/** The Website session, whose one reply was asked for the Journal's note. `name` renames the Journal. */
+async function startOffer1215(page: Pg, side: Side925, offered: Record<string, unknown>, opts: { chatWidth?: number; name?: string } = {}) {
+  if (opts.chatWidth !== undefined) await page.addInitScript((w) => localStorage.setItem('pane-chat-width', String(w)), opts.chatWidth);
+  await startPlaces1215(page, side);
+  await page.evaluate(async ({ offered, name }) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      const answer = await inner(cmd, args);
+      if (cmd === 'load_chat_messages' && args.sessionId === 'website') {
+        return answer.map((m: any) => ({ ...m, tool_calls: JSON.stringify([{ id: 'c1', name: 'navigate', params: {}, offered }]) }));
+      }
+      if (cmd === 'get_note_ref') return { title: 'Garden plan', project_id: 'proj_2', folder_id: null, note_type: null, deleted_at: null };
+      if (cmd === 'list_categories') return [{ category: 'Work', color: '#3366cc' }, { category: 'Personal', color: '#f08a2e' }];
+      if (cmd === 'get_projects' && name) return answer.map((p: any) => (p.id === 'proj_2' ? { ...p, name } : p));
+      return answer;
+    };
+    if (name) {
+      const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+      (await load('/src/lib/stores/app.ts')).projects.update((all: any[]) => all.map((p) => (p.id === 'proj_2' ? { ...p, name } : p)));
+    }
+  }, { offered, name: opts.name });
+  await clickInMenu1215(page, 'Website Redesign');
+  await expect(page.locator('button.history-chip')).toHaveCount(1);
+  await settleDeskMotion(page);
+}
+
+for (const side of SIDES) {
+  test(`#1215 asked for another project: the Desk does not move, the button does (chat ${side})`, async ({ page }) => {
+    await startOffer1215(page, side, OFFER_NOTE_1215);
+    const button = page.getByRole('button', { name: 'Open Personal Journal', exact: true });
+    await expect(button).toBeVisible();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Website Redesign', session: 'Launch plan', said: ['Said in Website'], desk: 'Website Redesign', board: true });
+    await button.click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: false });
+    await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
+  });
+
+  test(`#1215 "Go to Home" under a reply moves the chat and clears the Desk (chat ${side})`, async ({ page }) => {
+    await startOffer1215(page, side, { view: 'home' });
+    await page.getByRole('button', { name: 'Go to Home', exact: true }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: null, board: false });
+  });
+
+  for (const [what, name] of [['a long name is cut', OFFER_LONG_NAME_1215], ['a usual name is whole', 'Personal Journal']]) {
+    test(`#1215 the button in a 280 chat: ${what}, and the dot and the arrow are inside it (chat ${side})`, async ({ page }) => {
+      await startOffer1215(page, side, OFFER_NOTE_1215, { chatWidth: 280, name });
+      const box = await page.locator('button.history-chip').evaluate((chip) => {
+        const r = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, width: b.width, height: b.height }; };
+        const label = chip.querySelector('.history-chip__label')!;
+        const column = r(document.querySelector('.app > .chat-panel')!);
+        // The label's own text, against the most room the chip can give it here.
+        const text = document.createRange();
+        text.selectNodeContents(label);
+        const room = r(chip.closest('.message')!).width - (r(chip).width - r(label).width);
+        return {
+          chip: r(chip), label: r(label), dot: r(chip.querySelector('.history-chip__dot')!), arrow: r(chip.querySelector('.history-chip__arrow')!),
+          column, cut: label.scrollWidth > label.clientWidth, title: label.getAttribute('title'), text: text.getBoundingClientRect().width, room,
+        };
+      });
+      const said = JSON.stringify(box);
+      expect(box.column.width, said).toBeCloseTo(280, 0);
+      expect(box.chip.left, said).toBeGreaterThanOrEqual(box.column.left - EPS925);
+      expect(box.chip.right, said).toBeLessThanOrEqual(box.column.right + EPS925);
+      expect(box.chip.height, `one line: ${said}`).toBeCloseTo(44, 0);
+      expect(box.dot.left, said).toBeGreaterThan(box.chip.left);
+      expect(box.dot.width, said).toBeCloseTo(8, 0);
+      expect(box.label.left, said).toBeGreaterThan(box.dot.right);
+      expect(box.arrow.left, said).toBeGreaterThan(box.label.right);
+      expect(box.arrow.right, said).toBeLessThan(box.chip.right);
+      const long = name === OFFER_LONG_NAME_1215;
+      expect(box.cut, said).toBe(long);
+      expect(box.title, said).toBe(long ? `Open ${name}` : null);
+      if (long) expect(box.label.width, `room to read: ${said}`).toBeGreaterThanOrEqual(120);
+      else expect(box.room - box.text, `spare for a wider engine's text: ${said}`).toBeGreaterThanOrEqual(10);
+    });
+  }
+}
+
+/**
  * #1222 (part of #799, spec home-views §42.3): Back on the Desk, and Trash's small text. Real engine, each chat side.
  * The words' room is measured, so a wider font moves where they are cut, never whether they fit.
  */

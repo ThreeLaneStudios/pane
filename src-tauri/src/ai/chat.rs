@@ -2265,9 +2265,157 @@ fn stamp_opened_call(calls: &mut [serde_json::Value], index: usize, action: &ser
     }
 }
 
+/// #1215 rule 4 (spec home-views §42.7): the one check between a tool's target and the Desk. The reply's
+/// view is an `Option<PlacedView>`, and only `PlacedView::check` can make one, so a tool added later cannot
+/// skip it.
+mod placed_view {
+    use rusqlite::OptionalExtension;
+
+    /// A view the open session may show. The field is private on purpose.
+    #[derive(Clone, Debug, serde::Serialize)]
+    pub(super) struct PlacedView(serde_json::Value);
+
+    impl std::ops::Deref for PlacedView {
+        type Target = serde_json::Value;
+        fn deref(&self) -> &serde_json::Value {
+            &self.0
+        }
+    }
+
+    /// A target outside the session's project: what the agent is told, the line in "Tools used", and the
+    /// target the button under the reply opens (saved on the call as `offered`).
+    pub(super) struct NotShown {
+        pub(super) reply: String,
+        pub(super) log: String,
+        pub(super) offered: serde_json::Value,
+    }
+
+    /// The project the session is kept in, from the same `projectId` the write limit reads. None for Home,
+    /// for the onboarding and create-agent chats, and for a background job, whose view tools do nothing.
+    pub(super) fn session_place(
+        conn: &rusqlite::Connection,
+        context: &Option<serde_json::Value>,
+        is_job: bool,
+    ) -> Option<String> {
+        if is_job || crate::ai::tools::is_workshop_session(conn, context) {
+            return None;
+        }
+        let id = context.as_ref()?.get("projectId")?.as_str()?.trim();
+        let id = crate::ai::tools::normalize_home_sentinel(id)?;
+        Some(crate::ai::tools::resolve_project_id(conn, id).unwrap_or_else(|_| id.to_string()))
+    }
+
+    /// The project (id, name) an item's `project_id` belongs to: itself, or the top of its folders. None for
+    /// an id Pane does not have, and for Pane's own system project, which counts as no project.
+    fn owner(conn: &rusqlite::Connection, id: &str) -> Option<(String, String)> {
+        conn.query_row(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT ?1 UNION SELECT p.parent_id FROM projects p JOIN up ON p.id = up.id WHERE p.parent_id IS NOT NULL
+             )
+             SELECT p.id, p.name FROM projects p JOIN up ON p.id = up.id
+             WHERE COALESCE(p.parent_id, '') = '' AND COALESCE(p.is_system, 0) = 0",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap_or_else(|e| {
+            eprintln!("[AI-STREAM] Could not read the project of a view: {}", e);
+            None
+        })
+    }
+
+    fn name_of(conn: &rusqlite::Connection, id: &str) -> String {
+        conn.query_row("SELECT name FROM projects WHERE id = ?1", [id], |row| row.get(0)).unwrap_or_else(|_| id.to_string())
+    }
+
+    impl PlacedView {
+        /// `place` is the session's project (`session_place`). Without one, everything may be shown.
+        pub(super) fn check(
+            conn: &rusqlite::Connection,
+            place: Option<&str>,
+            target: serde_json::Value,
+        ) -> Result<PlacedView, NotShown> {
+            match place.and_then(|place| refusal(conn, place, &target)) {
+                Some(not_shown) => {
+                    eprintln!("[AI-STREAM] {}", not_shown.log);
+                    Err(not_shown)
+                }
+                None => Ok(PlacedView(target)),
+            }
+        }
+    }
+
+    /// Why a session of `place` does not show `target`, or None when it may: its own project's item, a page
+    /// with no project, or a note with none.
+    fn refusal(conn: &rusqlite::Connection, place: &str, target: &serde_json::Value) -> Option<NotShown> {
+        let text = |v: &serde_json::Value, key: &str| {
+            v.get(key).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_string)
+        };
+        let view = text(target, "view");
+        let mut offered = target.clone();
+        if view.as_deref() == Some("home") {
+            return Some(NotShown {
+                reply: format!(
+                    "Not shown: Home is outside the project \"{}\", which this session belongs to. The Desk was left as it is. Pane is showing a \"Go to Home\" button under your reply; tell the user to press it to go there.",
+                    name_of(conn, place)
+                ),
+                log: "⚠️ Not shown: Home is outside this project".to_string(),
+                offered,
+            });
+        }
+        let raw = text(target, "project_id")?;
+        let (id, name) = owner(conn, &raw)?;
+        if id == place {
+            return None;
+        }
+
+        // The button opens the project itself, so a folder named by its own id is that project's tab.
+        if view.as_deref() == Some("kanban") && raw != id {
+            offered["folder_id"] = serde_json::json!(raw);
+        }
+        offered["project_id"] = serde_json::json!(id);
+        offered["project_name"] = serde_json::json!(name);
+        let item = if offered.get("note_id").is_some() {
+            text(&offered, "note_title").unwrap_or_else(|| "Untitled".to_string())
+        } else if view.as_deref() == Some("project_config") {
+            format!("{} › Project settings", name)
+        } else if let Some(folder) = text(&offered, "folder_id") {
+            format!("{} › {}", name, name_of(conn, &folder))
+        } else {
+            format!("{} board", name)
+        };
+        Some(NotShown {
+            reply: format!(
+                "Not shown: \"{}\" is in the project \"{}\", and this session belongs to \"{}\". The Desk was left as it is. Pane is showing an \"Open {}\" button under your reply; tell the user to press it to go there. You can still read that project here.",
+                item,
+                name,
+                name_of(conn, place),
+                name
+            ),
+            log: format!("⚠️ Not shown: {} is in {}", item, name),
+            offered,
+        })
+    }
+}
+use placed_view::{session_place, PlacedView};
+
+/// #1215 (spec home-views §42.14): puts `offered`, the target of the button under the reply, on the saved
+/// call at `index`. A call that was not shown has no `opened`, so a call never has both. Only the saved
+/// calls are touched, never what a provider is sent.
+fn stamp_offered_call(calls: &mut [serde_json::Value], index: usize, offered: serde_json::Value) {
+    match calls.get_mut(index).and_then(|c| c.as_object_mut()) {
+        Some(fields) => {
+            fields.insert("offered".to_string(), offered);
+        }
+        None => eprintln!("[AI-STREAM] No saved call at {} to hold the offered view", index),
+    }
+}
+
 /// Finds the note a `navigate` call names: a UUID (dashed or plain hex), an
 /// exact title, or a title that contains the text. An empty name names no note.
-fn find_note_for_navigate(conn: &rusqlite::Connection, note_id_param: &str) -> Option<String> {
+/// A title is looked for in `place`, the session's own project, first, and then
+/// everywhere (#1215): another project's note of the same name is not taken for it.
+fn find_note_for_navigate(conn: &rusqlite::Connection, note_id_param: &str, place: Option<&str>) -> Option<String> {
     if note_id_param.trim().is_empty() {
         return None;
     }
@@ -2282,20 +2430,44 @@ fn find_note_for_navigate(conn: &rusqlite::Connection, note_id_param: &str) -> O
             )
             .ok();
     }
-    match conn.query_row(
-        "SELECT id FROM notes WHERE lower(title) = lower(?1) AND deleted_at IS NULL",
-        rusqlite::params![note_id_param],
-        |row| row.get::<_, String>(0),
-    ) {
-        Ok(id) => Some(id),
-        Err(_) => conn
-            .query_row(
-                "SELECT id FROM notes WHERE title LIKE ?1 AND deleted_at IS NULL",
-                rusqlite::params![format!("%{}%", note_id_param)],
-                |row| row.get::<_, String>(0),
-            )
-            .ok(),
-    }
+    let like = format!("%{}%", note_id_param);
+    let find = |title: &str, text: &str, project: Option<&str>| {
+        conn.query_row(
+            &format!("SELECT id FROM notes WHERE {} AND deleted_at IS NULL AND (?2 IS NULL OR project_id = ?2)", title),
+            rusqlite::params![text, project],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    };
+    let by_title = |project: Option<&str>| {
+        find("lower(title) = lower(?1)", note_id_param, project).or_else(|| find("title LIKE ?1", &like, project))
+    };
+    place.and_then(|own| by_title(Some(own))).or_else(|| by_title(None))
+}
+
+/// The action that opens a note, with its project and folder. `None` when it cannot be read.
+fn note_navigate_action(conn: &rusqlite::Connection, note_id: &str) -> Option<serde_json::Value> {
+    conn.query_row(
+        "SELECT n.id, n.title, COALESCE(n.project_id, '') as project_id, n.folder_id,
+                COALESCE(p.name, '') as project_name,
+                COALESCE(f.name, '') as folder_name
+         FROM notes n
+         LEFT JOIN projects p ON p.id = n.project_id
+         LEFT JOIN projects f ON f.id = n.folder_id
+         WHERE n.id = ?1",
+        rusqlite::params![note_id],
+        |row| {
+            Ok(serde_json::json!({
+                "note_id": row.get::<_, String>(0)?,
+                "note_title": row.get::<_, String>(1)?,
+                "project_id": row.get::<_, String>(2)?,
+                "folder_id": row.get::<_, Option<String>>(3)?,
+                "project_name": row.get::<_, String>(4)?,
+                "folder_name": row.get::<_, String>(5)?,
+            }))
+        },
+    )
+    .ok()
 }
 
 /// What a `navigate` call asks to open, resolved against the database: a note
@@ -2303,9 +2475,10 @@ fn find_note_for_navigate(conn: &rusqlite::Connection, note_id_param: &str) -> O
 fn resolve_navigate_target(
     conn: &rusqlite::Connection,
     params: &serde_json::Value,
+    place: Option<&str>,
 ) -> Option<(Option<String>, Option<String>, String)> {
     let note_param = params.get("note_id").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(note_id) = find_note_for_navigate(conn, note_param) {
+    if let Some(note_id) = find_note_for_navigate(conn, note_param, place) {
         let title = conn
             .query_row("SELECT title FROM notes WHERE id = ?1", rusqlite::params![note_id], |row| row.get::<_, String>(0))
             .unwrap_or_default();
@@ -11515,7 +11688,9 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
 
         // §22C.12.4 — Reconnect tracking for chat/SSE path (#945)
         let mut reconnect_count: u8 = 0;
-        let mut navigate_action: Option<serde_json::Value> = None;
+        let mut navigate_action: Option<PlacedView> = None;
+        // #1215 rule 4: the project this session's views are kept to, if any. Read when a tool needs it.
+        let place_of = |conn: &rusqlite::Connection| session_place(conn, &context_clone, tool_policy.proactive);
         let mut full_messages = full_messages; // Make mutable for loop
 
         // Accumulate tool calls and results across ALL iterations
@@ -12449,6 +12624,8 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // positional logging doesn't require re-adding it.
                     // #924: the call of this batch whose view is the pending one.
                     let mut opened_at: Option<usize> = None;
+                    // #1215: the calls of this batch whose target was not shown, with what the button opens.
+                    let mut offers: Vec<(usize, serde_json::Value)> = Vec::new();
 
                     for (tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
                         eprintln!(
@@ -13057,20 +13234,35 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         // about what happened: a rejected view or a
                                         // refused folder never "shows", so never
                                         // claim it did, and set no navigation.
-                                        let decision = {
+                                        let (decision, checked) = {
                                             let conn_guard = db_clone.0.lock().unwrap();
-                                            decide_show_view(
+                                            let place = place_of(&conn_guard);
+                                            let mut decision = decide_show_view(
                                                 &conn_guard,
                                                 view_param,
                                                 tool_call.params.get("folder_id"),
                                                 &resolved_pid,
-                                            )
+                                            );
+                                            let target = decision.action.take();
+                                            let checked = target
+                                                .map(|t| PlacedView::check(&conn_guard, place.as_deref(), t))
+                                                .transpose();
+                                            (decision, checked)
+                                        };
+                                        let view = match checked {
+                                            Ok(view) => view,
+                                            Err(not_shown) => {
+                                                offers.push((tool_call_idx, not_shown.offered));
+                                                tool_results_log.push(not_shown.log);
+                                                tool_results_for_provider.push(not_shown.reply);
+                                                continue;
+                                            }
                                         };
                                         // #1137: every call leaves one line in
                                         // "Tools used" and one result for the model.
                                         // One view opens per reply: the first wins,
                                         // and the same target again is "already opening".
-                                        match (&navigate_action, &decision.action) {
+                                        match (&navigate_action, &view) {
                                             (Some(pending), Some(target)) => {
                                                 let reply = show_view_pending_reply(pending, target, &decision.reply);
                                                 let kept = reply.starts_with("Already opening");
@@ -13087,13 +13279,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                                 tool_results_for_provider.push(ONE_VIEW_REFUSED_REPLY.to_string());
                                             }
                                             (None, _) => {
-                                                if decision.action.is_none() {
+                                                if view.is_none() {
                                                     eprintln!("[AI-STREAM] show_view: refused: {}", decision.reply);
                                                 }
                                                 tool_results_log.push(decision.log);
                                                 tool_results_for_provider.push(decision.reply);
-                                                if decision.action.is_some() {
-                                                    navigate_action = decision.action;
+                                                if view.is_some() {
+                                                    navigate_action = view;
                                                     opened_at = Some(tool_call_idx);
                                                 }
                                             }
@@ -13108,11 +13300,25 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         // reads nothing from the page. One result and one log line
                         // per call. One view opens per reply: the first wins.
                         if tool_call.name == "show_due_today" {
-                            let decision = {
+                            let (decision, checked) = {
                                 let conn_guard = db_clone.0.lock().unwrap();
-                                decide_due_today(&conn_guard, tool_call.params.get("date"), chrono::Local::now().date_naive())
+                                let place = place_of(&conn_guard);
+                                let mut decision =
+                                    decide_due_today(&conn_guard, tool_call.params.get("date"), chrono::Local::now().date_naive());
+                                let target = decision.action.take();
+                                let checked = target.map(|t| PlacedView::check(&conn_guard, place.as_deref(), t)).transpose();
+                                (decision, checked)
                             };
-                            match (&navigate_action, &decision.action) {
+                            let view = match checked {
+                                Ok(view) => view,
+                                Err(not_shown) => {
+                                    offers.push((tool_call_idx, not_shown.offered));
+                                    tool_results_log.push(not_shown.log);
+                                    tool_results_for_provider.push(not_shown.reply);
+                                    continue;
+                                }
+                            };
+                            match (&navigate_action, &view) {
                                 (Some(pending), Some(target)) => {
                                     let reply = due_today_pending_reply(pending, target);
                                     tool_results_log.push(if reply.starts_with("Already opening") {
@@ -13128,13 +13334,13 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     tool_results_for_provider.push(ONE_VIEW_REFUSED_REPLY.to_string());
                                 }
                                 (None, _) => {
-                                    if decision.action.is_none() {
+                                    if view.is_none() {
                                         eprintln!("[AI-STREAM] show_due_today: refused: {}", decision.reply);
                                     }
                                     tool_results_log.push(decision.log);
                                     tool_results_for_provider.push(decision.reply);
-                                    if decision.action.is_some() {
-                                        navigate_action = decision.action;
+                                    if view.is_some() {
+                                        navigate_action = view;
                                         opened_at = Some(tool_call_idx);
                                     }
                                 }
@@ -13164,9 +13370,24 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             // screen (#909, #1093): no `pane-navigate` emit.
                             // #921: when a view is already pending, the result and the
                             // log are the refusal (or "already opening"), never "Navigated".
-                            let (sets, reply, log) = decide_page_tool(navigate_action.as_ref(), view, label);
+                            // #1215: Home is a place, so a project's session is not taken there.
+                            let checked = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                let place = place_of(&conn_guard);
+                                PlacedView::check(&conn_guard, place.as_deref(), serde_json::json!({ "view": view }))
+                            };
+                            let target = match checked {
+                                Ok(view) => view,
+                                Err(not_shown) => {
+                                    offers.push((tool_call_idx, not_shown.offered));
+                                    tool_results_log.push(not_shown.log);
+                                    tool_results_for_provider.push(not_shown.reply);
+                                    continue;
+                                }
+                            };
+                            let (sets, reply, log) = decide_page_tool(navigate_action.as_deref(), view, label);
                             if sets {
-                                navigate_action = Some(serde_json::json!({ "view": view }));
+                                navigate_action = Some(target);
                                 opened_at = Some(tool_call_idx);
                             }
                             tool_results_log.push(log);
@@ -13202,18 +13423,39 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                 tool_results_for_provider.push(refusal);
                                 continue;
                             }
+                            // What the call names, and whether this session may show it (#1215).
+                            let note_id_param =
+                                tool_call.params.get("note_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let (target, checked) = {
+                                let conn_guard = db_clone.0.lock().unwrap();
+                                let place = place_of(&conn_guard);
+                                let target = resolve_navigate_target(&conn_guard, &tool_call.params, place.as_deref());
+                                let action = target.as_ref().and_then(|(note_id, project_id, label)| match (note_id, project_id) {
+                                    (Some(note), _) => note_navigate_action(&conn_guard, note),
+                                    (None, Some(project)) => Some(build_bare_project_navigate_action(project, label)),
+                                    (None, None) => None,
+                                });
+                                let checked =
+                                    action.map(|a| PlacedView::check(&conn_guard, place.as_deref(), a)).transpose();
+                                (target, checked)
+                            };
+                            let view = match checked {
+                                Ok(view) => view,
+                                Err(not_shown) => {
+                                    offers.push((tool_call_idx, not_shown.offered));
+                                    tool_results_log.push(not_shown.log);
+                                    tool_results_for_provider.push(not_shown.reply);
+                                    continue;
+                                }
+                            };
                             // #1088: a view is already pending in this reply
                             // (for instance create_note opened its note). Answer
                             // truthfully instead of the false "could not
                             // resolve" fallback.
-                            if let Some(pending) = navigate_action.clone() {
-                                let target = {
-                                    let conn_guard = db_clone.0.lock().unwrap();
-                                    resolve_navigate_target(&conn_guard, &tool_call.params)
-                                };
+                            if let Some(pending) = navigate_action.as_deref() {
                                 if let Some((note_id, project_id, label)) = target {
                                     let reply = navigate_pending_reply(
-                                        &pending,
+                                        pending,
                                         note_id.as_deref(),
                                         project_id.as_deref(),
                                         &label,
@@ -13225,101 +13467,40 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     });
                                     tool_results_for_provider.push(reply);
                                 }
-                            }
-                            if navigate_action.is_none() {
-                                // Resolve note navigation with full context
-                                let conn_guard = db_clone.0.lock().unwrap();
-                                let note_id_param = tool_call
-                                    .params
-                                    .get("note_id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-
-                                let note_uuid = find_note_for_navigate(&conn_guard, note_id_param);
-
-                                if let Some(uuid) = note_uuid {
-                                    // Get full note context
-                                    let nav_context = conn_guard.query_row(
-                                    "SELECT n.id, n.title, COALESCE(n.project_id, '') as project_id, n.folder_id,
-                                            COALESCE(p.name, '') as project_name,
-                                            COALESCE(f.name, '') as folder_name
-                                     FROM notes n
-                                     LEFT JOIN projects p ON p.id = n.project_id
-                                     LEFT JOIN projects f ON f.id = n.folder_id
-                                     WHERE n.id = ?1",
-                                    rusqlite::params![uuid],
-                                    |row| Ok(serde_json::json!({
-                                        "note_id": row.get::<_, String>(0)?,
-                                        "note_title": row.get::<_, String>(1)?,
-                                        "project_id": row.get::<_, String>(2)?,
-                                        "folder_id": row.get::<_, Option<String>>(3)?,
-                                        "project_name": row.get::<_, String>(4)?,
-                                        "folder_name": row.get::<_, String>(5)?,
-                                    })),
-                                );
-
-                                    if let Ok(ctx) = nav_context {
-                                        navigate_action = Some(ctx);
-                                        opened_at = Some(tool_call_idx);
-                                        let title = navigate_action
-                                            .as_ref()
-                                            .and_then(|n| n.get("note_title"))
-                                            .and_then(|t| t.as_str())
-                                            .unwrap_or("note");
-                                        tool_results_log.push(format!("✅ Opening '{}'", title));
-                                        tool_results_for_provider
-                                            .push(format!("Opening '{}'", title));
-                                        eprintln!(
-                                            "[AI-STREAM] Navigate action set: {:?}",
-                                            navigate_action
-                                        );
-                                    }
-                                } else if !note_id_param.is_empty() {
+                            } else {
+                                let names_note = matches!(&target, Some((Some(_), _, _)));
+                                if !names_note && !note_id_param.is_empty() {
                                     tool_results_log
                                         .push(format!("❌ Note '{}' not found", note_id_param));
                                     tool_results_for_provider
                                         .push(format!("Error: Note '{}' not found", note_id_param));
                                 }
-                            }
-
-                            // Handle project navigation (project_id without note_id) —
-                            // #3036 PR2: this is `navigate`'s ONLY remaining
-                            // project-scoped branch. The old third branch
-                            // ("Handle view navigation") read a `view` param
-                            // that no longer exists in this tool's schema
-                            // (removed — `show_view` owns screen-switching,
-                            // see tools.rs) and is deleted, not repaired.
-                            // This branch's own emitted view name is the
-                            // actual bug fix: it was the stale, removed
-                            // `"folder_detail"` (dead since frontend v10.13.0),
-                            // which `ChatSidebar.svelte`'s
-                            // `handleNavigateFromStream` could never match —
-                            // silently dropping EVERY bare project
-                            // navigation. Since #909 it emits the project's board
-                            // (`"kanban"`) via `build_bare_project_navigate_action`.
-                            if navigate_action.is_none() {
-                                if let Some(pid_raw) =
-                                    tool_call.params.get("project_id").and_then(|v| v.as_str())
-                                {
-                                    let conn_guard = db_clone.0.lock().unwrap();
-                                    if let Ok(pid) = resolve_project_id(&conn_guard, pid_raw) {
-                                        let project_name = conn_guard
-                                            .query_row(
-                                                "SELECT name FROM projects WHERE id = ?1",
-                                                rusqlite::params![pid],
-                                                |row| row.get::<_, String>(0),
-                                            )
-                                            .unwrap_or_default();
-                                        navigate_action = Some(build_bare_project_navigate_action(
-                                            &pid,
-                                            &project_name,
-                                        ));
-                                        opened_at = Some(tool_call_idx);
-                                        tool_results_log
-                                            .push(format!("✅ Navigating to {}", project_name));
-                                        tool_results_for_provider
-                                            .push(format!("Navigating to {}", project_name));
-                                    }
+                                // Handle project navigation (project_id without note_id) —
+                                // #3036 PR2: this is `navigate`'s ONLY remaining
+                                // project-scoped branch. The old third branch
+                                // ("Handle view navigation") read a `view` param
+                                // that no longer exists in this tool's schema
+                                // (removed — `show_view` owns screen-switching,
+                                // see tools.rs) and is deleted, not repaired.
+                                // This branch's own emitted view name is the
+                                // actual bug fix: it was the stale, removed
+                                // `"folder_detail"` (dead since frontend v10.13.0),
+                                // which `ChatSidebar.svelte`'s
+                                // `handleNavigateFromStream` could never match —
+                                // silently dropping EVERY bare project
+                                // navigation. Since #909 it emits the project's board
+                                // (`"kanban"`) via `build_bare_project_navigate_action`.
+                                if let (Some(view), Some((_, _, label))) = (view, target) {
+                                    let line = if names_note {
+                                        format!("Opening '{}'", label)
+                                    } else {
+                                        format!("Navigating to {}", label)
+                                    };
+                                    eprintln!("[AI-STREAM] Navigate action set: {:?}", view);
+                                    navigate_action = Some(view);
+                                    opened_at = Some(tool_call_idx);
+                                    tool_results_log.push(format!("✅ {}", line));
+                                    tool_results_for_provider.push(line);
                                 }
                             }
                             // PR 3 (#2874 item 60) navigate fix — unconditional fallback.
@@ -13547,8 +13728,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         if let Some(action) =
                                             created_item_navigate_action(&conn_guard2, &tool_call.name, &msg)
                                         {
-                                            navigate_action = Some(action);
-                                            opened_at = Some(tool_call_idx);
+                                            // The write limit has refused another project already, so this always passes.
+                                            match PlacedView::check(&conn_guard2, place_of(&conn_guard2).as_deref(), action) {
+                                                Ok(view) => {
+                                                    navigate_action = Some(view);
+                                                    opened_at = Some(tool_call_idx);
+                                                }
+                                                Err(not_shown) => offers.push((tool_call_idx, not_shown.offered)),
+                                            }
                                         }
                                     }
                                     // #2972 stage 1 (§34.7): unconditional, entity-identified
@@ -13635,8 +13822,14 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     if let Some(action) =
                                         created_item_navigate_action(&conn_guard2, &tool_call.name, &msg)
                                     {
-                                        navigate_action = Some(action);
-                                        opened_at = Some(tool_call_idx);
+                                        // The write limit has refused another project already, so this always passes.
+                                        match PlacedView::check(&conn_guard2, place_of(&conn_guard2).as_deref(), action) {
+                                            Ok(view) => {
+                                                navigate_action = Some(view);
+                                                opened_at = Some(tool_call_idx);
+                                            }
+                                            Err(not_shown) => offers.push((tool_call_idx, not_shown.offered)),
+                                        }
                                     }
                                 }
                                 // For read_project_memory: compose a conversational response if model didn't
@@ -13738,6 +13931,9 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                     // #924: the saved call whose view the done event carries.
                     if let (Some(index), Some(action)) = (opened_at, &navigate_action) {
                         stamp_opened_call(&mut all_tool_calls, batch_start + index, action);
+                    }
+                    for (index, offered) in offers {
+                        stamp_offered_call(&mut all_tool_calls, batch_start + index, offered);
                     }
                     all_tool_results.extend(tool_results_log.clone());
                     // #3161 PR 1 — the one extend site, same shape as
@@ -26031,7 +26227,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "4f8db146c53366a50c6e415a08644796684b0260369dfa39c0330a7f35e7e496",
+            "5f8874246db36f159af52374ef2f4e0fc7018af5af750d74155767d2cc1aefb9",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -28539,5 +28735,292 @@ mod tests_927_jobs {
         let out = run(vec![calls_body(&[("navigate_trash", "{}"), ("navigate_jobs", "{}")])], None, &f.db).await;
         assert_eq!(out.navigates, vec![serde_json::json!({ "view": "trash" })]);
         assert!(out.last_request.contains("Only one view opens per reply"), "{}", out.last_request);
+    }
+}
+
+/// #1215 rule 4 (part of #799, spec home-views §42.7): a project's session shows its own project's things
+/// and the pages with no project. Asked for anything else, nothing opens, the agent is told why, and the
+/// call is saved with `offered`, the target the button under the reply opens. Home shows anything.
+#[cfg(test)]
+mod tests_1215_place {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as, seed_project, tool_msgs, Fixture, Out};
+    use super::*;
+    use serial_test::serial;
+
+    /// Alpha (p-1) is the session's project. Beta (p-2) is the other one. Both have a folder tab and a note.
+    fn seeded() -> Fixture {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let conn = f.db.0.lock().unwrap();
+        for (id, name, parent) in [("f-1", "Drafts", "p-1"), ("f-2", "Design", "p-2")] {
+            conn.execute(
+                "INSERT INTO projects (id, name, description, parent_id, is_system) VALUES (?1, ?2, '', ?3, 0)",
+                rusqlite::params![id, name, parent],
+            )
+            .unwrap();
+        }
+        // Beta's rows go in first, so a search that takes the first match finds Beta's.
+        for (id, title, project) in [
+            ("n-2", "Beta plan", "p-2"),
+            ("n-2p", "Plan", "p-2"),
+            ("n-1", "Alpha plan", "p-1"),
+            ("n-1p", "Plan", "p-1"),
+            ("n-0", "Loose note", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES (?1, ?2, '', ?3, '', 'cabinet', datetime('now'))",
+                rusqlite::params![id, title, project],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        f
+    }
+
+    fn in_alpha() -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "projectId": "p-1" }))
+    }
+
+    /// The whole text the agent is told for `item`, which is in Beta.
+    fn told(item: &str) -> String {
+        format!(
+            "Not shown: \"{}\" is in the project \"Beta\", and this session belongs to \"Alpha\". The Desk was left as it is. Pane is showing an \"Open Beta\" button under your reply; tell the user to press it to go there. You can still read that project here.",
+            item
+        )
+    }
+
+    const HOME_TOLD: &str = "Not shown: Home is outside the project \"Alpha\", which this session belongs to. The Desk was left as it is. Pane is showing a \"Go to Home\" button under your reply; tell the user to press it to go there.";
+
+    /// Nothing was streamed, and no call says it opened anything.
+    fn assert_nothing_opened(out: &Out, what: &str) {
+        assert_eq!(out.navigates, Vec::<serde_json::Value>::new(), "{}: no view is streamed", what);
+        assert!(out.done_tool_calls.iter().all(|c| c.get("opened").is_none()), "{}: {:?}", what, out.done_tool_calls);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_project_session_cannot_show_another_projects_item_1215() {
+        let board = serde_json::json!({ "view": "kanban", "project_id": "p-2", "project_name": "Beta" });
+        let tab = serde_json::json!({ "view": "kanban", "project_id": "p-2", "project_name": "Beta", "folder_id": "f-2" });
+        let cases: Vec<(&str, &str, &str, serde_json::Value)> = vec![
+            ("show_view", r#"{"project_id":"Beta"}"#, "Beta board", board.clone()),
+            ("show_view", r#"{"project_id":"p-2","folder_id":"Design"}"#, "Beta › Design", tab.clone()),
+            (
+                "show_view",
+                r#"{"view":"project_config","project_id":"Beta"}"#,
+                "Beta › Project settings",
+                serde_json::json!({ "view": "project_config", "project_id": "p-2", "project_name": "Beta" }),
+            ),
+            (
+                "navigate",
+                r#"{"note_id":"Beta plan"}"#,
+                "Beta plan",
+                serde_json::json!({
+                    "note_id": "n-2", "note_title": "Beta plan", "project_id": "p-2", "project_name": "Beta",
+                    "folder_id": null, "folder_name": "",
+                }),
+            ),
+            ("navigate", r#"{"project_id":"Beta"}"#, "Beta board", board),
+            // A folder's own id counts as its project's.
+            ("navigate", r#"{"project_id":"f-2"}"#, "Beta › Design", tab),
+        ];
+        for (name, args, item, offered) in cases {
+            let what = format!("{} {}", name, args);
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], in_alpha(), &f.db).await;
+            assert_nothing_opened(&out, &what);
+            assert_eq!(tool_msgs(&out.requests[1]), vec![told(item)], "{}", what);
+            assert_eq!(out.done_results, vec![format!("⚠️ Not shown: {} is in Beta", item)], "{}", what);
+            assert_eq!(out.done_tool_calls.len(), 1, "{}", what);
+            assert_eq!(out.done_tool_calls[0]["offered"], offered, "{}", what);
+        }
+    }
+
+    /// Question 4: only the user moves between places, so Home is offered too.
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_project_session_asked_to_go_home_offers_it_1215() {
+        let f = seeded();
+        let out = run(vec![calls_body(&[("navigate_home", "{}")])], in_alpha(), &f.db).await;
+        assert_nothing_opened(&out, "navigate_home");
+        assert_eq!(tool_msgs(&out.requests[1]), vec![HOME_TOLD.to_string()]);
+        assert_eq!(out.done_results, vec!["⚠️ Not shown: Home is outside this project".to_string()]);
+        assert_eq!(out.done_tool_calls[0]["offered"], serde_json::json!({ "view": "home" }));
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_home_session_shows_any_project_1215() {
+        // Home sends no project. The sentinel means Home too.
+        for context in [None, Some(serde_json::json!({ "deskProjectId": "p-1" })), Some(serde_json::json!({ "projectId": "workspace" }))] {
+            for (name, args) in [
+                ("show_view", r#"{"project_id":"Beta"}"#),
+                ("show_view", r#"{"project_id":"Beta","folder_id":"Design"}"#),
+                ("show_view", r#"{"view":"project_config","project_id":"Beta"}"#),
+                ("navigate", r#"{"note_id":"Beta plan"}"#),
+                ("navigate", r#"{"project_id":"Beta"}"#),
+                ("navigate_home", "{}"),
+            ] {
+                let f = seeded();
+                let out = run(vec![calls_body(&[(name, args)])], context.clone(), &f.db).await;
+                assert_eq!(out.navigates.len(), 1, "{:?} {} {}: {:?}", context, name, args, out.done_results);
+                assert_eq!(out.done_tool_calls[0]["opened"], out.navigates[0], "{} {}", name, args);
+                assert!(out.done_tool_calls[0].get("offered").is_none(), "{} {}", name, args);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_project_session_shows_its_own_items_and_the_pages_1215() {
+        for (name, args) in [
+            ("show_view", "{}"),
+            ("show_view", r#"{"project_id":"Alpha"}"#),
+            ("show_view", r#"{"folder_id":"Drafts"}"#),
+            ("show_view", r#"{"view":"project_config"}"#),
+            ("show_view", r#"{"view":"settings"}"#),
+            ("navigate", r#"{"note_id":"Alpha plan"}"#),
+            ("navigate", r#"{"note_id":"Loose note"}"#),
+            ("navigate", r#"{"project_id":"Alpha"}"#),
+            ("navigate", r#"{"project_id":"f-1"}"#),
+            ("show_due_today", "{}"),
+            ("navigate_all_projects", "{}"),
+            ("navigate_all_tasks", "{}"),
+            ("navigate_trash", "{}"),
+            ("navigate_jobs", "{}"),
+            ("create_note", r#"{"title":"Fresh","project_id":"p-1"}"#),
+            ("create_sheet", r#"{"title":"Grid","project_id":"p-1","columns":[{"name":"A","type":"text"}]}"#),
+        ] {
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], in_alpha(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{} {}: {:?}", name, args, out.done_results);
+            assert_eq!(out.done_tool_calls[0]["opened"], out.navigates[0], "{} {}", name, args);
+            assert!(out.done_tool_calls[0].get("offered").is_none(), "{} {}", name, args);
+        }
+    }
+
+    /// The onboarding and create-agent chats, and a background job, are as they were.
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn workshop_chats_and_jobs_are_unchanged_1215() {
+        let beta = ("show_view", r#"{"project_id":"Beta"}"#);
+        let f = seeded();
+        let workshop = Some(serde_json::json!({ "projectId": crate::notes::WORKSHOP_SCOPE_ID }));
+        let out = run(vec![calls_body(&[beta])], workshop, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.done_results);
+        let job = Some(serde_json::json!({ "jobProjectId": "p-1" }));
+        for call in [beta, ("navigate", r#"{"note_id":"Beta plan"}"#), ("navigate_home", "{}")] {
+            let f = seeded();
+            let out = run_as(vec![calls_body(&[call])], job.clone(), &f.db, TurnOrigin::Job, None).await;
+            assert_nothing_opened(&out, call.0);
+            assert_eq!(tool_msgs(&out.requests[1]), vec!["Not available in a background job.".to_string()], "{}", call.0);
+            assert!(out.done_tool_calls[0].get("offered").is_none(), "{}", call.0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_offer_reaches_no_provider_request_1215() {
+        let f = seeded();
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Beta"}"#)])], in_alpha(), &f.db).await;
+        assert!(out.done_tool_calls[0].get("offered").is_some(), "sanity: {:?}", out.done_tool_calls);
+        assert!(out.requests.len() == 2 && out.requests.iter().all(|r| !r.contains("offered")), "{:?}", out.requests);
+        // A later message sends the saved calls again: every adapter goes through these two.
+        let saved = serde_json::Value::Array(out.done_tool_calls.clone());
+        let calls = crate::ai::canonical_format::detect_and_normalize_stored_tool_calls(&saved);
+        for wire in [
+            crate::ai::canonical_format::canonical_to_openai_wire(&calls),
+            crate::ai::canonical_format::canonical_to_anthropic_wire(&calls),
+        ] {
+            assert!(wire.to_string().contains("show_view") && !wire.to_string().contains("offered"), "{}", wire);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_refused_target_leaves_room_for_an_own_view_in_the_same_reply_1215() {
+        let beta = ("navigate", r#"{"note_id":"Beta plan"}"#);
+        let own = ("show_view", r#"{"project_id":"Alpha"}"#);
+        // In one batch, in the next round, and with the own view already waiting to open.
+        for (replies, refused, opened) in [
+            (vec![calls_body(&[beta, own])], 0, 1),
+            (vec![calls_body(&[beta]), calls_body(&[own])], 0, 1),
+            (vec![calls_body(&[own, beta])], 1, 0),
+        ] {
+            let f = seeded();
+            let out = run(replies, in_alpha(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{:?}", out.done_results);
+            assert_eq!(out.navigates[0]["project_id"], "p-1");
+            assert_eq!(out.done_tool_calls[opened]["opened"], out.navigates[0], "{:?}", out.done_tool_calls);
+            assert!(out.done_tool_calls[opened].get("offered").is_none(), "{:?}", out.done_tool_calls);
+            assert_eq!(out.done_tool_calls[refused]["offered"]["note_id"], "n-2", "{:?}", out.done_tool_calls);
+            assert!(out.done_tool_calls[refused].get("opened").is_none(), "{:?}", out.done_tool_calls);
+            assert!(!out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_prefers_the_sessions_own_note_by_title_1215() {
+        // The exact title, and part of a title.
+        for (asked, own, first) in [("Plan", "n-1p", "n-2p"), ("a pla", "n-1", "n-2")] {
+            let args = serde_json::json!({ "note_id": asked }).to_string();
+            let f = seeded();
+            let out = run(vec![calls_body(&[("navigate", &args)])], in_alpha(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", asked, out.done_results);
+            assert_eq!(out.navigates[0]["note_id"], own, "{}", asked);
+            // Home has no project of its own: the first match, as before.
+            let out = run(vec![calls_body(&[("navigate", &args)])], None, &f.db).await;
+            assert_eq!(out.navigates[0]["note_id"], first, "{}", asked);
+        }
+    }
+
+    /// Every way the loop's source could set a view without the place check. `PlacedView` holds a view that
+    /// passed it: its field is private to its module and only `check` makes one, so the compiler does the rest.
+    fn unchecked_views(src: &str) -> Vec<String> {
+        let span = |from: String, to: &str| -> String {
+            let rest = src.find(&from).map(|at| &src[at..]).unwrap_or("");
+            rest[..rest.find(to).unwrap_or(rest.len())].to_string()
+        };
+        let module = span(["mod placed_", "view {"].concat(), "\n}\n");
+        let run_loop = span(["pub(crate) async fn run_agent_", "loop<"].concat(), "\n}\n");
+        let mut out = Vec::new();
+        if !module.contains("struct PlacedView(serde_json::Value);") {
+            out.push("PlacedView's field must be private".to_string());
+        }
+        // The type's own line, and the one place `check` makes it.
+        let made = module.matches("PlacedView(").count();
+        if made != 2 {
+            out.push(format!("only check may make a PlacedView, found {} uses", made));
+        }
+        if run_loop.matches("let mut navigate_action: Option<PlacedView> = None;").count() != 1 {
+            out.push("the reply's view must be an Option<PlacedView>".to_string());
+        }
+        let sent = run_loop.matches("\"navigate\": ").count();
+        if sent == 0 || sent != run_loop.matches("\"navigate\": navigate_action,").count() {
+            out.push(format!("every done event must send navigate_action ({} send a view)", sent));
+        }
+        out
+    }
+
+    #[test]
+    fn every_view_a_tool_sets_goes_through_the_place_check_1215() {
+        let src = include_str!("chat.rs");
+        assert_eq!(unchecked_views(src), Vec::<String>::new());
+        // INJECTION PROOF: each way round the check is caught.
+        let field = ["struct PlacedView(", "serde_json::Value);"].concat();
+        let made = ["Ok(Placed", "View("].concat();
+        let kept = ["let mut navigate_action: Option<", "PlacedView>"].concat();
+        let sent = ["\"navigate\": ", "navigate_action,"].concat();
+        for (from, to) in [
+            (field.clone(), field.replace("(serde", "(pub serde")),
+            (made.clone(), format!("{}x)); {}", made, made)),
+            (kept.clone(), kept.replace("PlacedView", "serde_json::Value")),
+            (sent.clone(), sent.replace("navigate_action", "other_view")),
+        ] {
+            assert!(src.contains(&from), "sanity: {}", from);
+            assert_ne!(unchecked_views(&src.replacen(&from, &to, 1)), Vec::<String>::new(), "{} -> {}", from, to);
+        }
     }
 }

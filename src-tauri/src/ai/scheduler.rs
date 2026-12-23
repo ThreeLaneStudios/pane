@@ -18243,7 +18243,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// call site changed. The prompt allowlist (#1049) does not touch the wire
     /// tool list, so the literals did not change when `openclaw` joined it.
     /// The literals changed on purpose in #907, which removed three native tools. They changed again in #909, which reworded the
-    /// navigation tool descriptions and removed `tab` from `show_view`. They changed again in #1104, which added `folder_id` to `show_view` and pointed `navigate` at it.
+    /// navigation tool descriptions and removed `tab` from `show_view`. They changed again in #1104, which added `folder_id` to `show_view` and pointed `navigate` at it. They changed again on purpose in #1215, which reworded `navigate_home`.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_wire_tool_list_is_unchanged() {
@@ -18259,16 +18259,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }
         }
         let expected: [(&str, &str); 10] = [
-            ("anthropic/crew=false", "93921eaf40025d4985f43c25d7983f983b76c0f7c1badaeae8daa2350ffaa9c8"),
-            ("anthropic/crew=true", "cb83eaef5e61ce65e68f6a59a168f51f71ea926c41f2d73d5ed4fd903b3cb95a"),
-            ("openrouter/crew=false", "93921eaf40025d4985f43c25d7983f983b76c0f7c1badaeae8daa2350ffaa9c8"),
-            ("openrouter/crew=true", "cb83eaef5e61ce65e68f6a59a168f51f71ea926c41f2d73d5ed4fd903b3cb95a"),
-            ("venice/crew=false", "93921eaf40025d4985f43c25d7983f983b76c0f7c1badaeae8daa2350ffaa9c8"),
-            ("venice/crew=true", "cb83eaef5e61ce65e68f6a59a168f51f71ea926c41f2d73d5ed4fd903b3cb95a"),
-            ("ollama/crew=false", "93921eaf40025d4985f43c25d7983f983b76c0f7c1badaeae8daa2350ffaa9c8"),
-            ("ollama/crew=true", "cb83eaef5e61ce65e68f6a59a168f51f71ea926c41f2d73d5ed4fd903b3cb95a"),
-            ("openclaw/crew=false", "9c76f17868ba65789460968e3c1c97cae7b472dd719b31e47948c34410dad944"),
-            ("openclaw/crew=true", "72390111f8f00c096b5444ce7176fd26e7d58eca7c5457e6fa2a50e036433745"),
+            ("anthropic/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
+            ("anthropic/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
+            ("openrouter/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
+            ("openrouter/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
+            ("venice/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
+            ("venice/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
+            ("ollama/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
+            ("ollama/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
+            ("openclaw/crew=false", "3912f1a5aaf1803d40dbbed9dceb38b24ecae972dbc332d2467c4c0ac54c8312"),
+            ("openclaw/crew=true", "05271043a77b363759b374986886b95e8f288ce0b25dc54f6708f82335cb4a39"),
         ];
         let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, expected, "the job wire tool list changed");

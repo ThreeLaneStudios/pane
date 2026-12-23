@@ -22,6 +22,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Opening another project's note, board, or settings from a project's chat now takes the chat there too. A Home chat stays where it is. (#1215)
 - The session list shows this project's sessions and Home's, with your jobs' sessions marked Job. A new session starts in the place you are in. (#1215)
 - Pane now reopens the project you were in, with its board and session. If you delete the project you are chatting in, the chat goes to Home. (#1215)
+- An agent in a project no longer opens another project's items on the Desk. It gives you a button that takes you there, and one for Home when you ask it to go Home. An agent in a Home chat can still show you anything. (#1215)
+- An agent in a project that is asked for a note by name now looks in that project first. (#1215)
 - A half-typed message, and the files attached to it, stay with their session and are there when you come back. (#1215)
 - A reply in one session no longer blocks Send in another, and is never retried in the wrong session. (#1215)
 - A reply that finishes after you leave the chat for Settings and come back can again be used for memory. (#1215)

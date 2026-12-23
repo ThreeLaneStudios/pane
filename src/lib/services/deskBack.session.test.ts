@@ -3,7 +3,7 @@
  * the Desk and the chat. Back only calls `navigateTo`; the place rule moves the chat. Both are real here.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import { HOME, forwardWindowEvents, makePlaceBackend, mkProject, mkSession, settle, type PlaceBackend } from '$lib/test-helpers/placeBackend';
 
@@ -164,4 +164,28 @@ it('#1222 Back from Settings loads the chat\'s messages', async () => {
   await goBackOnDesk();
   expect([desk(), get(deskSteps).length]).toEqual([A, 0]);
   await waitFor(() => expect(screen.getByText('said in Alpha')).toBeTruthy());
+});
+
+it('#1222 the offer\'s button adds one step, and Back returns the chat with it', async () => {
+  // A's agent was asked for a B note, then for Home. Neither was shown; each has its button.
+  const saved = [{ note_id: 'note-b', note_title: 'Plan', project_id: B, project_name: 'Beta' }, { view: 'home' }];
+  be.messages[S.a.id] = [{ id: 'm-a', thread_id: S.a.id, role: 'assistant', content: 'said in Alpha', created_at: '', tool_calls: JSON.stringify(saved.map((offered) => ({ name: 'navigate', params: {}, offered }))) } as any];
+  render(ChatSidebar, { layoutMode: 'sidebar', alwaysOpen: true });
+  await startIn(S.a);
+  await board(A);
+  const button = (name: string) => waitFor(() => screen.getByRole('button', { name }));
+  await button('Open Beta');
+  expect(get(deskSteps), 'a refused request is not a step').toEqual([]);
+
+  await fireEvent.click(await button('Open Beta'));
+  await waitFor(() => expect(thread()).toBe(S.b.id));
+  await settle();
+  expect([desk(), get(deskSteps).map((s) => s.projectId)]).toEqual(['note-b', [A]]);
+  await back();
+  expect([desk(), thread(), get(deskSteps).length]).toEqual([A, S.a.id, 0]);
+
+  await navigateTo({ view: 'jobs' });
+  await fireEvent.click(await button('Go to Home'));
+  await waitFor(() => expect(thread()).toBe(S.home.id));
+  expect([desk(), get(deskSteps)], 'Home empties the history').toEqual(['home', []]);
 });

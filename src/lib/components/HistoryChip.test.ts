@@ -7,7 +7,7 @@ import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import HistoryChip from './HistoryChip.svelte';
 import { projects } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
-import { _resetHistoryChipCachesForTest, readOpened } from '$lib/utils/historyChip';
+import { _resetHistoryChipCachesForTest, readOffers, readOpened } from '$lib/utils/historyChip';
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
@@ -59,6 +59,14 @@ function mount(opened: Record<string, unknown>) {
   const status = () => r.container.querySelector('.history-chip__status')!.textContent?.trim();
   const label = () => r.container.querySelector('.history-chip__label')!.textContent?.trim();
   return { ...r, onOpen, chip, status, label };
+}
+
+/** The same control for a target that was not shown: the call is saved with `offered`. */
+function mountOffer(offered: Record<string, unknown>) {
+  const onOpen = vi.fn();
+  const target = readOffers(JSON.stringify([{ name: 't', params: {}, offered }]))[0];
+  const r = render(HistoryChip, { chip: target, offered: true, onOpen });
+  return { ...r, onOpen, chip: () => r.container.querySelector('button.history-chip') as HTMLButtonElement };
 }
 
 const changed = (entity_id: string, entity_type: string, reason: string) =>
@@ -243,5 +251,73 @@ describe('#924 "Due today" follows the calendar day', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('#1215 an offer', () => {
+  const OFFER_NOTE = { ...NOTE, project_name: 'Alpha' };
+  const settled = (chip: () => HTMLButtonElement) =>
+    waitFor(() => expect(chip().querySelector('.history-chip__dot--pending')).toBeNull());
+
+  it('#1215 an offer reads "Open <project>", with no status, the project\'s dot, and an arrow', async () => {
+    const { chip } = mountOffer(OFFER_NOTE);
+    await settled(chip);
+    expect(chip().textContent?.trim()).toBe('Open Alpha');
+    expect(chip().getAttribute('aria-label')).toBe('Open Alpha');
+    expect(chip().querySelector('.history-chip__status')).toBeNull();
+    expect(chip().querySelector('.history-chip__icon')).toBeNull();
+    expect((chip().querySelector('.history-chip__dot') as HTMLElement).style.backgroundColor).toBe('rgb(51, 102, 204)');
+    expect(chip().querySelector('.history-chip__arrow')).not.toBeNull();
+  });
+
+  it('never reads Showing, and pressing it sends the item that was asked for', async () => {
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-1', noteId: 'n-1' } } as any);
+    const { chip, onOpen } = mountOffer(OFFER_NOTE);
+    await settled(chip);
+    expect(chip().textContent).not.toContain('Showing');
+    await fireEvent.click(chip());
+    await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
+    expect(onOpen.mock.calls[0][0]).toMatchObject({ note_id: 'n-1', project_id: 'p-1' });
+  });
+
+  it('Home: "Go to Home", Home\'s dot, and it is never gone', async () => {
+    const { chip, onOpen } = mountOffer({ view: 'home' });
+    expect(chip().textContent?.trim()).toBe('Go to Home');
+    expect(chip().querySelector('.history-chip__dot--home')).not.toBeNull();
+    projects.set([PROJECTS[1]]);
+    await fireEvent.click(chip());
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith({ view: 'home' }));
+  });
+
+  const gone = async (chip: () => HTMLButtonElement, onOpen: ReturnType<typeof vi.fn>) => {
+    await waitFor(() => expect(chip().querySelector('.history-chip__status')?.textContent?.trim()).toBe('No longer available'));
+    expect(chip().getAttribute('aria-disabled')).toBe('true');
+    expect(chip().querySelector('.history-chip__arrow')).toBeNull();
+    await fireEvent.click(chip());
+    expect(onOpen).not.toHaveBeenCalled();
+  };
+
+  it('a deleted note reads "No longer available" and does nothing', async () => {
+    note = new Error('Note not found');
+    const { chip, onOpen } = mountOffer(OFFER_NOTE);
+    await gone(chip, onOpen);
+  });
+
+  it('a deleted project does too, for its board and for a note in it', async () => {
+    projects.set([PROJECTS[1]]);
+    for (const offered of [{ ...BOARD, project_name: 'Alpha' }, OFFER_NOTE]) {
+      const { chip, onOpen, unmount } = mountOffer(offered);
+      await gone(chip, onOpen);
+      expect(chip().querySelector('.history-chip__label')?.textContent).toBe('Open Alpha');
+      unmount();
+    }
+  });
+
+  it('a note whose project is missing from a fresh list is caught on click', async () => {
+    listed = [PROJECTS[1]];
+    const { chip, onOpen } = mountOffer(OFFER_NOTE);
+    await settled(chip);
+    await fireEvent.click(chip());
+    await gone(chip, onOpen);
   });
 });

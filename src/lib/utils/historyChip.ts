@@ -4,6 +4,9 @@
  * What a history chip reads, says, and sends. The target comes from one place: the `opened` object
  * Pane saved on the reply's tool call, which is the view the done event carried. Nothing is read
  * from the reply, from what a tool returned, or from the arguments the model typed.
+ *
+ * An offer (#1215) is the button for a target a project's session was not shown: the same object, saved
+ * on the call as `offered`.
  */
 import * as api from '$lib/api';
 import deskViews from '$lib/stores/deskViews.json';
@@ -130,19 +133,42 @@ function targetOf(saved: OpenedPayload): ChipTarget | null {
   return chipNeedsProject(target.view) && !target.projectId ? null : target;
 }
 
-/** The chip for a reply's saved `tool_calls`, or null for a reply that opened nothing. */
-export function readOpened(toolCalls: string | null | undefined): ChipTarget | null {
-  if (!toolCalls) return null;
+/** The targets saved under `key` on a reply's `tool_calls`, in order. */
+function savedTargets(toolCalls: string | null | undefined, key: 'opened' | 'offered'): OpenedPayload[] {
+  if (!toolCalls) return [];
   let calls: unknown;
   try {
     calls = JSON.parse(toolCalls);
   } catch (e) {
     console.warn('[HISTORY-CHIP] Saved tool calls are not JSON:', e);
-    return null;
+    return [];
   }
-  if (!Array.isArray(calls)) return null;
-  const stamped = calls.filter((c) => c?.opened && typeof c.opened === 'object').at(-1);
-  return stamped ? targetOf(stamped.opened as OpenedPayload) : null;
+  if (!Array.isArray(calls)) return [];
+  return calls.map((c) => c?.[key]).filter((saved) => saved && typeof saved === 'object');
+}
+
+/** The chip for a reply's saved `tool_calls`, or null for a reply that opened nothing. */
+export function readOpened(toolCalls: string | null | undefined): ChipTarget | null {
+  const saved = savedTargets(toolCalls, 'opened').at(-1);
+  return saved ? targetOf(saved) : null;
+}
+
+/** The places a reply offers to go to: one for each project (or Home), with what was asked for first in it. */
+export function readOffers(toolCalls: string | null | undefined): ChipTarget[] {
+  const offers = new Map<string, ChipTarget>();
+  for (const saved of savedTargets(toolCalls, 'offered')) {
+    const target = saved.view === 'home' ? { view: 'home', saved } : targetOf(saved);
+    const place = target?.projectId ?? target?.view;
+    if (!target || !place || !(target.projectId || target.view === 'home')) continue;
+    if (!offers.has(place)) offers.set(place, target);
+  }
+  return [...offers.values()];
+}
+
+/** An offer's words: they name the place, not the item. */
+export function offerLabel(target: ChipTarget, projects: Project[], note: ChipNote | null): string {
+  if (target.view === 'home') return 'Go to Home';
+  return `Open ${liveName(projects, note?.project_id ?? target.projectId, target.saved.project_name)}`;
 }
 
 export function chipLabel(target: ChipTarget, projects: Project[], note: ChipNote | null, now: Date): string {
