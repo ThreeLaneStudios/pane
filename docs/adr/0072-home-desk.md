@@ -66,7 +66,7 @@ If we did not decide: Home would stay a chat that sends the user away, each proj
 - **A view panel on Home only, opened by a new tool** (this ADR's first draft, §42 v2). Rejected by Matt as an interim: it would be built and then replaced.
 - **A second panel beside the main region.** Rejected on Kitteh's source read: it would re-host the board and the folder view, which are tied to page state, and that is exactly the remount hazard. The main region already is the Desk.
 - **Keep the folder view and open notes in the board's side panel.** Rejected by Matt: he dislikes the two-column folder view, and a note should fill the Desk.
-- **A history Back on an open note.** Rejected by Matt for a Board control that always does the same thing.
+- **A history Back in place of the Board control.** Rejected by Matt on Dec 12 for a Board control that always does the same thing. Amended Dec 22: the Desk's header has both. Back, at its left, goes to whatever was on the Desk before, and Board still always goes to the board (#1222).
 - **A Home memory.** Not a thing: only the agent's memory and project memory exist.
 - **Extend full-page navigation only** (fix `navigate_kanban`, add a today filter). Rejected: the conversation still moves with the page.
 - **Let the agent write the view** (generated HTML). Rejected: it runs model-written code inside Pane, costs tokens in proportion to the view, and is not real Pane data.

@@ -154,7 +154,7 @@ describe('no page sets its own header height, padding, or border (the band is th
 
   it('CanvasRenderer draws the band for every page the frame holds except Home', () => {
     const renderer = strip(read('CanvasRenderer.svelte'));
-    const rule = renderer.slice(renderer.indexOf('const BAND_VIEWS'), renderer.indexOf('function goBack'));
+    const rule = renderer.slice(renderer.indexOf('const BAND_VIEWS'), renderer.indexOf(');', renderer.indexOf('let bandShown')));
     for (const view of ['kanban', 'note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'jobs', 'due_today', 'settings']) {
       expect(rule, view).toContain(`'${view}'`);
     }

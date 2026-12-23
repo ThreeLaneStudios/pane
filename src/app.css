@@ -39,6 +39,13 @@
   --desk-band-h: calc(var(--desk-control-h) + 2 * var(--desk-band-pad-y));
   --desk-btn-pad-x: 14px;
   --desk-btn-radius: 4px;
+  /* #1222: Back, at the left of the Desk's band. */
+  --desk-back-max-width: 220px;                   /* its words at their widest, before the ellipsis */
+  --desk-back-words-min: 96px;                    /* and at their floor; with less room it is the arrow alone */
+  --desk-back-divider-h: 20px;                    /* the line after the words */
+  --desk-back-line-height: 1.35;                  /* so a letter's tail is not clipped by the ellipsis box */
+  --desk-back-pull: calc(-1px - var(--desk-btn-pad-x));        /* the button's own border and padding */
+  --desk-back-pull-icon: calc((17px - var(--desk-control-h)) / 2); /* the arrow alone: the room beside the 17px arrow in its box */
   /* #1215: the chat's band (ChatHeader.svelte, and the band block of SessionSwitcher.svelte). Its ground, teal
      edge, corners, grey line, and buttons are the Desk's tokens above; these are the chat's own numbers,
      its side room too (#1203). */

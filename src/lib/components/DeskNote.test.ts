@@ -23,7 +23,7 @@ import { deskActions } from '$lib/stores/deskActions';
 import * as noteService from '$lib/services/noteService';
 import * as navigation from '$lib/services/navigation';
 import * as api from '$lib/api';
-import { navigationHistory } from '$lib/stores/history';
+import { deskSteps, startDeskHistory } from '$lib/stores/deskHistory';
 import { canvasState } from '$lib/stores/canvas';
 import { activeNote, projects } from '$lib/stores/app';
 import { boardReturn, rememberBoardReturn, clearBoardReturn } from '$lib/stores/boardReturn';
@@ -160,13 +160,17 @@ describe('DeskNote Board (#916, §42.7)', () => {
     expect(navSpy).toHaveBeenCalledWith({ view: 'kanban', projectId: 'p-one', folderId: undefined });
   });
 
-  it('Board never calls navigationHistory.popState', async () => {
-    const pop = vi.spyOn(navigationHistory, 'popState');
+  it('Board adds a step and never goes Back (#1222)', async () => {
+    navSpy.mockRestore();
+    canvasState.set({ view: 'jobs', data: {}, context: {} } as any);
+    const stop = startDeskHistory();
+    canvasState.set({ view: 'note_editor', data: {}, context: { projectId: 'p-one', noteId: 'n-open' } } as any);
     renderNote();
     await tick();
     await fireEvent.click(boardButton());
-    expect(navSpy).toHaveBeenCalledTimes(1);
-    expect(pop).not.toHaveBeenCalled();
+    expect(get(canvasState)).toMatchObject({ view: 'kanban', context: { projectId: 'p-one' } });
+    expect(get(deskSteps).map((s) => s.noteId ?? s.view)).toEqual(['jobs', 'n-open']);
+    stop();
   });
 
   it('Board closes the open note before it leaves', async () => {

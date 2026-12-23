@@ -17,6 +17,8 @@ import { canvasState } from '$lib/stores/canvas';
 import { activeNote, projects } from '$lib/stores/app';
 import { deskActions, registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
 import * as place from '$lib/services/openPlace';
+import * as history from '$lib/stores/deskHistory';
+import { mockData } from '../../../vitest-setup';
 import type { NoteContent, Project } from '$lib/types';
 
 const stamp = '2026-12-18T00:00:00Z';
@@ -487,5 +489,71 @@ describe('the band on the due-today page (#923)', () => {
     await mount();
     expect(document.querySelector('[data-testid="desk-band-name"]')).toBeNull();
     expect(q('new-note')).toBeNull();
+  });
+});
+
+describe('Back (#1222)', () => {
+  const show = (view: string, context: Record<string, unknown> = {}) => canvasState.set({ view, data: {}, context } as any);
+  const back = () => q('back');
+  let stop: () => void;
+  // The backend has the project too: Back never offers one that is gone.
+  beforeEach(() => { mockData.projects = [P1, F1, P2] as any; show('home'); stop = history.startDeskHistory(); });
+  afterEach(() => { stop(); mockData.projects = []; });
+
+  it('#1222 no history, no button; with history Back is first, names the place, and its title does not', async () => {
+    show('kanban', { projectId: 'p-one' });
+    await mount();
+    expect(back()).toBeNull();
+    expect(document.querySelector('[data-measure^="back"]')).toBeNull();
+    show('jobs');
+    await tick();
+    expect(back()!.textContent!.trim()).toBe('Website Redesign');
+    expect(back()!.getAttribute('aria-label')).toBe('Back to Website Redesign');
+    expect(back()!.getAttribute('title')).toBe('Back (⌘[)');
+    expect(document.querySelector('[data-testid="desk-band"] button')).toBe(back());
+    expect(back()!.closest('.desk-band__left'), 'a group of its own, before the title').toBeNull();
+    expect(document.querySelector('[data-testid="desk-band"]')!.firstElementChild!.contains(back())).toBe(true);
+    // The pane-driver finds a control by part of its title: no place is ever in Back's.
+    for (const view of ['settings', 'trash', 'all_tasks', 'project_list']) {
+      show(view);
+      await tick();
+      expect(back()!.getAttribute('title')).toMatch(/^Back( \(⌘\[\))?$/);
+    }
+    expect(back()!.getAttribute('aria-label')).toBe('Back to All Tasks');
+    show('home');
+    await tick();
+    expect(back()).toBeNull();
+  });
+
+  it('a press is Back, once, and the name follows a rename', async () => {
+    const go = vi.spyOn(history, 'goBackOnDesk').mockResolvedValue(undefined);
+    show('kanban', { projectId: 'p-one' });
+    show('jobs');
+    await mount();
+    await fireEvent.click(back()!);
+    expect(go).toHaveBeenCalledTimes(1);
+    projects.set([{ ...P1, name: 'Site 2027' } as Project, F1, P2]);
+    await tick();
+    expect(back()!.textContent!.trim()).toBe('Site 2027');
+  });
+
+  it('the measuring row has Back\'s three forms, with no text, title, or test id', async () => {
+    show('kanban', { projectId: 'p-one' });
+    show('jobs');
+    await mount();
+    const row = document.querySelector('.desk-band__measure') as HTMLElement;
+    expect(Array.from(row.querySelectorAll('[data-measure^="back"]')).map((e) => e.getAttribute('data-measure'))).toEqual(['back-words', 'back-floor', 'back-arrow']);
+    expect(row.textContent!.trim()).toBe('');
+    expect(row.querySelector('[title], [data-testid], button')).toBeNull();
+  });
+
+  it('types no size: its room, floor, line, and pull are tokens', () => {
+    const src = readFileSync(resolve(__dirname, 'DeskHeader.svelte'), 'utf-8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const rules = Array.from(src.matchAll(/[^{}]*\.desk-band__back[^{]*\{([^}]*)\}/g), (m) => m[1]).join('\n');
+    for (const token of ['--desk-back-max-width', '--desk-back-words-min', '--desk-back-divider-h']) {
+      expect(rules, token).toContain(`var(${token})`);
+      expect(readFileSync(resolve(__dirname, '../../app.css'), 'utf-8')).toMatch(new RegExp(`^\\s*${token}:`, 'm'));
+    }
+    expect(rules.replace(/1px solid/g, '')).not.toMatch(/\d(px|rem|em)\b|#[0-9a-f]{3,8}\b|rgba?\(/i);
   });
 });

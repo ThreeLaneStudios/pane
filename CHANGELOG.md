@@ -10,6 +10,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - Every Desk screen now has a header, including the due list and Settings, and it lines up with the board under it. (#799)
 - Trash now matches the rest of the Desk. (#799)
+- Back, at the top left of the Desk, returns to what was there before. Cmd+[ does the same. (#1222)
+- Trash's small text is easier to read. (#799)
 - The due list, Jobs, and Trash now grow with the Desk, with larger text and more room at the edges. Boards and All Tasks have more room at the edges too. (#1221, #1203)
 - A message you send now keeps its line breaks and blank lines in the chat, instead of running together on one line. (#767)
 - The slug preview in the New agent dialog now matches the slug Pane saves, including names with accented letters, non-Latin letters, or double spaces. (#1174)

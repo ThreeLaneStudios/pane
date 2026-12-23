@@ -13,7 +13,7 @@ import deskViews from '$lib/stores/deskViews.json';
 import { ENTITY_CATEGORY, ENTITY_NOTE, ENTITY_SHEET, subscribeDataChanged } from '$lib/refreshEvent';
 import { boardTabFolders, effectiveBoardFolder } from '$lib/utils/boardFolderFilter';
 import { PAGE_TITLES } from '$lib/utils/deskPageTitles';
-import { dueDateLabel, dueTitle } from '$lib/utils/dueTodayGroups';
+import { dueDateLabel, dueDatePill, dueTitle, isDueDate } from '$lib/utils/dueTodayGroups';
 import { decideNavigationAction, type NavigateStreamPayload } from '$lib/utils/navigationDispatch';
 import type { CategoryWithColor, Project } from '$lib/types';
 
@@ -57,7 +57,7 @@ function liveName(projects: Project[], id: string | undefined, saved: string | u
 }
 
 /** The chip's folder, unless the loaded projects say the board has no such tab any more. */
-function folderStillThere(target: ChipTarget, projects: Project[]): string | undefined {
+export function folderStillThere(target: Pick<ChipTarget, 'projectId' | 'folderId'>, projects: Project[]): string | undefined {
   if (!target.folderId) return undefined;
   if (!projects.some((p) => p.id === target.projectId)) return target.folderId;
   return effectiveBoardFolder(target.folderId, boardTabFolders(projects, target.projectId)) ?? undefined;
@@ -173,6 +173,30 @@ export function offerLabel(target: ChipTarget, projects: Project[], note: ChipNo
 
 export function chipLabel(target: ChipTarget, projects: Project[], note: ChipNote | null, now: Date): string {
   return ruleFor(target.view)?.label({ target, projects, note, now }) ?? '';
+}
+
+/** Something the Desk showed, for its Back button (#1222). The names are the ones it had then. */
+export interface DeskPlace {
+  view: string;
+  projectId?: string;
+  projectName?: string;
+  noteId?: string;
+  noteTitle?: string;
+  folderId?: string;
+  date?: string;
+  searchQuery?: string;
+}
+
+/** The words on the Desk's Back: the chip's, but a board is its project's name alone, and the due list is short. */
+export function placeWords(place: DeskPlace, projects: Project[], now: Date): string {
+  const { view, projectId, date } = place;
+  if (view === 'kanban') return liveName(projects, projectId, place.projectName);
+  if (view === 'due_today') {
+    const title = dueTitle(date ?? '', now);
+    return title === 'Due' && isDueDate(date) ? `${title} ${dueDatePill(date)}` : title;
+  }
+  const target = { ...place, saved: { project_name: place.projectName, note_title: place.noteTitle } };
+  return PAGE_TITLES[view] ?? chipLabel(target, projects, null, now);
 }
 
 export function chipIcon(target: ChipTarget, note: ChipNote | null): ChipIcon {

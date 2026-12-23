@@ -17,6 +17,7 @@ import {
   lookupNote,
   missingChipRules,
   offerLabel,
+  placeWords,
   readOffers,
   readOpened,
 } from './historyChip';
@@ -296,5 +297,27 @@ describe('#924 looking a note up', () => {
     globalThis.dispatchEvent(new CustomEvent('pane-data-changed', { detail: { entity_id: 'a', entity_type: 'note', reason: 'deleted', origin_tag: 't' } }));
     await lookupNote('a');
     expect(invokeMock.mock.calls.length).toBe(2);
+  });
+});
+
+describe('#1222 where Back goes', () => {
+  const words = (place: any, projects = PROJECTS) => placeWords(place, projects, NOW);
+
+  it('#1222 the words for each kind of place', () => {
+    expect(words({ view: 'kanban', projectId: 'p-1', projectName: 'Old name', folderId: 'f-1' }), 'the live name, no folder').toBe('Alpha');
+    expect(words({ view: 'kanban', projectId: 'p-1', projectName: 'Old name' }, []), 'before the projects load').toBe('Old name');
+    expect(words({ view: 'note_editor', projectId: 'p-1', noteId: 'n-1', noteTitle: 'Launch checklist' })).toBe('Launch checklist');
+    expect(words({ view: 'note_editor', projectId: 'p-1', noteId: 'n-1', noteTitle: '' })).toBe('Untitled');
+    expect(words({ view: 'project_config', projectId: 'p-2' })).toBe('Beta › Project settings');
+    expect(words({ view: 'due_today', date: '2026-12-12' })).toBe('Due today');
+    expect(words({ view: 'due_today', date: '2026-12-25' })).toBe('Due Dec 25');
+    expect(words({ view: 'due_today' })).toBe('Due');
+    for (const [view, title] of Object.entries(PAGE_TITLES)) expect(words({ view }), view).toBe(title);
+  });
+
+  it('every view the Desk can show has words', () => {
+    for (const { view } of deskViews.views) {
+      expect(words({ view, projectId: 'p-1', noteId: 'n-1', noteTitle: 'A note' }), view).not.toBe('');
+    }
   });
 });

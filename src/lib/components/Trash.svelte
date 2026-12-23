@@ -295,7 +295,7 @@
   .subtitle {
     flex-shrink: 0;
     font-size: var(--page-text-lead);
-    color: var(--fg-3);
+    color: var(--fg-2);
     margin: 0;
     line-height: 1.4;
   }
@@ -313,7 +313,7 @@
     justify-content: center;
     padding: 80px 20px;
     gap: 16px;
-    color: var(--fg-3);
+    color: var(--fg-2);
   }
 
   .loading-spinner {
@@ -353,7 +353,7 @@
 
   .empty-state p {
     margin: 0;
-    color: var(--fg-3);
+    color: var(--fg-2);
     font-size: var(--page-text-meta);
     max-width: 400px;
     line-height: 1.5;
@@ -411,7 +411,7 @@
     align-items: center;
     gap: 6px;
     font-size: var(--page-text-meta);
-    color: var(--fg-3);
+    color: var(--fg-2);
     flex-wrap: wrap;
   }
 
@@ -460,7 +460,7 @@
     border: 1px solid var(--border-strong);
     border-radius: 6px;
     background: transparent;
-    color: var(--fg-3);
+    color: var(--fg-2);
     font-size: var(--page-text-meta);
     font-weight: 500;
     cursor: pointer;

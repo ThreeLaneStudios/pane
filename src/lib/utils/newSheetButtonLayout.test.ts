@@ -192,3 +192,50 @@ describe('resolveBandLayout: a page action (New Project, Empty Trash) is counted
     expect(resolveBandLayout(1, only).step).toBe(0);
   });
 });
+
+describe('resolveBandLayout: Back (#1222)', () => {
+  const BACK = { words: 160, floor: 120, arrow: 25 };
+  const FOLDER = 60; // the slash, the folder, and their gaps, inside `left`
+  const withBack = (over: Partial<BandBoxes> = {}) => boxes({ left: 200, back: BACK, folder: FOLDER, ...over });
+  /** The room a step needs with Back this wide, and the name whole. */
+  const room = (i: number, back: number, b: BandBoxes) => back + GAP + need(ORDER[i], b);
+
+  it('#1222 buttons step down to keep Back\'s words; the words are cut to their floor; then the arrow, and the buttons come back; then the folder', () => {
+    const b = withBack();
+    for (let i = 0; i < ORDER.length; i++) {
+      expect(resolveBandLayout(room(i, BACK.words, b), b), `step ${i} keeps the words`).toEqual({ ...ORDER[i], back: 'words' });
+    }
+    // Past every step the words are cut, and the buttons stay as small as they get.
+    const last = ORDER.length - 1;
+    expect(resolveBandLayout(room(last, BACK.words, b) - 1, b)).toEqual({ ...ORDER[last], back: 'words' });
+    expect(resolveBandLayout(room(last, BACK.floor, b), b)).toEqual({ ...ORDER[last], back: 'words' });
+    // One unit under the floor: the arrow, and the buttons start again from full.
+    const arrow = resolveBandLayout(room(last, BACK.floor, b) - 1, b);
+    expect(arrow.back).toBe('arrow');
+    expect(arrow.step).toBeLessThan(last);
+    expect(arrow.folderHidden).toBeUndefined();
+    for (let i = arrow.step; i < ORDER.length; i++) {
+      expect(resolveBandLayout(room(i, BACK.arrow, b), b), `the arrow, step ${i}`).toEqual({ ...ORDER[i], back: 'arrow' });
+    }
+    // Last, the note's folder.
+    expect(resolveBandLayout(room(last, BACK.arrow, b) - 1, b)).toEqual({ ...ORDER[last], back: 'arrow', folderHidden: true });
+    expect(resolveBandLayout(0, b)).toEqual({ ...ORDER[last], back: 'arrow', folderHidden: true });
+  });
+
+  it('a short place is never made wider than its own words', () => {
+    const short = withBack({ back: { words: 90, floor: 90, arrow: 25 } });
+    expect(resolveBandLayout(room(5, 90, short), short).back).toBe('words');
+    expect(resolveBandLayout(room(5, 90, short) - 1, short).back).toBe('arrow');
+  });
+
+  it('a step that takes no room is not used to cut the words', () => {
+    const b = withBack({ caret: 30 });
+    expect(resolveBandLayout(room(4, BACK.floor, b), b)).toEqual({ ...ORDER[4], back: 'words' });
+  });
+
+  it('no folder, nothing to hide; no Back, the folder is never hidden and the answer is as before', () => {
+    expect(resolveBandLayout(0, withBack({ folder: 0 }))).toEqual({ ...ORDER[5], back: 'arrow' });
+    expect(resolveBandLayout(0, boxes({ folder: FOLDER }))).toEqual(ORDER[5]);
+    expect(resolveBandLayout(0, boxes({ folder: FOLDER, back: null }))).toEqual(ORDER[5]);
+  });
+});
