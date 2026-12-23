@@ -28541,3 +28541,290 @@ mod tests_927_jobs {
         assert!(out.last_request.contains("Only one view opens per reply"), "{}", out.last_request);
     }
 }
+
+/// #1215 rule 4 (part of #799, spec home-views §42.7): a project's session shows its own project's things
+/// and the pages with no project. Asked for anything else, nothing opens, the agent is told why, and the
+/// call is saved with `offered`, the target the button under the reply opens. Home shows anything.
+#[cfg(test)]
+mod tests_1215_place {
+    use super::tests_909_agent_navigation::{calls_body, fixture, run, run_as, seed_project, tool_msgs, Fixture, Out};
+    use super::*;
+    use serial_test::serial;
+
+    /// Alpha (p-1) is the session's project. Beta (p-2) is the other one. Both have a folder tab and a note.
+    fn seeded() -> Fixture {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let conn = f.db.0.lock().unwrap();
+        for (id, name, parent) in [("f-1", "Drafts", "p-1"), ("f-2", "Design", "p-2")] {
+            conn.execute(
+                "INSERT INTO projects (id, name, description, parent_id, is_system) VALUES (?1, ?2, '', ?3, 0)",
+                rusqlite::params![id, name, parent],
+            )
+            .unwrap();
+        }
+        // Beta's rows go in first, so a search that takes the first match finds Beta's.
+        for (id, title, project) in [
+            ("n-2", "Beta plan", "p-2"),
+            ("n-2p", "Plan", "p-2"),
+            ("n-1", "Alpha plan", "p-1"),
+            ("n-1p", "Plan", "p-1"),
+            ("n-0", "Loose note", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) VALUES (?1, ?2, '', ?3, '', 'cabinet', datetime('now'))",
+                rusqlite::params![id, title, project],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        f
+    }
+
+    fn in_alpha() -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "projectId": "p-1" }))
+    }
+
+    /// The whole text the agent is told for `item`, which is in Beta.
+    fn told(item: &str) -> String {
+        format!(
+            "Not shown: \"{}\" is in the project \"Beta\", and this session belongs to \"Alpha\". The Desk was left as it is. Pane is showing an \"Open Beta\" button under your reply; tell the user to press it to go there. You can still read that project here.",
+            item
+        )
+    }
+
+    const HOME_TOLD: &str = "Not shown: Home is outside the project \"Alpha\", which this session belongs to. The Desk was left as it is. Pane is showing a \"Go to Home\" button under your reply; tell the user to press it to go there.";
+
+    /// Nothing was streamed, and no call says it opened anything.
+    fn assert_nothing_opened(out: &Out, what: &str) {
+        assert_eq!(out.navigates, Vec::<serde_json::Value>::new(), "{}: no view is streamed", what);
+        assert!(out.done_tool_calls.iter().all(|c| c.get("opened").is_none()), "{}: {:?}", what, out.done_tool_calls);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_project_session_cannot_show_another_projects_item_1215() {
+        let board = serde_json::json!({ "view": "kanban", "project_id": "p-2", "project_name": "Beta" });
+        let tab = serde_json::json!({ "view": "kanban", "project_id": "p-2", "project_name": "Beta", "folder_id": "f-2" });
+        let cases: Vec<(&str, &str, &str, serde_json::Value)> = vec![
+            ("show_view", r#"{"project_id":"Beta"}"#, "Beta board", board.clone()),
+            ("show_view", r#"{"project_id":"p-2","folder_id":"Design"}"#, "Beta › Design", tab.clone()),
+            (
+                "show_view",
+                r#"{"view":"project_config","project_id":"Beta"}"#,
+                "Beta › Project settings",
+                serde_json::json!({ "view": "project_config", "project_id": "p-2", "project_name": "Beta" }),
+            ),
+            (
+                "navigate",
+                r#"{"note_id":"Beta plan"}"#,
+                "Beta plan",
+                serde_json::json!({
+                    "note_id": "n-2", "note_title": "Beta plan", "project_id": "p-2", "project_name": "Beta",
+                    "folder_id": null, "folder_name": "",
+                }),
+            ),
+            ("navigate", r#"{"project_id":"Beta"}"#, "Beta board", board),
+            // A folder's own id counts as its project's.
+            ("navigate", r#"{"project_id":"f-2"}"#, "Beta › Design", tab),
+        ];
+        for (name, args, item, offered) in cases {
+            let what = format!("{} {}", name, args);
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], in_alpha(), &f.db).await;
+            assert_nothing_opened(&out, &what);
+            assert_eq!(tool_msgs(&out.requests[1]), vec![told(item)], "{}", what);
+            assert_eq!(out.done_results, vec![format!("⚠️ Not shown: {} is in Beta", item)], "{}", what);
+            assert_eq!(out.done_tool_calls.len(), 1, "{}", what);
+            assert_eq!(out.done_tool_calls[0]["offered"], offered, "{}", what);
+        }
+    }
+
+    /// Question 4: only the user moves between places, so Home is offered too.
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_project_session_asked_to_go_home_offers_it_1215() {
+        let f = seeded();
+        let out = run(vec![calls_body(&[("navigate_home", "{}")])], in_alpha(), &f.db).await;
+        assert_nothing_opened(&out, "navigate_home");
+        assert_eq!(tool_msgs(&out.requests[1]), vec![HOME_TOLD.to_string()]);
+        assert_eq!(out.done_results, vec!["⚠️ Not shown: Home is outside this project".to_string()]);
+        assert_eq!(out.done_tool_calls[0]["offered"], serde_json::json!({ "view": "home" }));
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_home_session_shows_any_project_1215() {
+        // Home sends no project. The sentinel means Home too.
+        for context in [None, Some(serde_json::json!({ "deskProjectId": "p-1" })), Some(serde_json::json!({ "projectId": "workspace" }))] {
+            for (name, args) in [
+                ("show_view", r#"{"project_id":"Beta"}"#),
+                ("show_view", r#"{"project_id":"Beta","folder_id":"Design"}"#),
+                ("show_view", r#"{"view":"project_config","project_id":"Beta"}"#),
+                ("navigate", r#"{"note_id":"Beta plan"}"#),
+                ("navigate", r#"{"project_id":"Beta"}"#),
+                ("navigate_home", "{}"),
+            ] {
+                let f = seeded();
+                let out = run(vec![calls_body(&[(name, args)])], context.clone(), &f.db).await;
+                assert_eq!(out.navigates.len(), 1, "{:?} {} {}: {:?}", context, name, args, out.done_results);
+                assert_eq!(out.done_tool_calls[0]["opened"], out.navigates[0], "{} {}", name, args);
+                assert!(out.done_tool_calls[0].get("offered").is_none(), "{} {}", name, args);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_project_session_shows_its_own_items_and_the_pages_1215() {
+        for (name, args) in [
+            ("show_view", "{}"),
+            ("show_view", r#"{"project_id":"Alpha"}"#),
+            ("show_view", r#"{"folder_id":"Drafts"}"#),
+            ("show_view", r#"{"view":"project_config"}"#),
+            ("show_view", r#"{"view":"settings"}"#),
+            ("navigate", r#"{"note_id":"Alpha plan"}"#),
+            ("navigate", r#"{"note_id":"Loose note"}"#),
+            ("navigate", r#"{"project_id":"Alpha"}"#),
+            ("navigate", r#"{"project_id":"f-1"}"#),
+            ("show_due_today", "{}"),
+            ("navigate_all_projects", "{}"),
+            ("navigate_all_tasks", "{}"),
+            ("navigate_trash", "{}"),
+            ("navigate_jobs", "{}"),
+            ("create_note", r#"{"title":"Fresh","project_id":"p-1"}"#),
+            ("create_sheet", r#"{"title":"Grid","project_id":"p-1","columns":[{"name":"A","type":"text"}]}"#),
+        ] {
+            let f = seeded();
+            let out = run(vec![calls_body(&[(name, args)])], in_alpha(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{} {}: {:?}", name, args, out.done_results);
+            assert_eq!(out.done_tool_calls[0]["opened"], out.navigates[0], "{} {}", name, args);
+            assert!(out.done_tool_calls[0].get("offered").is_none(), "{} {}", name, args);
+        }
+    }
+
+    /// The onboarding and create-agent chats, and a background job, are as they were.
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn workshop_chats_and_jobs_are_unchanged_1215() {
+        let beta = ("show_view", r#"{"project_id":"Beta"}"#);
+        let f = seeded();
+        let workshop = Some(serde_json::json!({ "projectId": crate::notes::WORKSHOP_SCOPE_ID }));
+        let out = run(vec![calls_body(&[beta])], workshop, &f.db).await;
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.done_results);
+        let job = Some(serde_json::json!({ "jobProjectId": "p-1" }));
+        for call in [beta, ("navigate", r#"{"note_id":"Beta plan"}"#), ("navigate_home", "{}")] {
+            let f = seeded();
+            let out = run_as(vec![calls_body(&[call])], job.clone(), &f.db, TurnOrigin::Job, None).await;
+            assert_nothing_opened(&out, call.0);
+            assert_eq!(tool_msgs(&out.requests[1]), vec!["Not available in a background job.".to_string()], "{}", call.0);
+            assert!(out.done_tool_calls[0].get("offered").is_none(), "{}", call.0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn the_offer_reaches_no_provider_request_1215() {
+        let f = seeded();
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Beta"}"#)])], in_alpha(), &f.db).await;
+        assert!(out.done_tool_calls[0].get("offered").is_some(), "sanity: {:?}", out.done_tool_calls);
+        assert!(out.requests.len() == 2 && out.requests.iter().all(|r| !r.contains("offered")), "{:?}", out.requests);
+        // A later message sends the saved calls again: every adapter goes through these two.
+        let saved = serde_json::Value::Array(out.done_tool_calls.clone());
+        let calls = crate::ai::canonical_format::detect_and_normalize_stored_tool_calls(&saved);
+        for wire in [
+            crate::ai::canonical_format::canonical_to_openai_wire(&calls),
+            crate::ai::canonical_format::canonical_to_anthropic_wire(&calls),
+        ] {
+            assert!(wire.to_string().contains("show_view") && !wire.to_string().contains("offered"), "{}", wire);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn a_refused_target_leaves_room_for_an_own_view_in_the_same_reply_1215() {
+        let beta = ("navigate", r#"{"note_id":"Beta plan"}"#);
+        let own = ("show_view", r#"{"project_id":"Alpha"}"#);
+        // In one batch, in the next round, and with the own view already waiting to open.
+        for (replies, refused, opened) in [
+            (vec![calls_body(&[beta, own])], 0, 1),
+            (vec![calls_body(&[beta]), calls_body(&[own])], 0, 1),
+            (vec![calls_body(&[own, beta])], 1, 0),
+        ] {
+            let f = seeded();
+            let out = run(replies, in_alpha(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{:?}", out.done_results);
+            assert_eq!(out.navigates[0]["project_id"], "p-1");
+            assert_eq!(out.done_tool_calls[opened]["opened"], out.navigates[0], "{:?}", out.done_tool_calls);
+            assert!(out.done_tool_calls[opened].get("offered").is_none(), "{:?}", out.done_tool_calls);
+            assert_eq!(out.done_tool_calls[refused]["offered"]["note_id"], "n-2", "{:?}", out.done_tool_calls);
+            assert!(out.done_tool_calls[refused].get("opened").is_none(), "{:?}", out.done_tool_calls);
+            assert!(!out.done_results.iter().any(|r| r == ONE_VIEW_LOG), "{:?}", out.done_results);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_prefers_the_sessions_own_note_by_title_1215() {
+        // The exact title, and part of a title.
+        for (asked, own, first) in [("Plan", "n-1p", "n-2p"), ("a pla", "n-1", "n-2")] {
+            let args = serde_json::json!({ "note_id": asked }).to_string();
+            let f = seeded();
+            let out = run(vec![calls_body(&[("navigate", &args)])], in_alpha(), &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", asked, out.done_results);
+            assert_eq!(out.navigates[0]["note_id"], own, "{}", asked);
+            // Home has no project of its own: the first match, as before.
+            let out = run(vec![calls_body(&[("navigate", &args)])], None, &f.db).await;
+            assert_eq!(out.navigates[0]["note_id"], first, "{}", asked);
+        }
+    }
+
+    /// Every way the loop's source could set a view without the place check. `PlacedView` holds a view that
+    /// passed it: its field is private to its module and only `check` makes one, so the compiler does the rest.
+    fn unchecked_views(src: &str) -> Vec<String> {
+        let span = |from: String, to: &str| -> String {
+            let rest = src.find(&from).map(|at| &src[at..]).unwrap_or("");
+            rest[..rest.find(to).unwrap_or(rest.len())].to_string()
+        };
+        let module = span(["mod placed_", "view {"].concat(), "\n}\n");
+        let run_loop = span(["pub(crate) async fn run_agent_", "loop<"].concat(), "\n}\n");
+        let mut out = Vec::new();
+        if !module.contains("struct PlacedView(serde_json::Value);") {
+            out.push("PlacedView's field must be private".to_string());
+        }
+        // The type's own line, and the one place `check` makes it.
+        let made = module.matches("PlacedView(").count();
+        if made != 2 {
+            out.push(format!("only check may make a PlacedView, found {} uses", made));
+        }
+        if run_loop.matches("let mut navigate_action: Option<PlacedView> = None;").count() != 1 {
+            out.push("the reply's view must be an Option<PlacedView>".to_string());
+        }
+        let sent = run_loop.matches("\"navigate\": ").count();
+        if sent == 0 || sent != run_loop.matches("\"navigate\": navigate_action,").count() {
+            out.push(format!("every done event must send navigate_action ({} send a view)", sent));
+        }
+        out
+    }
+
+    #[test]
+    fn every_view_a_tool_sets_goes_through_the_place_check_1215() {
+        let src = include_str!("chat.rs");
+        assert_eq!(unchecked_views(src), Vec::<String>::new());
+        // INJECTION PROOF: each way round the check is caught.
+        let field = ["struct PlacedView(", "serde_json::Value);"].concat();
+        let made = ["Ok(Placed", "View("].concat();
+        let kept = ["let mut navigate_action: Option<", "PlacedView>"].concat();
+        let sent = ["\"navigate\": ", "navigate_action,"].concat();
+        for (from, to) in [
+            (field.clone(), field.replace("(serde", "(pub serde")),
+            (made.clone(), format!("{}x)); {}", made, made)),
+            (kept.clone(), kept.replace("PlacedView", "serde_json::Value")),
+            (sent.clone(), sent.replace("navigate_action", "other_view")),
+        ] {
+            assert!(src.contains(&from), "sanity: {}", from);
+            assert_ne!(unchecked_views(&src.replacen(&from, &to, 1)), Vec::<String>::new(), "{} -> {}", from, to);
+        }
+    }
+}
