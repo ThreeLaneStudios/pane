@@ -780,7 +780,9 @@
     }];
 
     // Re-register callbacks so stream updates go to THIS component
-    const newCallbacks = createStreamCallbacks({ ...turnFor(threadId, ''), deskProjectId: null }, placeholderId);
+    // #1215: the message it answers is the session's last user row. The memory rule counts its words when the reply ends.
+    const asked = allMessages.filter((m) => m.thread_id === threadId && m.role === 'user').at(-1)?.content ?? '';
+    const newCallbacks = createStreamCallbacks({ ...turnFor(threadId, asked), deskProjectId: null }, placeholderId);
     streamManager.reattachCallbacks(threadId, newCallbacks);
   }
 
