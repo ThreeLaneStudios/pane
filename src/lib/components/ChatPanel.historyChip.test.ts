@@ -72,3 +72,24 @@ describe('#924 the chip under a reply', () => {
     expect(chips(container).length).toBe(0);
   });
 });
+
+describe('#1215 the buttons under a reply that was not shown something', () => {
+  const offered = (...targets: unknown[]) => JSON.stringify(targets.map((o, i) => ({ id: `c${i}`, name: 'navigate', params: {}, offered: o })));
+  const BETA = { view: 'kanban', project_id: 'p-2', project_name: 'Beta' };
+  const GAMMA = { view: 'kanban', project_id: 'p-3', project_name: 'Gamma' };
+  const labels = (c: HTMLElement) => Array.from(chips(c)).map((e) => e.textContent?.trim());
+
+  it('#1215 two refused projects give two buttons, and the same project one, after "Tools used"', () => {
+    const { container } = mount([reply({ tool_calls: offered(BETA, GAMMA, BETA) })]);
+    expect(labels(container)).toEqual(['Open Beta', 'Open Gamma']);
+    const order = Array.from(container.querySelectorAll('.tool-calls-section, .history-chip')).map((e) => e.classList[0]);
+    expect(order).toEqual(['tool-calls-section', 'history-chip', 'history-chip']);
+  });
+
+  it('beside what the same reply did open, the chip comes first', () => {
+    const calls = [...JSON.parse(offered(BETA)), ...JSON.parse(CALLS)];
+    const { container } = mount([reply({ tool_calls: JSON.stringify(calls) })]);
+    expect(labels(container)[0]).toContain('Trash');
+    expect(labels(container)[1]).toBe('Open Beta');
+  });
+});

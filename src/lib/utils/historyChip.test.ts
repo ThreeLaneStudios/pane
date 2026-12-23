@@ -16,6 +16,8 @@ import {
   isShowing,
   lookupNote,
   missingChipRules,
+  offerLabel,
+  readOffers,
   readOpened,
 } from './historyChip';
 
@@ -88,6 +90,41 @@ describe('#924 reading the target from the saved call', () => {
     expect(read({ view: 'home' })).toBeNull();
     expect(read({ view: 'settings' })).toBeNull();
     expect(read({ view: 'project_config' })).toBeNull();
+  });
+});
+
+describe('#1215 reading the offers from the saved calls', () => {
+  const offers = (...targets: unknown[]) =>
+    JSON.stringify(targets.map((o, i) => ({ id: `c${i}`, name: 'tool', params: {}, ...(o ? { offered: o } : {}) })));
+  const BETA = { view: 'kanban', project_id: 'p-2', project_name: 'Beta' };
+  const BETA_NOTE = { note_id: 'n-2', project_id: 'p-2', note_title: 'Beta plan', project_name: 'Beta' };
+
+  it('#1215 two refused projects are two offers, and the same project once, with what was asked for first', () => {
+    const got = readOffers(offers(null, BETA_NOTE, NOTE, BETA));
+    expect(got.map((o) => [o.projectId, o.view, o.noteId])).toEqual([['p-2', 'note_editor', 'n-2'], ['p-1', 'note_editor', 'n-1']]);
+  });
+
+  it('Home is an offer, once, and never a chip', () => {
+    expect(readOffers(offers({ view: 'home' }, { view: 'home' })).map((o) => o.view)).toEqual(['home']);
+    expect(readOpened(calls({ view: 'home' }))).toBeNull();
+  });
+
+  it('an offer is not a chip, a chip is not an offer, and a bad one is nothing', () => {
+    expect(readOpened(offers(BETA))).toBeNull();
+    expect(readOffers(calls(BETA))).toEqual([]);
+    for (const raw of [undefined, null, '', 'not json', '{}', '[]', offers('home', { view: 'trash' }, { view: 'kanban' }, {})]) {
+      expect(readOffers(raw as any), String(raw)).toEqual([]);
+    }
+  });
+
+  it('#1215 an offer reads "Open <project>", with the live name, and Home reads "Go to Home"', () => {
+    const text = (o: unknown, note: any = null, projects = PROJECTS) => offerLabel(readOffers(offers(o))[0], projects, note);
+    expect(text({ ...BETA, project_name: 'Old name' })).toBe('Open Beta');
+    expect(text(BETA_NOTE)).toBe('Open Beta');
+    expect(text({ view: 'project_config', project_id: 'p-2', project_name: 'Beta' })).toBe('Open Beta');
+    expect(text(BETA, null, []), 'before the projects load').toBe('Open Beta');
+    expect(text(BETA_NOTE, { project_id: 'p-1' }), 'a note that has moved').toBe('Open Alpha');
+    expect(text({ view: 'home' })).toBe('Go to Home');
   });
 });
 
