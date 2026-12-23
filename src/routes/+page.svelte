@@ -30,6 +30,8 @@
   import { navigateTo } from '$lib/services/navigation';
   import { openNoteFromSwitcher } from '$lib/utils/quickSwitcherOpen';
   import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
+  import { openLaunchPlace, openPlace, startPlaceRule } from '$lib/services/openPlace';
+  import { HOME_PROJECT_ID } from '$lib/stores/sessionGroups';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
   import { nextDeskPhase, initialDeskPhase, type DeskPhase } from '$lib/utils/deskMotion';
   import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, type ChatTokens } from '$lib/utils/chatLayout';
@@ -448,6 +450,8 @@
 
   onMount(() => {
     checkOnboarding();
+    // #1215 (§42.2): a project's session only ever sits beside its own project's things.
+    const stopPlaceRule = startPlaceRule();
 
     // Listen for template shortcut from Editor (TipTap intercepts Cmd+Shift+T)
     const templateHandler = () => { showTemplates = true; };
@@ -507,12 +511,8 @@
       // Ensure chat sidebar is always open in the new layout
       $chatSidebarOpen = true;
 
-      try {
-        // Initialize canvas to home state immediately (no filesystem reads)
-        navigateTo({ view: 'home' });
-      } catch (e) {
-        console.error('Failed to initialize:', e);
-      }
+      // Home at once (no filesystem reads), then the board of the project the user was in (#1215).
+      openLaunchPlace().catch((e) => console.error('Failed to initialize:', e));
 
       // All filesystem reads happen in background after app is visible
       setTimeout(async () => {
@@ -526,6 +526,7 @@
     })();
 
     return () => {
+      stopPlaceRule();
       window.removeEventListener('pane-show-templates', templateHandler);
       window.removeEventListener('keydown', captureTemplateShortcut, { capture: true });
       window.removeEventListener('pane-new-note-blocked', newNoteBlockedHandler);
@@ -749,7 +750,7 @@
     // Cmd+1: Home
     if (meta && e.key === '1') {
       e.preventDefault();
-      navigateTo({ view: 'home' });
+      void openPlace(HOME_PROJECT_ID);
     }
 
     // Cmd+2: All Projects

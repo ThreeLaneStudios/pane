@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
-import { HOME, forwardWindowEvents, makePlaceBackend, mkProject, mkSession, type PlaceBackend } from '$lib/test-helpers/placeBackend';
+import { HOME, forwardWindowEvents, makePlaceBackend, mkProject, mkSession, settle, type PlaceBackend } from '$lib/test-helpers/placeBackend';
 
 const h = vi.hoisted(() => ({ invoke: vi.fn(), stream: [] as Array<(e: any) => void> }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke, convertFileSrc: (p: string) => p }));
@@ -139,5 +139,24 @@ describe('each session keeps its own reply state', () => {
     expect(streams()[0].args.messages.at(-1).content).toBe('question for A');
     expect(streams()[0].args.context.projectId).toBe('proj-a');
     expect(stopButton()).toBeNull();
+  });
+
+  it.each([
+    ['at its own word count', 'please remember that my launch is on Friday', 1],
+    ['and a short one is still skipped', 'thanks', 0],
+  ])('#1215 a reply taken up again after the chat was away still counts the message it answers: %s', async (_name, text, jobs) => {
+    const queued: string[] = [];
+    h.invoke.mockImplementation(async (cmd: string, args: any) => (cmd === 'ai_enqueue_extraction' ? queued.push(args.threadId) : cmd === 'ai_status' ? { configured: true } : be.invoke(cmd, args)));
+    const id = await send(text);
+    // The chat goes away (Settings) and comes back while A is still replying.
+    cleanup();
+    render(ChatSidebar, { layoutMode: 'centered', alwaysOpen: true });
+    await open(A);
+    await waitFor(() => expect(stopButton(), 'the reply was taken up again').not.toBeNull());
+    emit({ id, done: true, fullText: 'Noted.' });
+    await waitFor(() => expect(be.messages[A.id].at(-1)!.content).toBe('Noted.'));
+    await waitFor(() => expect(sendButton()).not.toBeNull());
+    await settle();
+    expect(queued).toEqual(Array(jobs).fill(A.id));
   });
 });

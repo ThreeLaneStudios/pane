@@ -17690,7 +17690,9 @@ fn has_messages_sql() -> String {
 }
 
 /// #902 (ADR-0072, §42.8): every non-job session across Home, recovered, and
-/// every existing project, hidden or not, newest-opened first. Sessions of a
+/// every existing project, hidden or not, newest-opened first, and (#1215) the
+/// session of each job on the Jobs page: not a helper's or a wake-up's, and not
+/// an archived one's. Such a session is still never active. Sessions of a
 /// deleted project and workshop-scope rows are left out. `list_sessions` is
 /// unchanged and stays the one-project read.
 #[tauri::command]
@@ -17707,7 +17709,9 @@ pub fn list_all_sessions(db: State<'_, DbState>) -> Result<Vec<SessionListItem>,
         .join(", ");
     let query = format!(
         "SELECT {}, {} AS has_messages FROM chat_sessions s \
-         WHERE s.origin NOT IN ('spawn', 'schedule') \
+         WHERE (s.origin NOT IN ('spawn', 'schedule') \
+              OR EXISTS (SELECT 1 FROM agent_jobs j WHERE j.session_id = s.id \
+                         AND j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL)) \
          AND (s.project_id IN ('workspace', '__recovered__') \
               OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id)) \
          ORDER BY s.last_active_at DESC",
@@ -26785,6 +26789,40 @@ mod tests_902_list_all_sessions {
         let items = list(conn);
         let ids: Vec<&str> = items.iter().map(|i| i.session.id.as_str()).collect();
         assert_eq!(ids, vec![keep.as_str()], "only the non-job session may be returned, got {:?} (spawn {}, sched {})", ids, spawn, sched);
+    }
+
+    /// #1215 (§42.8): the picker lists a job's session only when its job is on the Jobs page: not a
+    /// helper's or a wake-up's, and not an archived one. `list_sessions` still lists no job session.
+    #[test]
+    fn list_all_sessions_lists_a_jobs_page_job_and_no_helper_wake_or_archived_job_1215() {
+        let conn = migrated();
+        seed_project(&conn, "p1");
+        let job = |id: &str, kind: &str, origin: &str, archived: bool| {
+            let sid = session(&conn, "p1", origin);
+            conn.execute(
+                "INSERT INTO agent_jobs (id, kind, brief, agent_id, project_id, session_id, archived_at) \
+                 VALUES (?1, ?2, 'b', 'cap', 'p1', ?3, CASE WHEN ?4 THEN datetime('now') END)",
+                rusqlite::params![id, kind, &sid, archived],
+            ).expect("seed job");
+            sid
+        };
+        let chat = session(&conn, "p1", "user");
+        let recurring = job("recurring", "recurring", "schedule", false);
+        let once = job("once", "once", "schedule", false);
+        job("helper", "spawn", "spawn", false);
+        job("wake", "wake", "schedule", false);
+        job("archived", "recurring", "schedule", true);
+        session(&conn, "p1", "schedule"); // its job was deleted
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>();
+        let mut got: Vec<String> = list_all_sessions(db.clone()).expect("list").into_iter().map(|i| i.session.id).collect();
+        let mut want = vec![chat.clone(), recurring, once];
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        let plain: Vec<String> = list_sessions("p1".into(), true, db).expect("list_sessions").into_iter().map(|s| s.id).collect();
+        assert_eq!(plain, vec![chat], "list_sessions is unchanged");
     }
 
     #[test]

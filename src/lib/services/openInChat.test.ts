@@ -106,7 +106,8 @@ function mkSession(id: string, project_id: string, origin: string, title = 'S') 
 const JOB_P = mkSession('sess-job-p', PROJ_P.id, 'schedule', 'Morning brief');
 const JOB_HOME = mkSession('sess-job-home', 'workspace', 'spawn', 'Home job');
 const PREV = mkSession('sess-prev', 'workspace', 'user', 'Earlier chat');
-const SESSIONS: Record<string, any> = { [JOB_P.id]: JOB_P, [JOB_HOME.id]: JOB_HOME, [PREV.id]: PREV };
+const IN_P = mkSession('sess-in-p', PROJ_P.id, 'user', 'Pinecone chat');
+const SESSIONS: Record<string, any> = { [JOB_P.id]: JOB_P, [JOB_HOME.id]: JOB_HOME, [PREV.id]: PREV, [IN_P.id]: IN_P };
 
 function jobRow(session: any) {
   return {
@@ -220,6 +221,42 @@ beforeEach(() => {
 
 afterEach(() => {
   document.body.innerHTML = '';
+});
+
+// ── #1215: a project's session never sits beside another project's item ──────
+
+describe('#1215 the other direction: the session changes, and the Desk follows only when it must', () => {
+  const deskNow = () => { const { view, context } = get(canvasState); return [view, context.projectId]; };
+
+  it('#1215 Back to a project\'s session beside another project\'s item opens its own board', async () => {
+    setDesk('note_editor', PROJ_Q.id);
+    activeChatThreadId.set(JOB_HOME.id);
+    invokeMock.mockImplementation(async (cmd: string, args: any) => (cmd === 'get_projects' ? [PROJ_P, PROJ_Q] : routeInvoke(cmd, args)));
+    jobSessionBackTarget.set(IN_P.id);
+    const events: any[] = [];
+    const seen = (e: Event) => events.push((e as CustomEvent).detail);
+    globalThis.addEventListener('pane-navigation-complete', seen);
+    await goToJobSessionBackTarget();
+    globalThis.removeEventListener('pane-navigation-complete', seen);
+    expect(get(activeChatThreadId)).toBe(IN_P.id);
+    expect(deskNow()).toEqual(['kanban', PROJ_P.id]);
+    expect(events.map((e) => e.threadId), 'its messages are loaded once').toEqual([IN_P.id]);
+  });
+
+  it('its own item, and a page with no project, stay on the Desk', async () => {
+    const { openSessionInChat } = await importOpenInChat();
+    for (const [view, project] of [['project_config', PROJ_P.id], ['jobs', undefined], ['home', undefined]] as const) {
+      setDesk(view, project);
+      await openSessionInChat(IN_P);
+      expect(deskNow()).toEqual([view, project]);
+    }
+  });
+
+  it('Home\'s session sits beside anything', async () => {
+    const { openSessionInChat } = await importOpenInChat();
+    await openSessionInChat(PREV);
+    expect(deskNow()).toEqual(['kanban', PROJ_Q.id]);
+  });
 });
 
 // ── Red tests 1 to 6: the Desk does not move ────────────────────────────────

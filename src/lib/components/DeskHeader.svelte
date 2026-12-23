@@ -7,8 +7,9 @@
    * moves or remounts when the page inside the frame changes. One band for every
    * page that shows something from a project:
    *
-   * - left: the category dot, the project name, and (on a note or sheet) the
-   *   item's folder;
+   * - left: the category dot, the project name (a button: it names a place, so it
+   *   opens the project's board and moves the chat there, #1215), and (on a note or
+   *   sheet) the item's folder;
    * - right: Board (only on a note or sheet), New Sheet (the sheet cards' grid
    *   glyph), New Note (the plus), and a labelled "Project settings" (it shortens
    *   to "Settings" first when narrow, never an icon, and never the left menu's Settings
@@ -44,6 +45,7 @@
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { resolveBandLayout, type BandBoxes, type BandLayout } from '$lib/utils/newSheetButtonLayout';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
+  import { openPlace } from '$lib/services/openPlace';
   import { PAGE_TITLES } from '$lib/utils/deskPageTitles';
 
   const FULL_LAYOUT: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
@@ -232,7 +234,9 @@
         aria-label={categoryDotShown ? categoryLabel : undefined}
         title={categoryDotShown ? categoryLabel : undefined}
       ></span>
-      <h2 class="desk-band__name" data-testid="desk-band-name" use:titleWhenCut={projectName}>{projectName}</h2>
+      <h2 class="desk-band__place">
+        <button type="button" class="desk-band__name desk-band__name--place" data-testid="desk-band-name" use:titleWhenCut={projectName} onclick={() => { if (namedProjectId) void openPlace(namedProjectId); }}>{projectName}</button>
+      </h2>
       {#if folderName}
         <span class="desk-band__sep" aria-hidden="true">/</span>
         <span class="desk-band__folder" data-testid="desk-band-folder" use:titleWhenCut={folderName}>{folderName}</span>
@@ -433,6 +437,32 @@
     font-weight: 600;
     line-height: 1.2;
     color: var(--fg-1);
+  }
+
+  /* The project name is a button that reads as the title it is. */
+  .desk-band__place {
+    flex: 0 1 auto;
+    display: flex;
+    min-width: 0;
+    margin: 0;
+  }
+
+  .desk-band__name--place {
+    padding: 0;
+    border: none;
+    background: none;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .desk-band__name--place:hover {
+    color: var(--accent);
+  }
+
+  .desk-band__name--place:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .desk-band__sep {

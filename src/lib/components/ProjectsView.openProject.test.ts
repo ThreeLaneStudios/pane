@@ -5,8 +5,8 @@
  * on the row opens the project's settings; the star does neither. The row is a tab stop and Enter
  * or Space opens it only when the row itself has focus.
  *
- * `goToBoard` is the real function (boardReturn.ts), so its effect is read through the one
- * `navigateTo` it calls: no second `kanban` navigation is written in this file.
+ * `openPlace` is the real function (#1215: the row names a place), so its effect on the Desk is read
+ * through the one `navigateTo` it calls: no second `kanban` navigation is written in this file.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { tick } from 'svelte';
@@ -108,6 +108,6 @@ describe('All Projects: a row opens the board (#1161)', () => {
     const src = readFileSync(resolve(__dirname, 'ProjectsView.svelte'), 'utf8');
     expect(src).not.toMatch(/\$activeNotebook|activeNotebook/);
     expect(src).not.toMatch(/view:\s*['"]kanban['"]/);
-    expect(src).toMatch(/goToBoard\(/);
+    expect(src).toMatch(/openPlace\(project\.id\)/);
   });
 });

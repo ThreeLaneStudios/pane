@@ -6,19 +6,22 @@
    * The one session switcher, in the chat's band (ChatHeader, #1215). Closed,
    * it is the band's own parts: the picker (the open session's name), a Job
    * tag on a job's session, Crew, and New session (not on a job's session).
-   * The band draws the place, so nothing here repeats it. Open, it is a list
-   * grouped by Home and then each project, with search, a Hidden list per
-   * group, and each row's "..." menu (Rename and Hide, or Unhide in a Hidden
-   * list). No move between groups, no delete.
+   * The band draws the place, so nothing here repeats it. Open, it is a list of
+   * the current place's sessions and then Home's (on Home, only Home's; #1215),
+   * with search, a Hidden list per group, each row's "..." menu (Rename and
+   * Hide, or Unhide in a Hidden list), and "New session in <place>" last. No
+   * move between groups, no delete. The current place is the open session's
+   * own, never the page on the Desk.
    *
-   * The closed picker reads `openSessionRecord`, never the list: a job session
-   * is open but is in no list. The list comes from `sessionGroups` (#903) and
-   * is not filtered again here. The store is subscribed only while the list
+   * The closed picker reads `openSessionRecord`, never the list. The list comes
+   * from `sessionGroups` (#903), through `groupsForPlace`. The store is subscribed only while the list
    * is open, so a closed switcher costs no backend call.
    *
    * Picking a row sends `switch_session`, clears `jobSessionBackTarget`, then
-   * hands the session to `openSessionInChat` (#904): one open path. New
-   * session opens the New session window, which always opens on Home; what it
+   * hands the session to `openSessionInChat` (#904): one open path. A job's
+   * session (tagged Job, with no menu) is a visit, so it sets the back target
+   * instead. New session opens the New session window on the current place; the
+   * window stays open if the chat moves, and the list and crew box close. What it
    * returns (the chosen group and the optional Name) goes through
    * `createSessionInGroup` (#906).
    *
@@ -26,7 +29,7 @@
    * `SessionRow` owns the disabled item's tooltip and takes the reason from
    * here; a note under the open row says the same.
    */
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import SessionRow from '$lib/components/SessionRow.svelte';
   import NewSessionSheet from '$lib/components/NewSessionSheet.svelte';
@@ -36,7 +39,8 @@
     sessionGroupsFailed,
     refreshSessionGroups,
     HOME_PROJECT_ID,
-    RECOVERED_PROJECT_ID,
+    groupsForPlace,
+    placeOf,
     type SessionGroup,
   } from '$lib/stores/sessionGroups';
   import { openSessionRecord } from '$lib/stores/openSessionRecord';
@@ -45,7 +49,7 @@
   import * as api from '$lib/api';
   import { openSessionInChat } from '$lib/services/openInChat';
   import { createSessionInGroup } from '$lib/services/createSessionInGroup';
-  import { isJobSessionOrigin } from '$lib/services/jobSessionBack';
+  import { isJobSessionOrigin, recordJobSessionEntry } from '$lib/services/jobSessionBack';
   import { capCrewChips, filterConnectedAgents, parseCrewAgentIds } from '$lib/utils/agentDisplay';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
   import type { Agent, CategoryWithColor, Session, SessionListItem } from '$lib/types';
@@ -101,13 +105,11 @@
 
   /** Home for the home and recovered scopes, otherwise the project's own name. */
   function groupName(projectId: string): string {
-    if (projectId === HOME_PROJECT_ID || projectId === RECOVERED_PROJECT_ID) return 'Home';
+    if (placeOf(projectId) === HOME_PROJECT_ID) return 'Home';
     return $projects.find((p) => p.id === projectId)?.name ?? '';
   }
   /** The open session's group. A recovered session belongs to Home. */
-  const openGroupId = $derived(
-    !record || record.project_id === RECOVERED_PROJECT_ID ? HOME_PROJECT_ID : record.project_id,
-  );
+  const openGroupId = $derived(placeOf(record?.project_id));
   const openGroupName = $derived(groupName(openGroupId));
   const nameText = $derived(record ? openTitle : 'Choose a session');
   /** The accessible name carries the place too: on a narrow chat the band shows it only as a dot. */
@@ -138,6 +140,15 @@
   $effect(() => {
     if (!open) return;
     return sessionGroups.subscribe((g) => { groupList = g; });
+  });
+
+  // #1215: the chat moved. The list and the crew box were the old session's; the New session window stays.
+  $effect(() => {
+    void openId;
+    untrack(() => {
+      closePanel(false);
+      editCrewOpen = false;
+    });
   });
 
   // Focus the search box when the list opens.
@@ -173,11 +184,11 @@
 
   const searching = $derived(query.trim() !== '');
   const shownGroups = $derived(
-    groupList
+    groupsForPlace(groupList, openGroupId)
       .map((g) => {
         const visible = g.visible.filter((s) => matchesSearchQuery(getSessionDisplayTitle(s), query));
         const hidden = g.hidden.filter((s) => matchesSearchQuery(getSessionDisplayTitle(s), query));
-        return { projectId: g.projectId, visible, hidden, totalVisible: g.visible.length };
+        return { projectId: g.projectId, visible, hidden, lastVisible: g.visible.filter((s) => !isJobSessionOrigin(s.origin)).length === 1 };
       })
       .filter((g) => {
         if (searching) return g.visible.length > 0 || g.hidden.length > 0;
@@ -223,8 +234,10 @@
     errorMsg = null;
     console.log('[SESSION-SWITCHER] Switching to session:', id);
     try {
+      const from = openId;
       const target = await api.switchSession(id);
-      jobSessionBackTarget.set(null);
+      if (isJobSessionOrigin(target.origin)) recordJobSessionEntry(from, id);
+      else jobSessionBackTarget.set(null);
       await openSessionInChat(target);
     } catch (e) {
       console.error('[SESSION-SWITCHER] switch failed:', e);
@@ -447,13 +460,14 @@
                     session={asRow(item)}
                     allAgents={agents}
                     compact={true}
-                    isLastVisible={item.id === openId || g.totalVisible === 1}
+                    isJob={isJobSessionOrigin(item.origin)}
+                    isLastVisible={item.id === openId || g.lastVisible}
                     hideDisabledReason={item.id === openId ? OPEN_ROW_HIDE_REASON : undefined}
                     onSwitch={(s) => pick(s.id)}
                     onHide={hideRow}
                     onRename={renameRow}
                   />
-                  {#if item.id === openId}
+                  {#if item.id === openId && !isJobSessionOrigin(item.origin)}
                     <p class="ss-open-note" data-testid="ss-open-note">Open now. Switch to another session to hide it.</p>
                   {/if}
                 </div>
@@ -492,6 +506,7 @@
           <p class="ss-empty">No sessions match "{query}"</p>
         {/if}
       </div>
+      <button type="button" class="ss-new-here" data-ss-nav data-testid="ss-new-here" onclick={startNew}>New session in {openGroupName}</button>
     </div>
   {/if}
 
@@ -499,6 +514,7 @@
     <NewSessionSheet
       agents={pickerAgents}
       projects={$projects}
+      initialProjectId={openGroupId}
       {categories}
       onConfirm={confirmNew}
       onCancel={() => { sheetOpen = false; }}
@@ -616,6 +632,7 @@
   .ss-crew:focus-visible,
   .ss-group-head:focus-visible,
   .ss-hidden-toggle:focus-visible,
+  .ss-new-here:focus-visible,
   .ss-retry:focus-visible,
   .ss-search:focus-visible {
     outline: 2px solid var(--accent, #00e4e4);
@@ -742,6 +759,24 @@
     font-size: 11px;
     cursor: pointer;
   }
+  /* The list's last row, under the scroll box: the place's name may be long, so it is cut. */
+  .ss-new-here {
+    flex: none;
+    margin-top: var(--due-row-pad-y);
+    padding: var(--due-row-pad-y) var(--chat-band-session-pad-x);
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: var(--due-font-meta);
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .ss-new-here:hover { background: var(--overlay-hover); }
   .ss-open-note {
     margin: 0 0 4px 22px;
     font-size: 11px;

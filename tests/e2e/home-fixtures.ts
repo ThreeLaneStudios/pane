@@ -41,6 +41,7 @@ export async function setupHomeView(
         model: 'mock-model',
       }));
       const PROJECTS_OVERRIDE = ${projectsJson};
+      let sessionOpened = false;
       window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
         if (cmd === 'get_startup_status') return { phase: 'ready', message: null };
         if (cmd === 'should_show_onboarding') return false;
@@ -53,6 +54,12 @@ export async function setupHomeView(
         // mount. list_projects/sync_projects_with_notebooks covered too
         // in case another call site still uses either.
         if ((cmd === 'get_projects' || cmd === 'list_projects' || cmd === 'sync_projects_with_notebooks') && PROJECTS_OVERRIDE !== null) return PROJECTS_OVERRIDE;
+        // #1215: the last session used in a place. Asked for Home before any session is open (the
+        // launch), the base mock answers as it always has, so a page that only boots looks the same.
+        if (cmd === 'set_viewing_session' && args && args.sessionId) sessionOpened = true;
+        if (cmd === 'get_active_session' && (sessionOpened || args.projectId !== 'workspace')) {
+          return { id: 'last_in_' + args.projectId, project_id: args.projectId, title: 'Last session here', origin: 'user', agent_id: null, crew_agent_ids: null, created_at: '2026-12-01T10:00:00Z', last_active_at: '2026-12-01T10:00:00Z', hidden_at: null, is_active: true };
+        }
         return originalInvoke(cmd, args);
       };
     })();

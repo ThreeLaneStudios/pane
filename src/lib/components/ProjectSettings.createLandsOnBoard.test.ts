@@ -92,7 +92,7 @@ describe('#1140 create lands on the new project\'s board', () => {
   it('source guard: handleCreate goes to the board, not to project_config', () => {
     const src = readFileSync('src/lib/components/ProjectSettings.svelte', 'utf8');
     const body = src.slice(src.indexOf('async function handleCreate'), src.indexOf('async function handleCreate') + 1800);
-    expect(body).toContain("view: 'kanban'");
+    expect(body).toContain('openPlace(project.id)');
     expect(body).not.toContain("view: 'project_config'");
   });
 });

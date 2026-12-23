@@ -92,7 +92,8 @@ describe('#1121 the header has no back arrow', () => {
     const { container } = await mountBoard(mkProject('p-a', 'Alpha', 'Work'));
     await settle();
     expect(container.querySelector('[data-testid="desk-band"] .back-btn')).toBeNull();
-    expect(headerLeft(container).querySelector('button')).toBeNull();
+    // #1215: the project name itself is a button. It is the only one, and it is inside the h2.
+    expect(Array.from(headerLeft(container).querySelectorAll('button')).map((b) => b.parentElement!.tagName)).toEqual(['H2']);
     for (const el of Array.from(container.querySelectorAll('[title], [aria-label]'))) {
       expect(`${el.getAttribute('title') ?? ''} ${el.getAttribute('aria-label') ?? ''}`).not.toMatch(/notebook/i);
     }
@@ -250,7 +251,8 @@ describe('#1121 the dot is for sight and for screen readers', () => {
     expect(dot.getAttribute('title')).toBe('Work');
     expect(dot.hasAttribute('tabindex')).toBe(false);
     expect(dot.matches('button, a, [onclick]')).toBe(false);
-    expect(container.querySelectorAll('[data-testid="desk-band"] .desk-band__left button')).toHaveLength(0);
+    // #1215: the project name is a button; the dot is not one, and is not in it.
+    expect(dot.closest('button')).toBeNull();
     const canvasBefore = JSON.stringify(get(canvasState));
     const activeBefore = get(activeProject);
     await fireEvent.click(dot);
