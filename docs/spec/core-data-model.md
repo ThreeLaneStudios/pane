@@ -179,7 +179,8 @@ All four live consumers (`api.searchNotes`, `api.searchNotesByTitle`, `api.searc
 
 | Source tag | Origin |
 | --- | --- |
-| `pending_ai_edit`, `ai_edit`, `ai_append`, `ai_synthesis` | AI edit paths (`ai::tools`, `ai::scheduler`) |
+| `ai_edit`, `ai_append`, `ai_synthesis` | AI edit paths (`ai::tools`, `ai::scheduler`) |
+| `pending_ai_edit` | no longer written (#1238); older rows stay in history and are never applied |
 | `pre_restore` | restore pre-state snapshot (`versions.rs`) |
 | **`manual_edit`** | **manual editor checkpoint (new — #309)** |
 

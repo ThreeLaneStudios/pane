@@ -3195,7 +3195,7 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
     // Resolve note_id (title → UUID)
     let note_id = resolve_note_id(&conn, note_id_raw)?;
 
-    // Phase 3: Check if this is a protected note type (soul/rules)
+    // A set note_type marks a system doc, Soul and Rules included (#1238).
     let note_type: Option<String> = conn
         .query_row(
             "SELECT note_type FROM notes WHERE id = ?1",
@@ -3205,31 +3205,12 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
         .ok()
         .flatten();
 
-    let is_protected = matches!(note_type.as_deref(), Some("soul") | Some("rules"));
-
-    // Check if onboarding is in progress — skip protection during onboarding
+    // Check if onboarding is in progress — the content-loss guard is off during it
     let onboarding_active = {
         let val = crate::database::get_ai_setting(&conn, "onboarding_completed")
             .unwrap_or_else(|| "false".to_string());
         val != "true"
     };
-
-    // If protected and content is being changed, save as pending and emit event
-    if is_protected && !onboarding_active {
-        if let Some(content) = params["content"].as_str() {
-            // Save proposed edit as pending version
-            if let Err(e) =
-                crate::versions::save_version(&conn, &note_id, content, "pending_ai_edit")
-            {
-                eprintln!(
-                    "[MEMORY-ERROR] Failed to save pending_ai_edit version for note {}: {}",
-                    note_id, e
-                );
-            }
-            let nt = note_type.as_deref().unwrap_or("unknown");
-            return Ok(format!("PROTECTED_EDIT:{}:{}:The AI wants to edit your {} note. Please review and approve in the app.", note_id, nt, nt));
-        }
-    }
 
     // Content-loss guard for ALL system notes (any note with note_type set)
     // Prevents AI from accidentally rewriting/summarizing system notes
@@ -18771,7 +18752,7 @@ mod workshop_sentinel_scope_tests {
              );",
         )
         .unwrap();
-        // onboarding_completed = true so the protected/system-note guards in
+        // onboarding_completed = true so the system-note guard in
         // execute_edit_note (which are gated on onboarding being finished)
         // behave like a normal post-onboarding session for these tests.
         conn.execute(
@@ -18934,8 +18915,8 @@ mod workshop_sentinel_scope_tests {
     }
 
     /// Create-agent context: onboarding_completed=true, workshop note has no
-    /// note_type → is_protected=false → edit goes through direct write path,
-    /// not pending-approval diversion. Proves AgentCreateOverlay mid-workshop
+    /// note_type → edit goes through the direct write path, with nothing left
+    /// waiting for approval. Proves AgentCreateOverlay mid-workshop
     /// edits work when the main onboarding is already finished.
     #[test]
     fn test_execute_edit_note_create_agent_context_no_approval_diversion() {
