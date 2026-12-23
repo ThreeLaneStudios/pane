@@ -1944,6 +1944,7 @@
     color: #e0e0e0;
     padding: 12px 16px;
     border-radius: 12px;
+    white-space: pre-wrap;
   }
 
   /* #1706: collapsed user message */
