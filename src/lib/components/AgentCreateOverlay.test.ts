@@ -431,3 +431,37 @@ describe('D — forced-create (provider switch) skips the runtime/model picker',
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// E — Slug preview matches the saved slug (generate_slug in agents.rs)
+// ---------------------------------------------------------------------------
+
+describe('E — slug preview matches the saved slug (#1174)', () => {
+  it.each([
+    ['José Zoë', 'josé-zoë'],
+    ['Ann  Lee', 'ann--lee'],
+    ['Ann\u00a0Lee', 'annlee'],
+    ['Привет Мир', 'привет-мир'],
+    ['R2-D2 (v½)', 'r2-d2-v½'],
+    ['हिन्दी', 'हिनदी'],
+    ['Jose\u0301', 'jose'],
+    ['  Research Agent  ', 'research-agent'],
+  ])('previews %j as %j', async (name, expected) => {
+    const { container } = render(AgentCreateOverlay, {
+      props: {
+        onClose: vi.fn(),
+        forcedCreate: true,
+        pendingProvider: 'anthropic',
+        pendingApiKey: 'sk-ant-test',
+      },
+    });
+    await tick();
+    await tick();
+
+    const nameInput = container.querySelector('.agent-name-input') as HTMLInputElement;
+    await fireEvent.input(nameInput, { target: { value: name } });
+    await tick();
+
+    expect(container.querySelector('.agent-slug-preview')?.textContent).toBe(`slug: ${expected}`);
+  });
+});
