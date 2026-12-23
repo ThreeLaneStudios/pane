@@ -5652,7 +5652,7 @@ pub(crate) fn run_job_now_on(conn: &rusqlite::Connection, job_id: &str) -> Resul
             .map(|c| c > 0)
             .unwrap_or(false);
         return Err(if exists {
-            format!("Job {} is not pending or paused (already running or finished), or is a helper or wake-up job — cannot run now.", job_id)
+            format!("Job {} is not pending or paused (already running or finished), or is a helper or wake-up job, so it cannot run now.", job_id)
         } else {
             format!("Job not found: {}", job_id)
         });

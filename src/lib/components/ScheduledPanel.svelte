@@ -1252,8 +1252,8 @@
   </button>
 {/snippet}
 
-<!-- #3134 C26: Edit — kind IN ('once','recurring') only (heartbeat/reminder are
-     unscoped), flat-disabled while running (refuse, not a wait-then-edit dance —
+<!-- #3134 C26: Edit, for kind IN ('once','recurring') only (heartbeat/reminder are
+     unscoped), flat-disabled while running (refuse, not a wait-then-edit dance:
      same shape as the backend's own guard, deliberately NOT the same code as the
      Delete button's wait-then-act path). -->
 {#snippet edit(row: ScheduledJobRow)}

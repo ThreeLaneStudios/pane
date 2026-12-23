@@ -39,7 +39,7 @@
 // (hover, the toggle, or an open context menu), including at the wide
 // 1200×800 window this journey's own CI run launches at. Since #1225 the
 // closed menu is the same icon rail at every width, and `.projects-section`
-// is hidden (`display: none`) until something sets `.expanded` — the toggle
+// is hidden (`display: none`) until something sets `.expanded`; the toggle
 // is the only non-hover way to do that, at any width. Confirmed by direct
 // read of every relevant rule in `Sidebar.svelte`'s `<style>` block.
 //
