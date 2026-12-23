@@ -5,6 +5,9 @@
    * The one button under a reply that opened something on the Desk. It opens it again, live,
    * through `onOpen`, the agent's own navigation path. It says "Showing" while the Desk shows
    * it, and "No longer available" (and does nothing) when the note or project is gone.
+   *
+   * `offered` (#1215): the target is another place's, and was not shown to this project's session. The
+   * button names the place ("Open <project>", or "Go to Home") and opens the item asked for.
    */
   import { onDestroy, onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
@@ -23,6 +26,7 @@
     isShowing,
     lookupNote,
     nextChipClick,
+    offerLabel,
     readCategories,
     type ChipNote,
     type ChipTarget,
@@ -31,7 +35,7 @@
   import type { CategoryWithColor } from '$lib/types';
 
   // Not named `target`: that is one of `mount`'s own options.
-  let { chip: target, onOpen }: { chip: ChipTarget; onOpen: (nav: OpenedPayload) => void } = $props();
+  let { chip: target, offered = false, onOpen }: { chip: ChipTarget; offered?: boolean; onOpen: (nav: OpenedPayload) => void } = $props();
 
   let button: HTMLButtonElement;
   let note: ChipNote | null = $state(null);
@@ -43,21 +47,23 @@
 
   let noteId = $derived(target.noteId);
   let needsProject = $derived(chipNeedsProject(target.view));
-  // A board or settings chip is about its project. A note chip is about its note.
-  let aboutProject = $derived(needsProject && !noteId);
+  // A moved note's project is where it is now.
+  let projectId = $derived(note?.project_id ?? target.projectId);
+  // A board or settings chip is about its project, and so is every offer. A note chip is about its note.
+  let aboutProject = $derived(needsProject && (offered || !noteId));
   // An empty list is one that has not loaded: it is no proof a project is gone.
   let projectGone = $derived(
     aboutProject &&
-      (projectGoneOnClick || ($projects.length > 0 && !$projects.some((p) => p.id === target.projectId))),
+      (projectGoneOnClick || ($projects.length > 0 && !$projects.some((p) => p.id === projectId))),
   );
   let gone = $derived(noteGone || projectGone);
-  let showing = $derived(!gone && isShowing(target, $canvasState, $projects));
-  let status = $derived(gone ? 'No longer available' : showing ? 'Showing' : 'Open');
-  let label = $derived(chipLabel(target, $projects, note, $today));
-  let icon = $derived(chipIcon(target, note));
+  let showing = $derived(!gone && !offered && isShowing(target, $canvasState, $projects));
+  let status = $derived(gone ? 'No longer available' : offered ? '' : showing ? 'Showing' : 'Open');
+  let label = $derived(offered ? offerLabel(target, $projects, note) : chipLabel(target, $projects, note, $today));
+  let icon = $derived(offered ? null : chipIcon(target, note));
 
   let dotProject = $derived(
-    needsProject ? $projects.find((p) => p.id === (note?.project_id ?? target.projectId)) : undefined,
+    needsProject ? $projects.find((p) => p.id === projectId) : undefined,
   );
   let dotReady = $derived(!!dotProject && categories !== null);
   let dotColor = $derived(categories?.find((c) => c.category === dotProject?.category)?.color);
@@ -111,16 +117,17 @@
     if (noteId) {
       await checkNote(noteId, true);
       if (noteGone) return;
-    } else if (aboutProject) {
+    }
+    if (aboutProject) {
       try {
         const all = await api.listProjects();
-        if (!all.some((p) => p.id === target.projectId)) {
+        if (!all.some((p) => p.id === projectId)) {
           projectGoneOnClick = true;
           return;
         }
       } catch (e) {
         // Not proof it is gone: the navigation below says what is wrong.
-        console.warn('[HISTORY-CHIP] Could not check the project:', target.projectId, e);
+        console.warn('[HISTORY-CHIP] Could not check the project:', projectId, e);
       }
     }
     if (!isLatestChipClick(click)) return;
@@ -134,12 +141,14 @@
   class="history-chip"
   class:history-chip--showing={showing}
   class:history-chip--gone={gone}
+  class:history-chip--offer={offered}
   bind:this={button}
-  aria-label="{label}, {status}"
+  aria-label={status ? `${label}, ${status}` : label}
   aria-current={showing ? 'true' : undefined}
   aria-disabled={gone ? 'true' : undefined}
   onclick={open}
 >
+  {#if icon}
   <svg class="history-chip__icon" data-icon={icon} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     {#if icon === 'board'}
       <rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>
@@ -157,6 +166,7 @@
       <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
     {/if}
   </svg>
+  {/if}
   {#if needsProject}
     <!-- The space is held until the colors load, so the label never moves. -->
     <span
@@ -166,11 +176,18 @@
       style:background-color={dotReady ? dotColor : undefined}
       aria-hidden="true"
     ></span>
+  {:else if offered}
+    <span class="history-chip__dot history-chip__dot--home" aria-hidden="true"></span>
   {/if}
   <span class="history-chip__text">
     <span class="history-chip__label" use:titleWhenCut={label}>{label}</span>
-    <span class="history-chip__status" role={gone ? 'status' : undefined}>{status}</span>
+    {#if status}
+      <span class="history-chip__status" role={gone ? 'status' : undefined}>{status}</span>
+    {/if}
   </span>
+  {#if offered && !gone}
+    <svg class="history-chip__arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+  {/if}
 </button>
 
 <style>
@@ -200,6 +217,9 @@
     color: var(--history-chip-showing-fg);
     cursor: default;
   }
+  .history-chip--offer {
+    color: var(--history-chip-offer-fg);
+  }
   .history-chip--gone {
     opacity: var(--history-chip-gone-opacity);
     cursor: default;
@@ -214,6 +234,15 @@
     width: var(--history-chip-dot-size);
     height: var(--history-chip-dot-size);
     border-radius: var(--radius-pill);
+  }
+  .history-chip__arrow {
+    flex: none;
+    width: var(--history-chip-arrow-size);
+    height: var(--history-chip-arrow-size);
+    color: var(--history-chip-arrow-fg);
+  }
+  .history-chip__dot--home {
+    background: var(--place-home-dot);
   }
   .history-chip__dot--none {
     background: var(--fg-4);

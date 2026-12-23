@@ -26,7 +26,7 @@
   import { receiptAnchor } from '$lib/jobReceipt';
   import { ONE_VIEW_NOTICE, hasOneViewNotice } from '$lib/utils/oneViewNotice';
   import HistoryChip from '$lib/components/HistoryChip.svelte';
-  import { readOpened, type OpenedPayload } from '$lib/utils/historyChip';
+  import { readOffers, readOpened, type OpenedPayload } from '$lib/utils/historyChip';
   import { formatModelName } from '$lib/utils/modelNames';
   import { FRESH_SESSION_HINT, FRESH_SESSION_HINT_HOME } from '$lib/stores/sessionStore';
   import { isSystemNoiseMessage } from '$lib/services/messageVisibility';
@@ -1372,6 +1372,10 @@
             {#if chipTarget}
               <HistoryChip chip={chipTarget} onOpen={onOpenChip} />
             {/if}
+            <!-- #1215: another place's item was asked for. The button goes there. -->
+            {#each readOffers(message.tool_calls) as offer (offer.projectId ?? offer.view)}
+              <HistoryChip chip={offer} offered onOpen={onOpenChip} />
+            {/each}
           {/if}
           {#if message.role === 'assistant' && hasOneViewNotice(message.tool_results)}
             <div class="one-view-notice">{ONE_VIEW_NOTICE}</div>
