@@ -28,8 +28,9 @@
    * Name and Project (#906, part of #799, spec §42.8): a Name field at the
    * top (optional; blank leaves the title '' so the session is named as
    * Pane names it) and one searchable Project dropdown under it, Home first
-   * then projects grouped by category (`sessionGroupOptions.ts`). It always
-   * opens on Home. The dropdown is a combobox (ArrowUp/ArrowDown, Enter,
+   * then projects grouped by category (`sessionGroupOptions.ts`). It opens on
+   * the place the chat is in (`initialProjectId`, #1215), and keeps what is
+   * chosen when the chat moves. The dropdown is a combobox (ArrowUp/ArrowDown, Enter,
    * Escape closes the list first and the window second). The list sits in
    * the flow under the input, so the sheet's own scroll never clips it.
    *
@@ -59,6 +60,7 @@
    * by a Vitest DOM-pixel assertion.
    */
 
+  import { untrack } from 'svelte';
   import type { Agent } from '$lib/types';
   import { agentInitials, groupAgentsByProvider } from '$lib/utils/agentDisplay';
   import { DEFAULT_CAPTAIN_LABEL } from '$lib/constants';
@@ -72,6 +74,8 @@
     agents: Agent[];
     /** Every project, for the Project dropdown. Folders and system projects are filtered out inside. */
     projects?: Project[];
+    /** The place the window opens on; Home when absent, or when it is not one the list offers. */
+    initialProjectId?: string;
     /** Category colours for the dropdown's dots. Optional: a missing entry just means no category colour. */
     categories?: CategoryWithColor[];
     /**
@@ -84,16 +88,16 @@
     onCancel: () => void;
   }
 
-  let { agents, projects = [], categories = [], onConfirm, onCancel }: Props = $props();
+  let { agents, projects = [], initialProjectId = HOME_OPTION_ID, categories = [], onConfirm, onCancel }: Props = $props();
 
-  // #906: Name and Project. The dropdown always opens on Home. The dropdown
+  // #906: Name and Project. The dropdown
   // itself is the shared GroupedSearchSelect (#913); this sheet keeps its data
   // and the window-level Escape rule below, which reads the bound `pickerOpen`.
   let nameInput = $state('');
-  let selectedProjectId = $state(HOME_OPTION_ID);
   let pickerOpen = $state(false);
   let projectQuery = $state('');
   const allOptions = $derived(buildSessionGroupOptions(projects, categories));
+  let selectedProjectId = $state(untrack(() => (allOptions.flat.some((o) => o.id === initialProjectId) ? initialProjectId : HOME_OPTION_ID)));
   const shown = $derived(buildSessionGroupOptions(projects, categories, pickerOpen ? projectQuery : ''));
   const selectedProjectLabel = $derived(allOptions.flat.find((o) => o.id === selectedProjectId)?.label ?? HOME_OPTION_LABEL);
   const selectedProjectColor = $derived(allOptions.flat.find((o) => o.id === selectedProjectId)?.color ?? null);

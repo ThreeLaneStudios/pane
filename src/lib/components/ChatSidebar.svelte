@@ -23,6 +23,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
   import { navigateTo } from '$lib/services/navigation';
+  import { moveUnderWay, openedByAgent, placeError } from '$lib/services/openPlace';
   import { rememberOpenSession, isJobSessionOrigin } from '$lib/services/openSession';
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
@@ -1092,13 +1093,14 @@
 
         // Handle navigation and UI updates (§4A.4 navigate tool exception)
         const navCtx = streamManager.getCapturedContext(threadIdForStream);
-        const userStillInContext = navCtx && $activeChatThreadId === navCtx.threadId;
+        // #1215: a move to another place that is still loading counts as gone.
+        const userStillInContext = navCtx && $activeChatThreadId === navCtx.threadId && !moveUnderWay();
         
         if (userStillInContext) {
           // Handle navigation only if user hasn't navigated away
           if (navigate) {
             console.log('[CHAT-NAV] Executing navigate - user still in context');
-            handleNavigateFromStream(navigate);
+            handleNavigateFromStream(navigate, true);
           }
         } else {
           console.log('[CHAT-NAV] Ignoring navigate - user navigated away (current:', $activeChatThreadId, 'captured:', navCtx?.threadId, ')');
@@ -1288,7 +1290,10 @@
     }
   }
 
-  async function handleNavigateFromStream(nav: any) {
+  // #1215 (§42.2): `byAgent` is a finished reply's own navigation, which never moves the chat. A chip, and
+  // a link in a reply, are the user's: from a project's session, another project's item moves the chat there.
+  async function handleNavigateFromStream(nav: any, byAgent = false) {
+    const go = (to: Parameters<typeof navigateTo>[0]) => (byAgent ? openedByAgent(() => navigateTo(to)) : navigateTo(to));
     isNavigating = true;
     try {
       // #3036 PR2 — pure decision first (never silently does nothing; see
@@ -1306,7 +1311,7 @@
         case 'open_view': {
           logAnSet(`ChatSidebar.nav[${decision.view}]`, null);
           activeNote.set(null);
-          await navigateTo({ view: decision.view, ...(decision.date ? { date: decision.date } : {}) });
+          await go({ view: decision.view, ...(decision.date ? { date: decision.date } : {}) });
           return;
         }
 
@@ -1324,7 +1329,7 @@
           $activeNotebook = nav.project_name || project.name;
           logAnSet('ChatSidebar.nav[project_only]', null);
           activeNote.set(null);
-          await navigateTo({
+          await go({
             view: decision.view,
             projectId: decision.projectId,
             ...(decision.folderId ? { folderId: decision.folderId } : {})
@@ -1345,7 +1350,7 @@
 
           // #909: the note view loads the note by id itself (the `note_editor`
           // case in CanvasRenderer), so nothing is fetched or selected here.
-          await navigateTo({
+          await go({
             view: 'note_editor',
             projectId: decision.projectId,
             noteId: decision.noteId,
@@ -1692,13 +1697,13 @@
       connectionError={reply.connectionError}
       gatewayErrorCode={reply.errorCode}
       onClearConnectionError={() => { if ($activeChatThreadId) setReply($activeChatThreadId, { connectionError: '' }); }}
-      {navError}
-      onClearNavError={() => navError = null}
+      navError={navError ?? $placeError}
+      onClearNavError={() => { navError = null; placeError.set(null); }}
       onOpenSettings={() => { navigateTo({ view: 'settings' }); }}
       activeThreadId={$activeChatThreadId}
       onChipInserted={(jobId, sessionId) => { void loadMessages(sessionId); }}
       onNoteLinkClick={navigateToNoteById}
-      onOpenChip={handleNavigateFromStream}
+      onOpenChip={(nav) => handleNavigateFromStream(nav)}
       showBackButton={isActiveSessionAJobSession}
       onBackClick={() => { void goToJobSessionBackTarget(); }}
       onLoadOlder={loadOlderMessages}

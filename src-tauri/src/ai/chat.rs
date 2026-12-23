@@ -17690,7 +17690,9 @@ fn has_messages_sql() -> String {
 }
 
 /// #902 (ADR-0072, §42.8): every non-job session across Home, recovered, and
-/// every existing project, hidden or not, newest-opened first. Sessions of a
+/// every existing project, hidden or not, newest-opened first, and (#1215) the
+/// session of each job on the Jobs page: not a helper's or a wake-up's, and not
+/// an archived one's. Such a session is still never active. Sessions of a
 /// deleted project and workshop-scope rows are left out. `list_sessions` is
 /// unchanged and stays the one-project read.
 #[tauri::command]
@@ -17707,7 +17709,9 @@ pub fn list_all_sessions(db: State<'_, DbState>) -> Result<Vec<SessionListItem>,
         .join(", ");
     let query = format!(
         "SELECT {}, {} AS has_messages FROM chat_sessions s \
-         WHERE s.origin NOT IN ('spawn', 'schedule') \
+         WHERE (s.origin NOT IN ('spawn', 'schedule') \
+              OR EXISTS (SELECT 1 FROM agent_jobs j WHERE j.session_id = s.id \
+                         AND j.kind NOT IN ('spawn', 'wake') AND j.archived_at IS NULL)) \
          AND (s.project_id IN ('workspace', '__recovered__') \
               OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id)) \
          ORDER BY s.last_active_at DESC",

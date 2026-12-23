@@ -23,6 +23,9 @@
 import { get } from 'svelte/store';
 import { jobSessionBackTarget } from '$lib/stores/app';
 import { openSessionInChat } from '$lib/services/openInChat';
+import { openPlace } from '$lib/services/openPlace';
+import { projectGone } from '$lib/services/openSession';
+import { HOME_PROJECT_ID } from '$lib/stores/sessionGroups';
 import * as api from '$lib/api';
 
 /**
@@ -91,7 +94,9 @@ export function isJobSessionOrigin(activeSessionOrigin: string | null): boolean 
  * entry points already use to get INTO a job session
  * (`switchSession` + `openSessionInChat`, origin-guarded
  * `demote_and_promote` on the backend) — never a different mechanism for
- * the return trip. #904 (§42.12): the chat goes back; the Desk stays.
+ * the return trip. #904 (§42.12): the chat goes back; the Desk stays, unless
+ * it shows another project's item (`openInChat.ts`, #1215). A session whose
+ * project was deleted meanwhile goes to Home.
  */
 export async function goToJobSessionBackTarget(): Promise<void> {
   const target = get(jobSessionBackTarget);
@@ -104,6 +109,11 @@ export async function goToJobSessionBackTarget(): Promise<void> {
   jobSessionBackTarget.set(null);
 
   const session = await api.switchSession(target);
+  if (await projectGone(session.project_id)) {
+    console.log('[JOB-BACK] The session\'s project was deleted, going to Home:', session.project_id);
+    await openPlace(HOME_PROJECT_ID);
+    return;
+  }
   // #3166 C58: `openSessionInChat` sets `sessionStore`'s `activeSession` to
   // whatever is now actually open, so the header does not stay pinned on
   // the job session being left.
