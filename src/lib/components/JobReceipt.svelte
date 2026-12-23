@@ -22,7 +22,7 @@
   }
   let { fields, content, timeText }: Props = $props();
 
-  let line = $derived(receiptLine(fields.job_run_outcome, fields.needs_ok, content));
+  let line = $derived(receiptLine(fields.job_run_outcome, fields.needs_ok || fields.blocked, content));
 
   async function openSession() {
     const sessionId = fields.job_session_id;
@@ -45,7 +45,7 @@
 <div class="job-receipt" role="group" aria-label="Job result" data-message-id={fields.message_id} data-outcome={fields.job_run_outcome}>
   <div class="job-receipt-head">
     <span class="job-receipt-name">{receiptJobName(fields)}</span>
-    <span class="job-receipt-status">{receiptStatusWord(fields.job_run_outcome, fields.needs_ok)}</span>
+    <span class="job-receipt-status">{receiptStatusWord(fields.job_run_outcome, fields.needs_ok, fields.blocked)}</span>
     <span class="job-receipt-time">{timeText}</span>
   </div>
   {#if line}<div class="job-receipt-line">{line}</div>{/if}

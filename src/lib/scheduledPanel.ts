@@ -45,16 +45,20 @@ export interface ScheduledJobRow {
   cron: string | null;
   run_at: string | null;
   agent_id: string;
-  /** #553 build PR 4d (spec 41.9): a consent request for this job is
-   *  pending (`list_scheduled_jobs`). Optional so older fixtures that
+  /** #553 build PR 4d (spec 41.9): this job waits for an OK the user can
+   *  give (`list_scheduled_jobs`). Optional so older fixtures that
    *  predate the field still type-check; absent reads as false. */
   needs_ok?: boolean;
+  /** #1219 (spec 41.9): the job called a tool labelled Deletes, which a
+   *  background job can never use, and the user has not cleared it yet.
+   *  Optional so older fixtures type-check; absent reads as false. */
+  blocked?: boolean;
   /** #834: `list_scheduled_jobs` sets this only while the row is `pending`
    *  and due and the Concurrent jobs limit is reached. Optional so older
    *  fixtures type-check; absent reads as false. */
   queued?: boolean;
-  /** #939: a finished (`done`) job with an open Allow or Not now request.
-   *  `list_scheduled_jobs` sets it; the row is listed under Active.
+  /** #939, #1216: a finished job that still needs the user: it needs an OK
+   *  or was blocked. `list_scheduled_jobs` sets it; the row is listed under Active.
    *  Optional so older fixtures type-check; absent reads as false. */
   waiting_on_you?: boolean;
 }
@@ -97,10 +101,10 @@ export function partitionScheduledJobs(
   rows: ScheduledJobRow[]
 ): { active: ScheduledJobRow[]; done: ScheduledJobRow[] } {
   // #939 (spec runtime.md 36.3.8): the one exception to "driven by status".
-  // A `done` job waiting on an Allow or Not now answer is listed under
-  // Active until it is answered. The backend decides it (`waiting_on_you`),
-  // never this function by guessing from the request's wording.
-  const waiting = (r: ScheduledJobRow) => r.status === 'done' && r.waiting_on_you === true;
+  // A finished job that needs an OK or was blocked is listed under Active until
+  // the user deals with it (#1216, #1219). The backend decides it
+  // (`waiting_on_you`), never this function by guessing.
+  const waiting = (r: ScheduledJobRow) => isDoneStatus(r.status) && r.waiting_on_you === true;
   const active = rows.filter((r) => isActiveStatus(r.status) || waiting(r));
   const done = rows.filter((r) => isDoneStatus(r.status) && !waiting(r));
   return { active, done };
@@ -124,11 +128,11 @@ export function partitionScheduledJobs(
  * analogous non-terminal signal (`missed_count > 0`). `paused` overrides
  * both (Notes: "Paused rows dim instead" of showing a color stripe).
  */
-export type RowVisualState = 'running' | 'missed' | 'failed' | 'paused' | 'needs_ok' | 'active' | 'done';
+export type RowVisualState = 'running' | 'missed' | 'failed' | 'paused' | 'needs_ok' | 'blocked' | 'active' | 'done';
 
 /** The job's own state, whatever it is asking for. The Active row's stripe
  *  and dim read this, so a running job keeps its edge while it waits. */
-export function rowJobState(row: ScheduledJobRow): Exclude<RowVisualState, 'needs_ok'> {
+export function rowJobState(row: ScheduledJobRow): Exclude<RowVisualState, 'needs_ok' | 'blocked'> {
   if (row.status === 'running') return 'running';
   if (row.status === 'paused') return 'paused';
   if (isActiveStatus(row.status) && row.last_error) return 'failed';
@@ -137,18 +141,26 @@ export function rowJobState(row: ScheduledJobRow): Exclude<RowVisualState, 'need
   return 'active';
 }
 
-/** #1200 (spec 41.9): an open request wins over every job state, on either
- *  tab. The pill, Review, the sort, Queued, and Starting read this. */
+/** #1200, #1219 (spec 41.9): what the pill says: Needs your OK, then Blocked,
+ *  then the job's own state, on either tab. The pill, the row's buttons, the
+ *  sort, Queued, Starting, and the menu's count read this. */
 export function rowVisualState(row: ScheduledJobRow): RowVisualState {
-  return row.needs_ok ? 'needs_ok' : rowJobState(row);
+  if (row.needs_ok) return 'needs_ok';
+  return row.blocked ? 'blocked' : rowJobState(row);
+}
+
+/** The pill is amber and waits on the user, whatever the job itself is doing. */
+export function waitsOnUser(state: RowVisualState): boolean {
+  return state === 'needs_ok' || state === 'blocked';
 }
 
 /** §36.3.8/Notes: "Row sort is one flat list: failed and missed first,
  *  then by next run, paused last." #927: a row showing "Needs your OK" comes
- *  before all of them. */
+ *  before all of them, then one showing "Blocked" (#1219). */
 function activeSortRank(row: ScheduledJobRow): number {
   const state = rowVisualState(row);
-  if (state === 'needs_ok') return -1;
+  if (state === 'needs_ok') return -2;
+  if (state === 'blocked') return -1;
   if (state === 'failed' || state === 'missed') return 0;
   if (state === 'paused') return 2;
   return 1;
@@ -207,9 +219,9 @@ export function isDueToStart(row: ScheduledJobRow, now: Date = new Date()): bool
 /** #834: the row is held back by the Concurrent jobs limit. The backend
  *  computes the flag from the same count as the claim, so the panel never
  *  guesses the limit. A running row is never queued, and neither is a row
- *  that needs the user's OK. */
+ *  that needs the user's OK or is blocked. */
 export function isQueued(row: ScheduledJobRow): boolean {
-  return row.queued === true && row.status === 'pending' && rowVisualState(row) !== 'needs_ok';
+  return row.queued === true && row.status === 'pending' && !waitsOnUser(rowVisualState(row));
 }
 
 /** Zero-padded 24-hour `HH:MM` — Matt's explicit override of the design
@@ -371,41 +383,47 @@ export function runAtFields(runAt: string | null): { date: string; time: string 
   return { date: `${year}-${month}-${day}`, time: `${hour}:${minute}` };
 }
 
+/** What the clock on the wall reads at `now`, in `tz` (an IANA zone name) or,
+ *  when `tz` is omitted, the local zone. Held in a Date's UTC fields, so
+ *  arithmetic on it rolls months and years correctly. */
+function wallClock(now: Date, tz?: string): Date {
+  if (!tz) return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes()));
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const num = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
+  return new Date(Date.UTC(num('year'), num('month') - 1, num('day'), num('hour'), num('minute')));
+}
+
 /** #846: the default date and time for a new Once job: the next full hour
  *  strictly after `now` (exactly on the hour still moves to the next one),
- *  as wall-clock `YYYY-MM-DD` and `HH:MM` in `tz` (an IANA zone name) or,
- *  when `tz` is omitted, the local zone. Pure: the caller passes `now`, nothing here reads
- *  the clock. The hour is added on the wall-clock fields, so the date rolls
- *  over midnight (23:30 gives 00:00 the next day). */
+ *  as wall-clock `YYYY-MM-DD` and `HH:MM` (see `wallClock` for `tz`). Pure: the
+ *  caller passes `now`, nothing here reads the clock. The hour is added on the
+ *  wall-clock fields, so the date rolls over midnight (23:30 gives 00:00 the
+ *  next day). */
 export function defaultOnceDateTime(now: Date, tz?: string): { date: string; time: string } {
-  let y: number, mo: number, d: number, h: number;
-  if (tz) {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(now);
-    const num = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
-    y = num('year');
-    mo = num('month');
-    d = num('day');
-    h = num('hour');
-  } else {
-    y = now.getFullYear();
-    mo = now.getMonth() + 1;
-    d = now.getDate();
-    h = now.getHours();
-  }
-  // Wall-clock arithmetic in UTC fields so month and year roll correctly.
-  const next = new Date(Date.UTC(y, mo - 1, d, h + 1, 0, 0));
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return {
-    date: `${next.getUTCFullYear()}-${pad(next.getUTCMonth() + 1)}-${pad(next.getUTCDate())}`,
-    time: `${pad(next.getUTCHours())}:00`,
-  };
+  const next = wallClock(now, tz);
+  next.setUTCHours(next.getUTCHours() + 1, 0);
+  const [date, time] = next.toISOString().split('T');
+  return { date, time: time.slice(0, 5) };
+}
+
+/** #1219: the date and time Edit pre-fills for a one-time job: its stored time,
+ *  or the next full hour when that has passed, so Save does not start the job
+ *  at once. A job already due and about to start keeps its stored time: moving
+ *  it would delay a run the user did not ask to delay. The stored time and the
+ *  clock are compared as wall-clock text; neither is converted (#1218). */
+export function editOnceFields(row: ScheduledJobRow, now: Date, tz?: string): { date: string; time: string } {
+  const stored = runAtFields(row.run_at);
+  if (!stored.date || isDueToStart(row, now)) return stored;
+  const passed = `${stored.date}T${stored.time}` <= wallClock(now, tz).toISOString().slice(0, 16);
+  return passed ? defaultOnceDateTime(now, tz) : stored;
 }
 
 /** Recurring-job pre-fill: the inverse of `ScheduledPanel.svelte`'s

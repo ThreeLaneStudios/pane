@@ -544,6 +544,12 @@ export async function consentRequestDismiss(requestId: string): Promise<void> {
   return invoke('consent_request_dismiss', { requestId });
 }
 
+/** "Dismiss" on a blocked job's row (#1219, §41.9): closes that job's open blocked requests, so the
+ *  job moves to Done. Never answers a request for an OK. */
+export async function consentDismissBlocked(jobId: string): Promise<void> {
+  return invoke('consent_dismiss_blocked', { jobId });
+}
+
 /** "Run job again", after Allow. */
 export async function consentRunJobAgain(requestId: string): Promise<RunJobAgainOutcome> {
   return invoke('consent_run_job_again', { requestId });
@@ -2730,6 +2736,8 @@ export interface JobStatusInfo {
   /** #553 build PR 4d (spec 41.9): a consent request for the job is
    *  pending; the receipt says "needs your OK" while it is. */
   needs_ok?: boolean;
+  /** #1219 (spec 41.9): the job was blocked at a tool labelled Deletes. */
+  blocked?: boolean;
 }
 
 /** Read a single job's live status/timestamps by id, for the spawn/schedule
@@ -2755,6 +2763,8 @@ export interface JobReceiptFields {
   anchor_message_id: string | null;
   anchor_exists: boolean;
   needs_ok: boolean;
+  /** #1219: this run was blocked at a tool labelled Deletes. */
+  blocked: boolean;
 }
 
 /** The receipt fields for every job report row of a chat. */
