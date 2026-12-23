@@ -19,7 +19,6 @@
     activeProject,
     activeFolder,
     activeTag,
-    navigationHistory,
     activeTaskId,
     projects,
     chatSidebarOpen,
@@ -29,7 +28,7 @@
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
   import { openNoteFromSwitcher } from '$lib/utils/quickSwitcherOpen';
-  import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
+  import { pressBackKey, startDeskHistory } from '$lib/stores/deskHistory';
   import { openLaunchPlace, openPlace, startPlaceRule } from '$lib/services/openPlace';
   import { HOME_PROJECT_ID } from '$lib/stores/sessionGroups';
   import { deriveResponsiveState } from '$lib/utils/responsiveLayout';
@@ -452,6 +451,8 @@
     checkOnboarding();
     // #1215 (§42.2): a project's session only ever sits beside its own project's things.
     const stopPlaceRule = startPlaceRule();
+    // #1222 (§42.4): what the Desk showed before, for Back.
+    const stopDeskHistory = startDeskHistory();
 
     // Listen for template shortcut from Editor (TipTap intercepts Cmd+Shift+T)
     const templateHandler = () => { showTemplates = true; };
@@ -527,6 +528,7 @@
 
     return () => {
       stopPlaceRule();
+      stopDeskHistory();
       window.removeEventListener('pane-show-templates', templateHandler);
       window.removeEventListener('keydown', captureTemplateShortcut, { capture: true });
       window.removeEventListener('pane-new-note-blocked', newNoteBlockedHandler);
@@ -731,15 +733,10 @@
     }
 
 
-    // #3151 PR1 Commit F: Cmd+[ — the one-deep back target (job card/bell
-    // entry points). A safe no-op when there's nothing to go back to
-    // (`goToJobSessionBackTarget` itself checks the store; this handler
-    // doesn't need its own duplicate guard) — exactly what a second
-    // Cmd+[ press does: nothing, same as the back button's own `{#if}`
-    // guard disappearing.
+    // Cmd+[: undo the newest move, a job visit or the Desk's (#3151, #1222). Nothing to go back to, nothing happens.
     if (meta && e.key === '[') {
       e.preventDefault();
-      void goToJobSessionBackTarget();
+      void pressBackKey();
     }
 
     if (e.key === 'Escape') {

@@ -130,17 +130,22 @@ describe('Back and the place rule', () => {
     expect([desk(), thread(), get(jobSessionBackTarget)]).toEqual([A, S.jobHome.id, S.home.id]);
   });
 
-  it('Back while the chat is still moving ends with its messages asked for', async () => {
+  it('Back while the chat is still loading a place ends with that place\'s messages on screen', async () => {
+    const shown: string[] = [];
+    const onShown = (e: Event) => { const d = (e as CustomEvent).detail; if (d.shouldLoadMessages) shown.push(d.threadId); };
+    globalThis.addEventListener('pane-navigation-complete', onShown);
     await startIn(S.a);
     await navigateTo({ view: 'jobs' });
-    const release = be.hold('get_active_session', (a) => a.projectId === B);
+    const release = be.hold('load_chat_messages', (a) => a.sessionId === S.b.id);
     const move = openPlace(B);
+    await settle();
+    expect(thread()).toBe(S.b.id);
     const press = goBackOnDesk();
+    await settle();
     release();
     await Promise.all([move, press]);
-    await settle();
-    expect(desk()).toBe('jobs');
-    expect(be.count('load_chat_messages', (a) => a.sessionId === thread())).toBeGreaterThan(0);
+    globalThis.removeEventListener('pane-navigation-complete', onShown);
+    expect([desk(), shown.at(-1)]).toEqual(['jobs', S.b.id]);
   });
 });
 

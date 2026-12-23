@@ -7772,7 +7772,7 @@ async function backBand1222(page: Pg) {
     const natural = band.querySelector('[data-measure="left"]')!.getBoundingClientRect().width;
     const group = back ? (back.closest('.desk-band__back') as HTMLElement).getBoundingClientRect().width + gap : 0;
     const spare = inner.right - inner.left - group - natural - gap - band.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
-    const divider = band.querySelector('.desk-band__back .desk-band__back-line');
+    const divider = band.querySelector(':scope > .desk-band__back .desk-band__back-line');
     return {
       problems, spare, room: inner.right - inner.left, ellipsis,
       back: back && { label: back.getAttribute('aria-label'), title: back.getAttribute('title'), words: words ? words.textContent : null, wordsCut: words ? cut(words) : false, wordsOverflow: words ? getComputedStyle(words).textOverflow : '', arrow: box(back.querySelector('svg'))!.left - inner.left, divider: !!divider },
@@ -7882,9 +7882,14 @@ test('#1222 at 400 Back is the arrow on the 32 line, nothing overlaps, a note\'s
 test('#1222 Back\'s words are cut with an ellipsis before the name is, and never under their floor', async ({ page }) => {
   await openNoteWithBack1222(page, { width: 1920, height: 900 });
   await page.evaluate(async (pid) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      const out = await inner(cmd, args);
+      return cmd === 'get_projects' ? [...out, { ...out.find((p: any) => p.id === pid), id: 'proj_long', name: 'A project with quite a long name to go back to' }] : out;
+    };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
-    const { projects } = await load('/src/lib/stores/app.ts');
-    projects.update((l: any[]) => [...l, { ...l.find((p) => p.id === pid), id: 'proj_long', name: 'A project with quite a long name to go back to' }]);
+    (await load('/src/lib/stores/app.ts')).projects.set(await w.__TAURI_INTERNALS__.invoke('get_projects', {}));
   }, BOARD_PROJECT_ID);
   await go1222(page, { view: 'kanban', projectId: 'proj_long' });
   await go1222(page, { view: 'note_editor', projectId: BOARD_PROJECT_ID, noteId: DESK_NOTE_ID });

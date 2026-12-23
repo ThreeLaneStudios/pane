@@ -16,7 +16,7 @@
  * counts it as the third call site.
  */
 import { get, writable } from 'svelte/store';
-import { navigateTo } from '$lib/services/navigation';
+import { navigateTo, type NavigateOptions } from '$lib/services/navigation';
 import { canvasState } from '$lib/stores/canvas';
 
 /**
@@ -105,14 +105,15 @@ export function peekBoardReturn(projectId: string | undefined): BoardReturn | nu
 
 /**
  * Goes back to the board the record names, on the same folder tab, and clears
- * the record. Returns false, and does nothing, when no record matches.
+ * the record. Returns false, and does nothing, when no record matches. The
+ * Desk's Back passes `options`, so the chat is left as it is (#1222).
  */
-export function returnToBoard(projectId: string): boolean {
+export function returnToBoard(projectId: string, ...options: [] | [NavigateOptions]): boolean {
   const record = peekBoardReturn(projectId);
   if (!record) return false;
   boardReturn.set(null);
   console.log('[BOARD-RETURN] Back to board:', record.projectId, 'folder:', record.folderId ?? 'all');
-  openBoard(record.projectId, record.folderId, record.scroll);
+  openBoard(record.projectId, record.folderId, record.scroll, ...options);
   return true;
 }
 
@@ -128,11 +129,11 @@ export function goToBoard(projectId: string): void {
 }
 
 /** The one opener both returns share: the only `kanban` navigation in this file. */
-function openBoard(projectId: string, folderId: string | null, scroll?: BoardScroll): void {
+function openBoard(projectId: string, folderId: string | null, scroll?: BoardScroll, ...options: [] | [NavigateOptions]): void {
   // #915: the scroll is handed over here, never through the destination or the
   // canvas context (the context is copied forward on every update).
   pendingBoardScroll = scroll ? { projectId, folderId, scroll } : null;
-  navigateTo({ view: 'kanban', projectId, folderId: folderId ?? undefined }).catch((e) => {
+  navigateTo({ view: 'kanban', projectId, folderId: folderId ?? undefined }, ...options).catch((e) => {
     pendingBoardScroll = null;
     console.error('[BOARD-RETURN] Failed to open the board:', e);
   });

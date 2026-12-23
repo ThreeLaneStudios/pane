@@ -18,6 +18,7 @@ import { activeNote, projects } from '$lib/stores/app';
 import { deskActions, registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
 import * as place from '$lib/services/openPlace';
 import * as history from '$lib/stores/deskHistory';
+import { mockData } from '../../../vitest-setup';
 import type { NoteContent, Project } from '$lib/types';
 
 const stamp = '2026-12-18T00:00:00Z';
@@ -495,8 +496,9 @@ describe('Back (#1222)', () => {
   const show = (view: string, context: Record<string, unknown> = {}) => canvasState.set({ view, data: {}, context } as any);
   const back = () => q('back');
   let stop: () => void;
-  beforeEach(() => { show('home'); stop = history.startDeskHistory(); });
-  afterEach(() => stop());
+  // The backend has the project too: Back never offers one that is gone.
+  beforeEach(() => { mockData.projects = [P1, F1, P2] as any; show('home'); stop = history.startDeskHistory(); });
+  afterEach(() => { stop(); mockData.projects = []; });
 
   it('#1222 no history, no button; with history Back is first, names the place, and its title does not', async () => {
     show('kanban', { projectId: 'p-one' });

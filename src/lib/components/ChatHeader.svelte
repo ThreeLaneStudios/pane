@@ -24,6 +24,7 @@
   import { openSessionRecord } from '$lib/stores/openSessionRecord';
   import { HOME_PROJECT_ID, RECOVERED_PROJECT_ID } from '$lib/stores/sessionGroups';
   import { isJobSessionOrigin } from '$lib/services/jobSessionBack';
+  import { backKeyTarget } from '$lib/stores/deskHistory';
   import * as api from '$lib/api';
   import type { CategoryWithColor } from '$lib/types';
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
@@ -80,7 +81,7 @@
       type="button"
       class="desk-btn desk-btn--icon chat-band__back"
       data-testid="chat-band-back"
-      title="Back (⌘[)"
+      title={$backKeyTarget === 'desk' ? 'Back' : 'Back (⌘[)'}
       aria-label="Back to previous session"
       onclick={() => onBack?.()}
     >

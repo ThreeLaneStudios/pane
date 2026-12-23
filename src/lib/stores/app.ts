@@ -38,17 +38,6 @@ export const taskViewMode = writable<'list' | 'kanban'>('list');
 // Active tag filter
 export const activeTag = writable<string>('');
 
-// Navigation history for back button
-export const navigationHistory = writable<Array<{
-  view: string;
-  projectId?: string;
-  folderId?: string;
-  taskId?: string;
-  notebook?: string;
-  slug?: string;
-  title?: string;
-  tag?: string;
-}>>([]);
 export const activeTaskId = writable<string | null>(null);
 
 
@@ -99,10 +88,8 @@ export const activeChatThreadId = writable<string | null>(null);
  * (or Cmd+[) is a no-op by construction: `goToJobSessionBackTarget`
  * (`$lib/services/jobSessionBack.ts`) clears this back to `null` as its
  * own first step, before anything else — there is no deeper stack,
- * matching the issue's own "one-deep is sufficient" framing. Deliberately
- * NOT the pre-existing `navigationHistory` store above — that is a
- * general (and today, apparently unused beyond its own declaration)
- * breadcrumb mechanism for notes/views; this is scoped narrowly to the
+ * matching the issue's own "one-deep is sufficient" framing. The Desk has
+ * its own Back (`deskHistory.ts`, #1222); this one is scoped narrowly to the
  * two job-session entry points (the Jobs card's "Open session" and the
  * notification bell), set via `recordJobSessionEntry`
  * (`$lib/services/jobSessionBack.ts`), never by an ordinary sidebar

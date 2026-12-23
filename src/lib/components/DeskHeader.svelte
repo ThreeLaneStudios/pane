@@ -7,6 +7,9 @@
    * moves or remounts when the page inside the frame changes. One band for every
    * page that shows something from a project:
    *
+   * - first, while there is something to go back to: Back (#1222), an arrow and the name of what was on
+   *   the Desk before (`deskHistory.ts`). Its `title` never names the place: the pane-driver finds a
+   *   control by part of its title.
    * - left: the category dot, the project name (a button: it names a place, so it
    *   opens the project's board and moves the chat there, #1215), and (on a note or
    *   sheet) the item's folder;
@@ -47,6 +50,9 @@
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
   import { openPlace } from '$lib/services/openPlace';
   import { PAGE_TITLES } from '$lib/utils/deskPageTitles';
+  import { backKeyTarget, deskBack, goBackOnDesk } from '$lib/stores/deskHistory';
+  import { placeWords } from '$lib/utils/historyChip';
+  import { today } from '$lib/stores/today';
 
   const FULL_LAYOUT: BandLayout = { settings: 'full', newSheet: 'full', board: 'full', newNote: 'full', step: 0 };
 
@@ -96,6 +102,9 @@
       console.error('[DESK-BAND] Failed to load categories for the dot:', e);
     }
   }
+
+  // #1222: Back, by the live name of where it goes.
+  let backTo = $derived($deskBack ? placeWords($deskBack, $projects, $today) : null);
 
   // What the page registered. A button with no handler is disabled, not absent.
   let actions: DeskActions | undefined = $derived($deskActions?.handlers);
@@ -156,12 +165,14 @@
       newNote: pair('new-note'),
       settings: pair('settings', 'short'),
       caret: widthOf('caret') ?? 0,
+      back: backTo === null ? null : { words: widthOf('back-words') ?? 0, floor: widthOf('back-floor') ?? 0, arrow: widthOf('back-arrow') ?? 0 },
+      folder: folderName ? (widthOf('left') ?? 0) - (widthOf('left-name') ?? 0) : 0,
     };
   }
 
   // What the band names or draws changed: measure again, after the DOM is updated.
   $effect(() => {
-    void [projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label, pageAction?.kind];
+    void [backTo, projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label, pageAction?.kind];
     measure();
   });
 
@@ -213,7 +224,29 @@
   {/if}
 {/snippet}
 
-<header class="desk-band" data-testid="desk-band" bind:this={bandEl}>
+{#snippet backGlyph()}
+  <!-- The chat's Back arrow (ChatHeader.svelte). -->
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 6l-6 6 6 6M5 12h14"/></svg>
+{/snippet}
+
+<header class="desk-band" class:desk-band--back-words={layout.back === 'words'} data-testid="desk-band" bind:this={bandEl}>
+  {#if backTo !== null}
+    <div class="desk-band__back">
+      <button
+        type="button"
+        class="desk-btn desk-band__back-btn"
+        class:desk-btn--icon={layout.back === 'arrow'}
+        data-testid="desk-band-back"
+        title={$backKeyTarget === 'desk' ? 'Back (⌘[)' : 'Back'}
+        aria-label="Back to {backTo}"
+        onclick={() => void goBackOnDesk()}
+      >
+        {@render backGlyph()}
+        {#if layout.back !== 'arrow'}<span class="desk-band__back-words">{backTo}</span>{/if}
+      </button>
+      {#if layout.back !== 'arrow'}<span class="desk-band__back-line" aria-hidden="true"></span>{/if}
+    </div>
+  {/if}
   <div class="desk-band__left">
     {#if pageTitle}
       <h2 class="desk-band__name" data-testid="desk-band-title" use:titleWhenCut={pageTitle}>{pageTitle}</h2>
@@ -237,7 +270,7 @@
       <h2 class="desk-band__place">
         <button type="button" class="desk-band__name desk-band__name--place" data-testid="desk-band-name" use:titleWhenCut={projectName} onclick={() => { if (namedProjectId) void openPlace(namedProjectId); }}>{projectName}</button>
       </h2>
-      {#if folderName}
+      {#if folderName && !layout.folderHidden}
         <span class="desk-band__sep" aria-hidden="true">/</span>
         <span class="desk-band__folder" data-testid="desk-band-folder" use:titleWhenCut={folderName}>{folderName}</span>
       {/if}
@@ -349,6 +382,23 @@
 
   <!-- The measuring row: every button in both forms, never seen, never reached. -->
   <div class="desk-band__measure" aria-hidden="true" inert bind:this={measureEl}>
+    {#if backTo !== null}
+      {#each ['words', 'floor', 'arrow'] as form (form)}
+        <span class="desk-band__back desk-band__back--natural" data-measure="back-{form}">
+          <span class="desk-btn desk-band__back-btn" class:desk-btn--icon={form === 'arrow'}>
+            {@render backGlyph()}
+            {#if form !== 'arrow'}<span class="desk-band__back-words desk-band__label" class:desk-band__back-words--floor={form === 'floor'} data-label={backTo}></span>{/if}
+          </span>
+          {#if form !== 'arrow'}<span class="desk-band__back-line"></span>{/if}
+        </span>
+      {/each}
+      {#if folderName}
+        <span class="desk-band__left desk-band__left--natural" data-measure="left-name">
+          <span class="desk-band__dot"></span>
+          <span class="desk-band__name desk-band__label" data-label={projectName}></span>
+        </span>
+      {/if}
+    {/if}
     <span class="desk-band__left desk-band__left--natural" data-measure="left">
       {#if pageTitle}
         <span class="desk-band__name desk-band__label" data-label={pageTitle}></span>
@@ -397,6 +447,59 @@
     border-bottom: 1px solid var(--desk-band-border);
   }
 
+  /* #1222: Back. Its arrow starts on the band's side room, so the button is pulled out by its own inset. */
+  .desk-band__back {
+    flex: 0 1 auto;
+    display: flex;
+    align-items: center;
+    gap: var(--desk-band-gap);
+    min-width: 0;
+  }
+
+  .desk-band__back--natural {
+    flex: none;
+  }
+
+  .desk-band__back-btn {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: var(--desk-back-pull);
+    background: transparent;
+    color: var(--fg-2);
+  }
+
+  .desk-band__back-btn.desk-btn--icon {
+    flex: none;
+    margin-left: var(--desk-back-pull-icon);
+  }
+
+  .desk-band__back-btn:hover {
+    background: var(--overlay-hover);
+    color: var(--fg-1);
+  }
+
+  .desk-band__back-btn svg {
+    flex: none;
+  }
+
+  .desk-band__back-words {
+    min-width: 0;
+    max-width: var(--desk-back-max-width);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: var(--desk-back-line-height);
+  }
+
+  .desk-band__back-words--floor {
+    max-width: var(--desk-back-words-min);
+  }
+
+  .desk-band__back-line {
+    flex: none;
+    height: var(--desk-back-divider-h);
+    border-left: 1px solid var(--desk-band-border);
+  }
+
   .desk-band__left {
     flex: 1 1 auto;
     min-width: 0;
@@ -404,6 +507,11 @@
     align-items: center;
     gap: 10px;
     overflow: hidden;
+  }
+
+  /* While Back has words they are what is cut, never the name (the layout rule keeps them over their floor). */
+  .desk-band--back-words > .desk-band__left {
+    flex-shrink: 0;
   }
 
   /* #1121: the left menu's own category dot (.ps-cat__dot in Sidebar.svelte), without

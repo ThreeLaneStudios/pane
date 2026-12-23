@@ -17,6 +17,12 @@
 //   4. New Note to its icon
 //   5. New Sheet folds into a caret menu beside New Note
 // Project settings is never an icon and never folds, and Board never folds.
+//
+// With Back on the band (#1222) its words come first (Matt, Dec 23), then the buttons', in this order:
+//   1. The steps above, until Back's whole words and the whole name fit.
+//   2. Every step taken, the words are cut, down to their floor.
+//   3. Back is its arrow alone, and the steps start again from full.
+//   4. A note's folder leaves the band.
 
 export type ButtonForm = 'full' | 'icon';
 
@@ -29,6 +35,10 @@ export interface BandLayout {
   newNote: ButtonForm;
   /** How many steps were taken (0 is everything labelled). */
   step: number;
+  /** Set only while Back is on the band. 'words' may still be cut, by what is left. */
+  back?: 'words' | 'arrow';
+  /** The note's folder and its slash are not drawn. */
+  folderHidden?: true;
 }
 
 export interface ButtonWidths {
@@ -53,6 +63,10 @@ export interface BandBoxes {
   settings: { full: number; short: number } | null;
   /** The caret button New Sheet folds into. */
   caret: number;
+  /** Back: with its whole words, with its words at their floor, and its arrow alone. `null` or absent when it is not there. */
+  back?: { words: number; floor: number; arrow: number } | null;
+  /** What the note's folder takes of `left`. */
+  folder?: number;
 }
 
 type Step = 'settingsShort' | 'newSheetIcon' | 'boardIcon' | 'newNoteIcon' | 'newSheetMenu';
@@ -90,17 +104,28 @@ export function buttonsWidth(layout: BandLayout, boxes: BandBoxes): number {
   return present.reduce((sum, w) => sum + w, 0) + Math.max(0, present.length - 1) * boxes.gap;
 }
 
+/** Every layout, from everything labelled to every step taken. */
+function layouts(boxes: BandBoxes): BandLayout[] {
+  const steps = STEP_ORDER.filter((s) => stepApplies(s, boxes));
+  return Array.from({ length: steps.length + 1 }, (_, taken) => layoutAfter(steps.slice(0, taken)));
+}
+
 /**
  * The fewest steps that stop the name being cut, or every step when none does.
  * `available` is the band's content width.
  */
 export function resolveBandLayout(available: number, boxes: BandBoxes): BandLayout {
-  const steps = STEP_ORDER.filter((s) => stepApplies(s, boxes));
-  let layout = layoutAfter([]);
-  for (let taken = 0; taken <= steps.length; taken++) {
-    layout = layoutAfter(steps.slice(0, taken));
-    const needed = boxes.left + boxes.gap + buttonsWidth(layout, boxes);
-    if (needed <= available) return layout;
-  }
-  return layout;
+  const all = layouts(boxes);
+  const last = all[all.length - 1];
+  const fits = (layout: BandLayout, before: number) => before + boxes.left + boxes.gap + buttonsWidth(layout, boxes) <= available;
+  const { back } = boxes;
+  if (!back) return all.find((l) => fits(l, 0)) ?? last;
+
+  // Cut words take what is left, so the buttons are then as small as they get.
+  const smallest = all.find((l) => buttonsWidth(l, boxes) <= buttonsWidth(last, boxes))!;
+  const words = all.find((l) => fits(l, back.words + boxes.gap)) ?? (fits(smallest, back.floor + boxes.gap) ? smallest : undefined);
+  if (words) return { ...words, back: 'words' };
+  const arrow = all.find((l) => fits(l, back.arrow + boxes.gap));
+  if (arrow) return { ...arrow, back: 'arrow' };
+  return { ...last, back: 'arrow', ...(boxes.folder ? { folderHidden: true as const } : {}) };
 }

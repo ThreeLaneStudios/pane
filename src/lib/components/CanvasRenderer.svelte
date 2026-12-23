@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { canvasState } from '$lib/stores/canvas';
-  import { navigationHistory } from '$lib/stores/history';
   import { chatSidebarOpen } from '$lib/stores/app';
   import { activeProject, activeFolder, activeNotebook, activeNote, projects, notes } from '$lib/stores/app';
   import * as api from '$lib/api';
@@ -48,7 +47,6 @@
 
   // Reactive canvas state
   let currentCanvasState = $derived($canvasState);
-  let previousState: any = null;
   
   // #1130: one scroll rule, no list of pages. The Desk body is mounted under a key made
   // from the page's identity (DeskFrame), so a new page builds a new scroll box and starts
@@ -72,23 +70,6 @@
       (currentCanvasState.view === 'kanban' && !!currentCanvasState.context.projectId),
   );
 
-  // Track navigation history
-  $effect(() => {
-    const current = currentCanvasState;
-    if (previousState && JSON.stringify(previousState) !== JSON.stringify(current)) {
-      navigationHistory.pushState(previousState);
-    }
-    previousState = { ...current };
-  });
-
-  // Back navigation handler
-  function goBack() {
-    const previousState = navigationHistory.popState();
-    if (previousState) {
-      $canvasState = previousState;
-    }
-  }
-  
   // #2335/#2370: noteService.selectNote() calls canvasState.update() on every card click
   // (noteService.ts:~95), but by the time that update() fires, selectNote() has ALREADY set
   // $activeNote to the just-clicked note one line earlier (noteService.ts:91, before the
