@@ -1062,6 +1062,7 @@
     display: flex;
     gap: 24px;
     padding: 24px;
+    padding-inline: var(--board-pad-x);
     overflow-x: auto;
     flex: 1;
     min-height: 0;

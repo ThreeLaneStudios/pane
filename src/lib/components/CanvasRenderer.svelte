@@ -14,6 +14,7 @@
   import ProjectsView from './ProjectsView.svelte';
   import DeskNote from './DeskNote.svelte';
   import DeskFrame from './DeskFrame.svelte';
+  import DeskPage from './DeskPage.svelte';
   import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn, showDeskNotice } from '$lib/stores/deskNotice';
   import ProjectSettings from './ProjectSettings.svelte';
   
@@ -457,46 +458,48 @@
 
     {:else if currentCanvasState.view === 'search_results'}
       <div class="search-results-view">
-        <div class="results-sections">
-          {#if $notes.length > 0}
-            <div class="section">
-              <h3>Notes ({$notes.length})</h3>
-              <div class="notes-list">
-                {#each $notes as note}
-                  <button class="note-item" onclick={() => handleNoteClick(note)}>
-                    <div class="note-title">{note.title}</div>
-                    <div class="note-meta">{note.notebook}</div>
-                  </button>
-                {/each}
+        <DeskPage>
+          <div class="results-sections">
+            {#if $notes.length > 0}
+              <div class="section">
+                <h3>Notes ({$notes.length})</h3>
+                <div class="notes-list">
+                  {#each $notes as note}
+                    <button class="note-item" onclick={() => handleNoteClick(note)}>
+                      <div class="note-title">{note.title}</div>
+                      <div class="note-meta">{note.notebook}</div>
+                    </button>
+                  {/each}
+                </div>
               </div>
-            </div>
-          {/if}
+            {/if}
           
-          {#if tasks.length > 0}
-            <div class="section">
-              <h3>Tasks ({tasks.length})</h3>
-              <div class="tasks-list">
-                {#each tasks as task}
-                  <button class="task-item" onclick={() => handleTaskClick(task)}>
-                    <div class="task-checkbox" class:checked={task.status === 'done'}>
-                      {#if task.status === 'done'}✓{/if}
-                    </div>
-                    <div class="task-content">
-                      <div class="task-title">{task.title}</div>
-                      {#if task.project}
-                        <div class="task-meta">{task.project}</div>
-                      {/if}
-                    </div>
-                  </button>
-                {/each}
+            {#if tasks.length > 0}
+              <div class="section">
+                <h3>Tasks ({tasks.length})</h3>
+                <div class="tasks-list">
+                  {#each tasks as task}
+                    <button class="task-item" onclick={() => handleTaskClick(task)}>
+                      <div class="task-checkbox" class:checked={task.status === 'done'}>
+                        {#if task.status === 'done'}✓{/if}
+                      </div>
+                      <div class="task-content">
+                        <div class="task-title">{task.title}</div>
+                        {#if task.project}
+                          <div class="task-meta">{task.project}</div>
+                        {/if}
+                      </div>
+                    </button>
+                  {/each}
+                </div>
               </div>
-            </div>
-          {/if}
+            {/if}
           
-          {#if $notes.length === 0 && tasks.length === 0}
-            <div class="empty-state">No results found for "{currentCanvasState.context.searchQuery}"</div>
-          {/if}
-        </div>
+            {#if $notes.length === 0 && tasks.length === 0}
+              <div class="empty-state">No results found for "{currentCanvasState.context.searchQuery}"</div>
+            {/if}
+          </div>
+        </DeskPage>
       </div>
     
     {:else if currentCanvasState.view === 'settings' && isLoading}
@@ -797,25 +800,45 @@
   }
 
   /* Search results */
+  /* #1221: `DeskPage` sizes the column; the frame's body is the one scroll (#1148). */
   .search-results-view {
-    padding: 24px;
+    min-width: 0;
   }
 
   .results-sections {
     display: flex;
     flex-direction: column;
-    gap: 32px;
+    gap: var(--page-gap);
   }
 
   .results-sections .section {
     background: transparent;
   }
 
-  .results-sections .section h3 {
-    font-size: 16px;
+  .search-results-view .section h3 {
+    font-size: var(--page-text-title);
     font-weight: 600;
     color: var(--text-primary);
     margin: 0 0 16px 0;
+  }
+
+  .search-results-view .note-title,
+  .search-results-view .task-title {
+    font-size: var(--page-text-title);
+  }
+
+  .search-results-view .note-meta,
+  .search-results-view .task-meta {
+    font-size: var(--page-text-meta);
+  }
+
+  .search-results-view .note-item,
+  .search-results-view .task-item {
+    padding-block: var(--page-row-pad-y);
+  }
+
+  .search-results-view .empty-state {
+    font-size: var(--page-text-lead);
   }
 
   /* Task list view */

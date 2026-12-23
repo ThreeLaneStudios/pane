@@ -7,12 +7,9 @@
    * draws no band above it (#1201): the heading and the day are in the page. On an empty day the
    * summary line says "Nothing is due", once.
    *
-   * The composed block (§42.6): one centred column, at most `--due-block-max-width` wide,
-   * with no card of its own, holding the heading, the day in words, the summary line, and
-   * the groups. Two flex spacers place it: one third of the free space is above it (capped
-   * by a token), it rises as it grows, and then the frame's body scrolls. CSS only.
-   * The heading says "Due today" only when the day is today (`dueTitle`); the clock is
-   * read when the day changes and at each read, never by a timer.
+   * The page is one column (`DeskPage`, #1221): it starts at the top and grows with the Desk up to
+   * the limit, and the frame's body scrolls. The heading says "Due today" only when the day is
+   * today (`dueTitle`); the clock is read when the day changes and at each read, never by a timer.
    *
    * It reads the day from `$canvasState.context.date` (YYYY-MM-DD, set by the agent's action;
    * never today by default, and it does not roll at midnight), asks `get_due_today_items`, and
@@ -29,7 +26,7 @@
    * when the page is opened again.
    *
    * No motion of its own (the frame's arrival is the page's), no scroll box of its own (the
-   * frame's body scrolls), and every number is a `--due-*` token in `app.css`.
+   * frame's body scrolls), and every number is a `--due-*` or `--page-*` token in `app.css`.
    */
   import { onMount, onDestroy, tick as svelteTick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -38,6 +35,7 @@
   import { requestSubtaskHighlight, clearSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
   import { ENTITY_NOTE, ENTITY_PROJECT, ENTITY_CATEGORY, REASON_EDITED, subscribeDataChanged } from '$lib/refreshEvent';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
+  import DeskPage from './DeskPage.svelte';
   import {
     groupDueRows,
     summaryLine,
@@ -191,95 +189,76 @@
 </script>
 
 <div class="due" data-due-today data-testid="due-today-view">
-  <div class="due__space due__space--top" aria-hidden="true"></div>
-  <div class="due__block" data-testid="due-today-block">
-    <div class="due__head">
-      <h2 class="due__page-title" data-testid="due-today-title">{title}</h2>
-      <p class="due__date">{dueDateLabel(date)}</p>
+  <DeskPage>
+    <div class="due__block" data-testid="due-today-block">
+      <div class="due__head">
+        <h2 class="due__page-title" data-testid="due-today-title">{title}</h2>
+        <p class="due__date">{dueDateLabel(date)}</p>
+      </div>
+
+      <p class="due__summary" data-testid="due-today-summary" role="status" aria-live="polite">{loaded && !loadError ? summaryLine(rows) : ''}</p>
+
+      {#if notice}
+        <p class="due__notice" data-testid="due-today-notice" role="alert">{notice}</p>
+      {/if}
+
+      {#if loadError}
+        <p class="due__state due__state--error" data-testid="due-today-error" role="alert">{loadError}</p>
+      {:else if !loaded}
+        <p class="due__state" data-testid="due-today-loading">Loading...</p>
+      {:else}
+        {#each groups as g (g.key)}
+          <section class="due__group" data-group={g.key}>
+            <h3 class="due__heading" id="due-today-{g.key}">{g.heading} <span class="due__count">{g.rows.length}</span></h3>
+            <ul class="due__list" aria-labelledby="due-today-{g.key}">
+              {#each g.rows as r (r.id)}
+                <li class="due__row" data-item-id={r.id} data-kind={r.kind}>
+                  <input
+                    class="due__check"
+                    type="checkbox"
+                    checked={r.done}
+                    disabled={!!ticking[r.id]}
+                    aria-label={r.done ? `Mark "${r.title}" not done` : `Mark "${r.title}" done`}
+                    onchange={(e) => toggle(r, e)}
+                  />
+                  <span class="due__main">
+                    <button type="button" class="due__title" class:due__title--done={r.done} use:titleWhenCut={r.title} onclick={() => open(r)}>{r.title}</button>
+                    {#if r.kind === 'subtask' && r.parent_note_title}
+                      <span class="due__note" use:titleWhenCut={r.parent_note_title}>{r.parent_note_title}</span>
+                    {/if}
+                  </span>
+                  <span class="due__project">
+                    <span
+                      class="due__dot"
+                      class:due__dot--none={!r.category_color}
+                      style:background-color={r.category_color ?? undefined}
+                      aria-hidden="true"
+                    ></span>
+                    <span class="due__project-name" use:titleWhenCut={r.project_name ?? 'No project'}>{r.project_name ?? 'No project'}</span>
+                  </span>
+                  <span class="due__pill">{dueDatePill(date as string)}</span>
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/each}
+      {/if}
     </div>
-
-    <p class="due__summary" data-testid="due-today-summary" role="status" aria-live="polite">{loaded && !loadError ? summaryLine(rows) : ''}</p>
-
-    {#if notice}
-      <p class="due__notice" data-testid="due-today-notice" role="alert">{notice}</p>
-    {/if}
-
-    {#if loadError}
-      <p class="due__state due__state--error" data-testid="due-today-error" role="alert">{loadError}</p>
-    {:else if !loaded}
-      <p class="due__state" data-testid="due-today-loading">Loading...</p>
-    {:else}
-      {#each groups as g (g.key)}
-        <section class="due__group" data-group={g.key}>
-          <h3 class="due__heading" id="due-today-{g.key}">{g.heading} <span class="due__count">{g.rows.length}</span></h3>
-          <ul class="due__list" aria-labelledby="due-today-{g.key}">
-            {#each g.rows as r (r.id)}
-              <li class="due__row" data-item-id={r.id} data-kind={r.kind}>
-                <input
-                  class="due__check"
-                  type="checkbox"
-                  checked={r.done}
-                  disabled={!!ticking[r.id]}
-                  aria-label={r.done ? `Mark "${r.title}" not done` : `Mark "${r.title}" done`}
-                  onchange={(e) => toggle(r, e)}
-                />
-                <span class="due__main">
-                  <button type="button" class="due__title" class:due__title--done={r.done} use:titleWhenCut={r.title} onclick={() => open(r)}>{r.title}</button>
-                  {#if r.kind === 'subtask' && r.parent_note_title}
-                    <span class="due__note" use:titleWhenCut={r.parent_note_title}>{r.parent_note_title}</span>
-                  {/if}
-                </span>
-                <span class="due__project">
-                  <span
-                    class="due__dot"
-                    class:due__dot--none={!r.category_color}
-                    style:background-color={r.category_color ?? undefined}
-                    aria-hidden="true"
-                  ></span>
-                  <span class="due__project-name" use:titleWhenCut={r.project_name ?? 'No project'}>{r.project_name ?? 'No project'}</span>
-                </span>
-                <span class="due__pill">{dueDatePill(date as string)}</span>
-              </li>
-            {/each}
-          </ul>
-        </section>
-      {/each}
-    {/if}
-  </div>
-  <div class="due__space due__space--bottom" aria-hidden="true"></div>
+  </DeskPage>
 </div>
 
 <style>
   .due {
     min-width: 0;
-    min-height: 100%;
-    display: flex;
-    flex-direction: column;
     color: var(--fg-1);
     font-family: var(--font-sans);
   }
 
-  /* The free space: a third above the block (capped), the rest below. Both close as it grows. */
-  .due__space--top {
-    flex: var(--due-block-top-grow) 1 0;
-    max-height: var(--due-block-top-max);
-  }
-
-  .due__space--bottom {
-    flex: var(--due-block-bottom-grow) 1 0;
-  }
-
   .due__block {
-    box-sizing: border-box;
-    flex: none;
-    width: 100%;
-    max-width: var(--due-block-max-width);
     min-width: 0;
-    margin-inline: auto;
-    padding: var(--due-pad-y) var(--due-pad-x);
     display: flex;
     flex-direction: column;
-    gap: var(--due-group-gap);
+    gap: var(--page-gap);
   }
 
   .due__page-title {
@@ -292,14 +271,14 @@
 
   .due__date {
     margin: 0;
-    font-size: var(--due-font-date);
+    font-size: var(--page-text-lead);
     line-height: var(--due-line-height);
     color: var(--fg-3);
   }
 
   .due__summary {
     margin: 0;
-    font-size: var(--due-font-summary);
+    font-size: var(--page-text-lead);
     line-height: var(--due-line-height);
     color: var(--fg-2);
   }
@@ -312,7 +291,7 @@
   .due__notice,
   .due__state {
     margin: 0;
-    font-size: var(--due-font-summary);
+    font-size: var(--page-text-lead);
     line-height: var(--due-line-height);
     color: var(--fg-2);
   }
@@ -331,7 +310,7 @@
     display: flex;
     align-items: baseline;
     gap: var(--due-head-gap);
-    font-size: var(--due-font-meta);
+    font-size: var(--page-text-meta);
     font-weight: 600;
     line-height: var(--due-line-height);
     color: var(--fg-2);
@@ -353,7 +332,7 @@
     align-items: center;
     gap: var(--due-gap);
     min-width: 0;
-    padding: var(--due-row-pad-y) 0;
+    padding: var(--page-row-pad-y) 0;
     border-bottom: 1px solid var(--border-faint);
   }
 
@@ -391,7 +370,7 @@
     white-space: nowrap;
     text-align: left;
     font: inherit;
-    font-size: var(--due-font-title);
+    font-size: var(--page-text-title);
     line-height: var(--due-line-height);
     color: var(--fg-1);
     cursor: pointer;
@@ -412,7 +391,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: var(--due-font-meta);
+    font-size: var(--page-text-meta);
     line-height: var(--due-line-height);
     color: var(--fg-3);
   }
@@ -423,7 +402,7 @@
     display: flex;
     align-items: center;
     gap: var(--due-dot-gap);
-    font-size: var(--due-font-meta);
+    font-size: var(--page-text-meta);
     line-height: var(--due-line-height);
     color: var(--fg-2);
   }
@@ -452,7 +431,7 @@
     padding: var(--due-pill-pad-y) var(--due-pill-pad-x);
     border: 1px solid var(--border);
     border-radius: var(--due-pill-radius);
-    font-size: var(--due-font-meta);
+    font-size: var(--page-text-meta);
     line-height: var(--due-line-height);
     color: var(--fg-2);
     white-space: nowrap;

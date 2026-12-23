@@ -589,7 +589,8 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 0 12px;
+    /* #1221: the columns' side room less a tab's own, so the first tab's words start where the first column does. */
+    padding: 0 calc(var(--board-pad-x) - var(--folder-tab-pad-x));
     min-width: 0;
   }
 
@@ -637,7 +638,7 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 0 14px;
+    padding: 0 var(--folder-tab-pad-x);
     border: 0;
     border-bottom: 2px solid transparent;
     background: none;

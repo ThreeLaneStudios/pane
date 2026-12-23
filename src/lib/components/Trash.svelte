@@ -3,6 +3,7 @@
   import * as api from '$lib/api';
   import type { TrashItem } from '$lib/types';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import DeskPage from './DeskPage.svelte';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
   import {
     ENTITY_NOTE,
@@ -222,58 +223,63 @@
 
 <div class="trash-view">
   <!-- #1139 PR 3: the title and Empty Trash are the Desk band's. What stays is the retention note. -->
-  <p class="subtitle">Deleted notes are kept for 30 days before being permanently removed.</p>
+  <DeskPage followed>
+    <p class="subtitle">Deleted notes are kept for 30 days before being permanently removed.</p>
+  </DeskPage>
 
+  <!-- #1221, #1144: the column is inside the scroll box, so the scrollbar stays at the Desk's edge. -->
   <div class="trash-content">
-    {#if loading}
-      <div class="loading">
-        <div class="loading-spinner"></div>
-        <span>Loading trash...</span>
-      </div>
-    {:else if trashItems.length === 0}
-      <div class="empty-state">
+    <DeskPage continues>
+      {#if loading}
+        <div class="loading">
+          <div class="loading-spinner"></div>
+          <span>Loading trash...</span>
+        </div>
+      {:else if trashItems.length === 0}
+        <div class="empty-state">
         
-        <h3>Trash is empty</h3>
-        <p>Deleted notes will appear here and can be restored within 30 days.</p>
-      </div>
-    {:else}
-      <div class="trash-list">
-        {#each trashItems as item (item.id)}
-          {@const daysRemaining = getDaysRemaining(item.deleted_at)}
-          {@const isExpiringSoon = daysRemaining <= 5}
-          <div class="trash-item" class:expiring={isExpiringSoon}>
-            <div class="item-info">
-              <div class="item-title">{item.title || item.slug}</div>
-              <div class="item-meta">
-                <span class="item-folder">{getOriginalFolder(item)}</span>
-                <span class="item-separator">•</span>
-                <span class="item-date">Deleted {formatDate(item.deleted_at)}</span>
-                <span class="item-separator">•</span>
-                <span class="days-remaining" class:warning={isExpiringSoon}>
-                  {daysRemaining} day{daysRemaining !== 1 ? 's' : ''} remaining
-                </span>
+          <h3>Trash is empty</h3>
+          <p>Deleted notes will appear here and can be restored within 30 days.</p>
+        </div>
+      {:else}
+        <div class="trash-list">
+          {#each trashItems as item (item.id)}
+            {@const daysRemaining = getDaysRemaining(item.deleted_at)}
+            {@const isExpiringSoon = daysRemaining <= 5}
+            <div class="trash-item" class:expiring={isExpiringSoon}>
+              <div class="item-info">
+                <div class="item-title">{item.title || item.slug}</div>
+                <div class="item-meta">
+                  <span class="item-folder">{getOriginalFolder(item)}</span>
+                  <span class="item-separator">•</span>
+                  <span class="item-date">Deleted {formatDate(item.deleted_at)}</span>
+                  <span class="item-separator">•</span>
+                  <span class="days-remaining" class:warning={isExpiringSoon}>
+                    {daysRemaining} day{daysRemaining !== 1 ? 's' : ''} remaining
+                  </span>
+                </div>
+              </div>
+              <div class="item-actions">
+                <button 
+                  class="restore-btn"
+                  onclick={() => handleRestore(item)}
+                  title="Restore note to its original location"
+                >
+                  Restore
+                </button>
+                <button 
+                  class="delete-btn"
+                  onclick={() => handleDeletePermanently(item)}
+                  title="Permanently delete this note"
+                >
+                  Delete Permanently
+                </button>
               </div>
             </div>
-            <div class="item-actions">
-              <button 
-                class="restore-btn"
-                onclick={() => handleRestore(item)}
-                title="Restore note to its original location"
-              >
-                Restore
-              </button>
-              <button 
-                class="delete-btn"
-                onclick={() => handleDeletePermanently(item)}
-                title="Permanently delete this note"
-              >
-                Delete Permanently
-              </button>
-            </div>
-          </div>
-        {/each}
-      </div>
-    {/if}
+          {/each}
+        </div>
+      {/if}
+    </DeskPage>
   </div>
 </div>
 
@@ -289,10 +295,9 @@
 
   .subtitle {
     flex-shrink: 0;
-    font-size: 14px;
+    font-size: var(--page-text-lead);
     color: #888888;
     margin: 0;
-    padding: 16px 24px 0;
     line-height: 1.4;
   }
 
@@ -343,14 +348,14 @@
 
   .empty-state h3 {
     margin: 0 0 8px;
-    font-size: 18px;
+    font-size: var(--page-text-lead);
     color: #e0e0e0;
   }
 
   .empty-state p {
     margin: 0;
     color: #888888;
-    font-size: 14px;
+    font-size: var(--page-text-meta);
     max-width: 400px;
     line-height: 1.5;
   }
@@ -364,8 +369,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 24px;
+    padding: var(--page-row-pad-y) var(--jobs-gap-sm);
     border-bottom: 1px solid rgba(255,255,255,0.06);
+    border-left: var(--jobs-stripe) solid transparent;
     background: transparent;
     transition: all 0.15s ease;
   }
@@ -384,7 +390,7 @@
   }
 
   .item-title {
-    font-size: 16px;
+    font-size: var(--page-text-title);
     font-weight: 500;
     color: #e0e0e0;
     margin-bottom: 4px;
@@ -397,7 +403,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
+    font-size: var(--page-text-meta);
     color: #888888;
     flex-wrap: wrap;
   }
@@ -430,7 +436,7 @@
     border-radius: 6px;
     background: transparent;
     color: #00E4E4;
-    font-size: 13px;
+    font-size: var(--page-text-meta);
     font-weight: 500;
     cursor: pointer;
     transition: all 0.15s ease;
@@ -448,7 +454,7 @@
     border-radius: 6px;
     background: transparent;
     color: #888888;
-    font-size: 13px;
+    font-size: var(--page-text-meta);
     font-weight: 500;
     cursor: pointer;
     transition: all 0.15s ease;

@@ -687,8 +687,8 @@
     color: #e0e0e0;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
   }
-  /* The columns' own 16px inset (.kanban-container), so the filter lines up with the first column. */
-  .tasks-toolbar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 16px 16px 0; }
+  /* The columns' own side room (.kanban-container, #1221), so the filter lines up with the first column. */
+  .tasks-toolbar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 16px var(--board-pad-x) 0; }
   .header-right { display: flex; align-items: center; gap: 12px; margin-left: auto; }
   .task-count { font-size: 13px; color: #888888; }
   .filter-select {
@@ -708,8 +708,9 @@
   .tasks-body { flex: 1; display: flex; overflow: hidden; min-height: 0; }
   /* overflow-x:auto kept as narrow-viewport fallback (audit §4.2.2) even though columns now
      grow via flex:1 like the donor — 4 columns (no Cabinet) can still overflow a narrow pane. */
-  .kanban-container { flex: 1; min-width: 0; padding: 16px; overflow-x: auto; overflow-y: hidden; }
-  .kanban-columns { display: flex; gap: 16px; height: 100%; min-height: 0; }
+  .kanban-container { flex: 1; min-width: 0; padding: 16px var(--board-pad-x); overflow-x: auto; overflow-y: hidden; }
+  /* #1221: as wide as its columns when they overflow, so the container's right side room is kept at the scroll's end. */
+  .kanban-columns { display: flex; gap: 16px; height: 100%; min-height: 0; min-width: min-content; }
   .kanban-column {
     flex: 1;
     min-width: 280px;

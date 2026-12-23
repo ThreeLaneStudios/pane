@@ -5,7 +5,7 @@
  * proven in `tests/e2e/c65-sidebar-overlay-visual.spec.ts`; here are the source rules.
  */
 import { describe, it, expect, afterEach } from 'vitest';
-import { render, cleanup } from '@testing-library/svelte';
+import { render, cleanup } from '@testing-library/svelte/svelte5';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createRawSnippet } from 'svelte';
@@ -32,30 +32,37 @@ function rules(source: string): Array<{ selector: string; body: string }> {
   );
 }
 
-/** The selectors whose width, side room, and text size are the page's to set. */
-const SIZED: Record<string, string[]> = {
-  DueTodayView: ['.due__block', '.due__row', '.due__heading', '.due__date', '.due__summary', '.due__state', '.due__title', '.due__note', '.due__project', '.due__pill'],
-  ScheduledPanel: ['.jobs-page', '.jobs-block', '.sp-tabs span', '.sc-t', '.sc-m', '.sc-r', '.lnk', '.review', '.jobs-page .sp-status', '.jobs-page .row-err'],
-  Trash: ['.subtitle', '.trash-content', '.item-title', '.item-meta', '.restore-btn', '.delete-btn', '.empty-state h3', '.empty-state p'],
-  CanvasRenderer: ['.search-results-view', '.search-results-view .section h3', '.search-results-view .note-title', '.search-results-view .note-meta'],
+/** The page's own boxes, whose width and side room are the column's to set, and its rows' text. */
+const BOXES: Record<string, string[]> = {
+  DueTodayView: ['.due__block', '.due__row'],
+  ScheduledPanel: ['.jobs-block'],
+  Trash: ['.subtitle', '.trash-content', '.trash-item'],
+  CanvasRenderer: ['.search-results-view'],
 };
-const SIZE_PROPS = /^(font-size|width|max-width|padding|padding-block|padding-inline|padding-left|padding-right|padding-top|padding-bottom)$/;
+const TEXT: Record<string, string[]> = {
+  DueTodayView: ['.due__heading', '.due__date', '.due__summary', '.due__state', '.due__title', '.due__note', '.due__project', '.due__pill'],
+  ScheduledPanel: ['.sp-tabs span', '.sc-t', '.sc-m', '.sc-r', '.lnk', '.review', '.jobs-page .sp-status', '.jobs-page .row-err'],
+  Trash: ['.item-title', '.item-meta', '.restore-btn', '.delete-btn', '.empty-state h3', '.empty-state p'],
+  CanvasRenderer: ['.search-results-view .section h3', '.search-results-view .note-title', '.search-results-view .note-meta'],
+};
+const BOX_PROPS = /^(font-size|width|max-width|padding|padding-block|padding-inline|padding-left|padding-right|padding-top|padding-bottom)$/;
+const TEXT_PROPS = /^font-size$/;
 
 /** Every width, side, or text size a page types for itself instead of naming a token. */
 function typedSizes(files: Record<string, string>): string[] {
   const out: string[] = [];
-  for (const [file, selectors] of Object.entries(SIZED)) {
-    const all = rules(files[file]);
-    for (const selector of selectors) {
-      for (const rule of all.filter((r) => r.selector === selector)) {
-        for (const decl of rule.body.split(';')) {
-          const at = decl.indexOf(':');
-          if (at < 0) continue;
-          const prop = decl.slice(0, at).trim();
-          const value = decl.slice(at + 1).trim();
-          // The search card's own inside edge is not the page's side room.
-          if (!SIZE_PROPS.test(prop)) continue;
-          if (/\d*\.?\d+(px|rem|em)\b/.test(value)) out.push(`${file} ${selector} { ${prop}: ${value} }`);
+  for (const [selectors, props] of [[BOXES, BOX_PROPS], [TEXT, TEXT_PROPS]] as const) {
+    for (const [file, list] of Object.entries(selectors)) {
+      const all = rules(files[file]);
+      for (const selector of list) {
+        for (const rule of all.filter((r) => r.selector === selector)) {
+          for (const decl of rule.body.split(';')) {
+            const at = decl.indexOf(':');
+            if (at < 0) continue;
+            const prop = decl.slice(0, at).trim();
+            const value = decl.slice(at + 1).trim();
+            if (props.test(prop) && /\d*\.?\d+(px|rem|em)\b/.test(value)) out.push(`${file} ${selector} { ${prop}: ${value} }`);
+          }
         }
       }
     }
@@ -81,7 +88,7 @@ describe('#1221 one page size', () => {
     expect(style.match(/\d*\.?\d+(px|rem|em)\b/g) ?? [], 'DeskPage types no length').toEqual([]);
     // Every centred page is drawn through it, and every rule the scan reads exists.
     for (const page of PAGES) expect(sources[page], `${page} draws a DeskPage`).toContain('<DeskPage');
-    for (const [file, selectors] of Object.entries(SIZED)) {
+    for (const [file, selectors] of [...Object.entries(BOXES), ...Object.entries(TEXT)]) {
       const have = new Set(rules(sources[file]).map((r) => r.selector));
       for (const s of selectors) expect(have.has(s), `${file} has a rule for ${s}`).toBe(true);
     }

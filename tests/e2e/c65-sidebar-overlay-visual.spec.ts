@@ -814,7 +814,7 @@ test('#910 stepping the window down: folders go under More from the end, one at 
   const start = Math.floor((await folderTabBoxes(page)).row.width);
   const report: string[] = [];
   let previousHidden = 0;
-  for (let width = start; width >= 260; width -= 10) {
+  for (let width = start; width >= 270; width -= 10) {
     await setTabRowWidth(page, width);
     let b = await folderTabBoxes(page);
     await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, BOARD_MANY.length); }, { message: `settled at ${width}` }).toEqual([]);
@@ -884,9 +884,10 @@ test('#910 a folder name wider than the row is cut with an ellipsis inside the r
   await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }).toEqual([]);
   expect(await cut()).toEqual({ cut: true, overflow: 'ellipsis' });
   // And in a row narrower than the cap the tab gives way inside the row.
-  // 290 not 240: the row cannot hold less than about 283px (padding 24, All cards 99,
-  // the shrunk tab 28, More 94, the 32px "+", three 2px gaps), so a narrower row is not a valid state to test.
-  for (const width of [300, 290]) {
+  // 300 not 240: the row cannot hold less than about 295px (padding 36, #1221: the columns' side
+  // less a tab's own, on both sides; All cards 99, the shrunk tab 28, More 94, the 32px "+", three
+  // 2px gaps), so a narrower row is not a valid state to test. The app's narrowest row is 398.
+  for (const width of [310, 300]) {
     await setTabRowWidth(page, width);
     await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, 3); }, { message: `settled at ${width}` }).toEqual([]);
     const selected = b.tabs.filter((t) => t.selected);
@@ -7386,12 +7387,20 @@ for (const side of SIDES) {
     const edges = async (scroller: string) => page.evaluate((scroller) => {
       const body = document.querySelector('[data-testid="desk-frame-body"]')!.getBoundingClientRect();
       const columns = Array.from(document.querySelectorAll(`${scroller} .kanban-column`)).map((c) => c.getBoundingClientRect());
-      const tab = document.querySelector('[data-testid="folder-tabs"] [role="tab"]');
-      return { left: columns[0].left - body.left, right: body.right - columns[columns.length - 1].right, tab: tab ? tab.getBoundingClientRect().left - columns[0].left : null };
+      const words = document.querySelector('[data-testid="folder-tabs"] [role="tab"] .folder-tab-name');
+      // The right edge is read with the columns scrolled to their end.
+      const first = columns[0];
+      let box = document.querySelector(scroller) as HTMLElement | null;
+      while (box && getComputedStyle(box).overflowX !== 'auto') box = box.parentElement;
+      if (box) box.scrollLeft = box.scrollWidth;
+      const last = Array.from(document.querySelectorAll(`${scroller} .kanban-column`)).pop()!.getBoundingClientRect();
+      if (box) box.scrollLeft = 0;
+      return { left: first.left - body.left, right: body.right - last.right, tab: words ? words.getBoundingClientRect().left - first.left : null };
     }, scroller);
     const board = await edges('.kanban-columns');
     expect(board.left, `the board's left edge room: ${JSON.stringify(board)}`).toBeGreaterThanOrEqual(31.5);
-    expect(Math.abs(board.tab!), `the first tab starts where the first column does: ${JSON.stringify(board)}`).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(board.tab!), `the first tab's words start where the first column does: ${JSON.stringify(board)}`).toBeLessThanOrEqual(0.5);
+    expect(board.right, `the board's right edge room: ${JSON.stringify(board)}`).toBeGreaterThanOrEqual(31.5);
     await goToDeskPage(page, 'allTasks');
     await deskPageUp(page, 'allTasks');
     await settleDeskMotion(page);
