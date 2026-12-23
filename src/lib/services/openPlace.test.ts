@@ -400,6 +400,15 @@ describe('a new session', () => {
     expect(shown.at(-1)).toBe('new-1');
   });
 
+  it('#1215 a new Home session made inside a project moves the Desk to Home', async () => {
+    await startIn(S.a);
+    await navigateTo({ view: 'note_editor', noteId: 'note-a', projectId: A });
+    made(HOME);
+    await createSessionInGroup(HOME, 'ag1');
+    await settle();
+    expect([thread(), desk().view, desk().project]).toEqual(['new-1', 'home', undefined]);
+  });
+
   it('in the place you are in leaves the Desk as it is', async () => {
     await startIn(S.a);
     await navigateTo({ view: 'note_editor', noteId: 'note-a', projectId: A });
