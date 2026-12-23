@@ -1,6 +1,6 @@
 /**
  * Test helper (#1215 PR 2): one small backend for the tests that move the chat between places. It
- * answers the commands `navigateTo`, `openSessionInChat`, `openPlace`, and `ChatSidebar` send through
+ * answers the commands `navigateTo`, `openSessionInChat`, and `ChatSidebar` send through
  * the mocked `invoke`, so those run for real. `hold(cmd)` keeps a command's answers back until its
  * release is called, which is how a slow answer is made without a timer.
  */
