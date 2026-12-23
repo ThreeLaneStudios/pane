@@ -1,12 +1,12 @@
 /**
- * composerFit.test.ts: #905 piece 905b (part of #799), spec
+ * chatBandFit.test.ts: #905 piece 905b, #1215 (part of #799), spec
  * `docs/spec/home-views.md` §42.8.
  *
- * The composer row shrinks only when its content does not fit: the choice is
+ * The chat's band shrinks only when its content does not fit: the choice is
  * a pure function of the row's measured widths, with no window-width numbers.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { pickCompactionLevel, measureCompactionLevel, fitComposerRow, MAX_COMPACT_LEVEL } from './composerFit';
+import { pickCompactionLevel, measureCompactionLevel, fitChatBand, MAX_COMPACT_LEVEL } from './chatBandFit';
 
 describe('pickCompactionLevel', () => {
   it('keeps level 0 (everything spelled out) when the row fits', () => {
@@ -98,14 +98,14 @@ function fakeRow(required: number[], available: number): HTMLElement {
 
 describe('measureCompactionLevel', () => {
   it('sets the attribute to the first level that fits, measured from level 0', () => {
-    const row = fakeRow([500, 440, 380, 330, 300, 290, 280, 270], 400);
+    const row = fakeRow([500, 440, 380, 330, 300], 400);
     row.dataset.compact = '4'; // a stale deeper level must not matter
     expect(measureCompactionLevel(row)).toBe(2);
     expect(row.dataset.compact).toBe('2');
   });
 
   it('gives the same level when run again (no oscillation)', () => {
-    const row = fakeRow([500, 440, 380, 330, 300, 290, 280, 270], 400);
+    const row = fakeRow([500, 440, 380, 330, 300], 400);
     const a = measureCompactionLevel(row);
     const b = measureCompactionLevel(row);
     expect(a).toBe(b);
@@ -113,19 +113,19 @@ describe('measureCompactionLevel', () => {
   });
 
   it('uses the deepest level when nothing fits', () => {
-    const row = fakeRow([900, 800, 700, 600, 500, 450, 400, 350], 300);
+    const row = fakeRow([900, 800, 700, 600, 500], 300);
     expect(measureCompactionLevel(row)).toBe(MAX_COMPACT_LEVEL);
   });
 
   it('stays at 0 when it fits', () => {
-    const row = fakeRow([300, 290, 280, 270, 260, 250, 240, 230], 400);
+    const row = fakeRow([300, 290, 280, 270, 260], 400);
     expect(measureCompactionLevel(row)).toBe(0);
   });
 });
 
 describe('measureCompactionLevel reads real boxes', () => {
   it('compacts when an item sticks out of the row even though scrollWidth says it fits', () => {
-    const row = fakeRow([420, 380, 340, 300, 260, 250, 240, 230], 320);
+    const row = fakeRow([420, 380, 340, 300, 260], 320);
     expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
     expect(measureCompactionLevel(row)).toBe(3);
   });
@@ -149,7 +149,7 @@ describe('measureCompactionLevel reads real boxes', () => {
   });
 });
 
-describe('fitComposerRow action', () => {
+describe('fitChatBand action', () => {
   const origRO = globalThis.ResizeObserver;
   const origMO = (globalThis as any).MutationObserver;
   afterEach(() => {
@@ -176,10 +176,10 @@ describe('fitComposerRow action', () => {
   it('measures on mount, again when the row resizes, and again when its content changes', () => {
     const { cbs } = stubObservers();
     let available = 500;
-    const required = [500, 440, 380, 330, 300, 290, 280, 270];
+    const required = [500, 440, 380, 330, 300];
     const row = fakeRow(required, 0);
     row.getBoundingClientRect = () => rect(10, 10 + available);
-    fitComposerRow(row);
+    fitChatBand(row);
     expect(row.dataset.compact).toBe('0');
 
     available = 400;
@@ -198,7 +198,7 @@ describe('fitComposerRow action', () => {
   it('disconnects its observers on destroy', () => {
     const { disconnect } = stubObservers();
     const row = fakeRow([300], 400);
-    const handle = fitComposerRow(row);
+    const handle = fitChatBand(row);
     handle.destroy();
     expect(disconnect).toHaveBeenCalledTimes(2);
   });
@@ -272,12 +272,12 @@ it('does not count what a clipping box hides', () => {
   expect(measureCompactionLevel(row)).toBe(0);
 });
 
-describe('the levels run 0 to 7, in order (#1078)', () => {
-  it('MAX_COMPACT_LEVEL is 7', () => {
-    expect(MAX_COMPACT_LEVEL).toBe(7);
+describe('the levels run 0 to 4, in order (#1078, #1215)', () => {
+  it('MAX_COMPACT_LEVEL is 4', () => {
+    expect(MAX_COMPACT_LEVEL).toBe(4);
   });
 
-  it('measures each level from 0 up to 7 when only the last one fits', () => {
+  it('measures each level from 0 up to 4 when only the last one fits', () => {
     const seen: number[] = [];
     const row = document.createElement('div');
     const item = document.createElement('button');
@@ -286,13 +286,13 @@ describe('the levels run 0 to 7, in order (#1078)', () => {
     item.getBoundingClientRect = () => {
       const l = Number(row.dataset.compact);
       seen.push(l);
-      return rect(0, l === 7 ? 280 : 400);
+      return rect(0, l === 4 ? 280 : 400);
     };
-    expect(measureCompactionLevel(row)).toBe(7);
-    expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(measureCompactionLevel(row)).toBe(4);
+    expect(seen).toEqual([0, 1, 2, 3, 4]);
   });
 
-  it('picks level 7 from an eight-entry measurement when nothing fits', () => {
-    expect(pickCompactionLevel([9, 9, 9, 9, 9, 9, 9, 9], 1)).toBe(7);
+  it('picks level 4 from a five-entry measurement when nothing fits', () => {
+    expect(pickCompactionLevel([9, 9, 9, 9, 9], 1)).toBe(4);
   });
 });

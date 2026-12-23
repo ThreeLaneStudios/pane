@@ -3,21 +3,22 @@
    * SessionSwitcher.svelte: #905 piece 905b (part of #799), spec
    * `docs/spec/home-views.md` §42.8 (ADR-0072).
    *
-   * The one session switcher, in the composer. Closed, it is one line: the
-   * open session's captain (initials in the agent's ring), its name and group,
-   * a crew chip, and "+ New session". Open, it is a list grouped by Home and
-   * then each project, with search, a Hidden list per group, and each row's
-   * "..." menu (Rename and Hide, or Unhide in a Hidden list). No move between
-   * groups, no delete.
+   * The one session switcher, in the chat's band (ChatHeader, #1215). Closed,
+   * it is the band's own parts: the picker (the open session's name), a Job
+   * tag on a job's session, Crew, and New session (not on a job's session).
+   * The band draws the place, so nothing here repeats it. Open, it is a list
+   * grouped by Home and then each project, with search, a Hidden list per
+   * group, and each row's "..." menu (Rename and Hide, or Unhide in a Hidden
+   * list). No move between groups, no delete.
    *
-   * The closed line reads `openSessionRecord`, never the list: a job session
+   * The closed picker reads `openSessionRecord`, never the list: a job session
    * is open but is in no list. The list comes from `sessionGroups` (#903) and
    * is not filtered again here. The store is subscribed only while the list
    * is open, so a closed switcher costs no backend call.
    *
    * Picking a row sends `switch_session`, clears `jobSessionBackTarget`, then
-   * hands the session to `openSessionInChat` (#904): one open path. "+ New
-   * session" opens the New session window, which always opens on Home; what it
+   * hands the session to `openSessionInChat` (#904): one open path. New
+   * session opens the New session window, which always opens on Home; what it
    * returns (the chosen group and the optional Name) goes through
    * `createSessionInGroup` (#906).
    *
@@ -45,9 +46,15 @@
   import { openSessionInChat } from '$lib/services/openInChat';
   import { createSessionInGroup } from '$lib/services/createSessionInGroup';
   import { isJobSessionOrigin } from '$lib/services/jobSessionBack';
-  import { agentInitials, capCrewChips, filterConnectedAgents, parseCrewAgentIds } from '$lib/utils/agentDisplay';
+  import { capCrewChips, filterConnectedAgents, parseCrewAgentIds } from '$lib/utils/agentDisplay';
   import { matchesSearchQuery } from '$lib/utils/searchMatch';
   import type { Agent, CategoryWithColor, Session, SessionListItem } from '$lib/types';
+
+  interface Props {
+    /** A project's dot colour, from the band (its category's). Undefined draws the uncategorized grey. */
+    placeColor?: (projectId: string) => string | undefined;
+  }
+  let { placeColor }: Props = $props();
 
   /** What the arrow keys step through: the search box, group heads, and rows. */
   const NAV_SELECTOR = '[data-ss-nav], .session-row';
@@ -90,28 +97,21 @@
   const crewPool = $derived(
     captain ? agents.filter((a) => a.runtime_type !== 'openclaw' && a.id !== captain!.id) : [],
   );
-  const cappedCrew = $derived(capCrewChips(crewAgents));
+  const crewNames = $derived(capCrewChips(crewAgents).tooltipText);
 
   /** Home for the home and recovered scopes, otherwise the project's own name. */
   function groupName(projectId: string): string {
     if (projectId === HOME_PROJECT_ID || projectId === RECOVERED_PROJECT_ID) return 'Home';
     return $projects.find((p) => p.id === projectId)?.name ?? '';
   }
-  function groupColor(projectId: string): string {
-    if (projectId === HOME_PROJECT_ID) return '#A0A0A0';
-    return $projects.find((p) => p.id === projectId)?.color ?? '#3DD6DC';
-  }
-
   /** The open session's group. A recovered session belongs to Home. */
   const openGroupId = $derived(
     !record || record.project_id === RECOVERED_PROJECT_ID ? HOME_PROJECT_ID : record.project_id,
   );
   const openGroupName = $derived(groupName(openGroupId));
-  /** The label's two parts: the name leads, the group follows and drops first. */
   const nameText = $derived(record ? openTitle : 'Choose a session');
-  const groupText = $derived(record ? openGroupName : '');
-  /** The same words for the tooltip and the accessible name. */
-  const labelText = $derived(groupText ? `${nameText} \u00b7 ${groupText}` : nameText);
+  /** The accessible name carries the place too: on a narrow chat the band shows it only as a dot. */
+  const labelText = $derived(openGroupName ? `${nameText} \u00b7 ${openGroupName}` : nameText);
 
   // ─── Agents ──────────────────────────────────────────────────────────────
 
@@ -305,10 +305,8 @@
 
   function openEditCrew() {
     if (!crewBtnEl || !captain || captainIsGateway) return;
-    const rect = crewBtnEl.getBoundingClientRect();
-    // The line sits at the bottom of the chat, so the popover opens above it.
-    editCrewTop = Math.max(8, rect.top - 300);
-    editCrewLeft = rect.left;
+    editCrewTop = (crewBtnEl.closest('.chat-band') ?? crewBtnEl).getBoundingClientRect().bottom;
+    editCrewLeft = crewBtnEl.getBoundingClientRect().left;
     editCrewOpen = true;
   }
 
@@ -354,49 +352,47 @@
   function retry() { void refreshSessionGroups(); }
 </script>
 
-<div class="session-switcher" data-testid="session-switcher" onkeydown={onKeydown} role="presentation">
-  <div class="ss-line">
-    <button
-      bind:this={triggerEl}
-      type="button"
-      class="ss-trigger"
-      data-testid="ss-trigger"
-      aria-label={record ? `Switch session. Open: ${labelText}${isJobSession ? '. Job session' : ''}` : 'Switch session'}
-      title={record ? labelText : undefined}
-      aria-haspopup="dialog"
-      aria-expanded={open}
-      onclick={togglePanel}
-    >
-      {#if captain}
-        <span class="ss-ring" aria-hidden="true">{agentInitials(captain.name)}</span>
-      {/if}
-      <span class="ss-name">{nameText}</span>
-      {#if groupText}<span class="ss-group">&middot; {groupText}</span>{/if}
-      {#if isJobSession}
-        <span class="ss-job-cue" data-testid="ss-job-cue" title="This is a job's own session, not one of your regular sessions">Job session</span>
-      {/if}
-      <svg class="ss-chev" class:ss-chev--open={open} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 14l5-5 5 5"/></svg>
-    </button>
+{#snippet crewGlyph()}
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="3"/><path d="M3.5 19a5.5 5.5 0 0111 0"/><circle cx="17" cy="10" r="2.3"/><path d="M16 15.2a4.5 4.5 0 015 3.8"/></svg>
+{/snippet}
 
+<div class="session-switcher" data-testid="session-switcher" onkeydown={onKeydown} role="presentation">
+  <button
+    bind:this={triggerEl}
+    type="button"
+    class="desk-btn ss-trigger"
+    data-testid="ss-trigger"
+    aria-label={record ? `Switch session. Open: ${labelText}${isJobSession ? '. Job session' : ''}` : 'Switch session'}
+    aria-haspopup="dialog"
+    aria-expanded={open}
+    onclick={togglePanel}
+  >
+    <span class="ss-name">{nameText}</span>
+    <svg class="ss-chev" class:ss-chev--open={open} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+  </button>
+  {#if isJobSession}
+    <span class="ss-job-cue" data-testid="ss-job-cue" title="This is a job's own session, not one of your regular sessions">Job</span>
+  {/if}
+
+  <div class="ss-actions">
     {#if captain}
       {#if captainIsGateway}
         <span class="ss-own-crew" data-testid="ss-own-crew">own crew</span>
       {:else if crewAgents.length === 0}
-        <button type="button" class="ss-crew ss-crew--add" bind:this={crewBtnEl} onclick={openEditCrew} data-testid="ss-crew-add-btn" aria-label="Add crew to this session">
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-          <span class="ss-crew-label">Crew</span>
+        <button type="button" class="desk-btn btn--outline ss-crew" bind:this={crewBtnEl} onclick={openEditCrew} title="Add crew" data-testid="ss-crew-add-btn" aria-label="Add crew to this session">
+          {@render crewGlyph()}<span class="ss-word">Crew</span>
         </button>
       {:else}
-        <button type="button" class="ss-crew" bind:this={crewBtnEl} onclick={openEditCrew} title={cappedCrew.tooltipText} data-testid="ss-crew-btn" aria-label="Edit this session's crew">
-          {#each cappedCrew.shown as member (member.id)}
-            <span class="ss-av" aria-hidden="true">{agentInitials(member.name)}</span>
-          {/each}
-          {#if cappedCrew.overflowCount > 0}<span class="ss-av ss-av--more" aria-hidden="true">+{cappedCrew.overflowCount}</span>{/if}
+        <button type="button" class="desk-btn btn--outline ss-crew" bind:this={crewBtnEl} onclick={openEditCrew} title={crewNames} data-testid="ss-crew-btn" aria-label={`Edit this session's crew (${crewAgents.length})`}>
+          {@render crewGlyph()}<span class="ss-word">Crew</span><span class="ss-crew-count">{crewAgents.length}</span>
         </button>
       {/if}
     {/if}
-
-    <button type="button" class="ss-new ss-new--line" data-testid="ss-new-line" onclick={startNew}>+{" "}<span class="ss-new-text">New session</span></button>
+    {#if !isJobSession}
+      <button type="button" class="desk-btn btn--primary ss-new" title="New session" data-testid="ss-new-line" onclick={startNew}>
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M7 2V12M2 7H12"/></svg><span class="ss-word">New session</span>
+      </button>
+    {/if}
   </div>
 
   {#if errorMsg}
@@ -437,7 +433,7 @@
               aria-label={`${name}, ${g.visible.length} ${g.visible.length === 1 ? 'session' : 'sessions'}`}
               onclick={() => toggleGroup(g.projectId)}
             >
-              <span class="ss-dot" style="background:{groupColor(g.projectId)}" aria-hidden="true"></span>
+              <span class="ss-dot" class:ss-dot--home={g.projectId === HOME_PROJECT_ID} style:background-color={placeColor?.(g.projectId)} aria-hidden="true"></span>
               <span class="ss-group-name">{name}</span>
               <span class="ss-count">{g.visible.length}</span>
               <span class="ss-spacer"></span>
@@ -523,38 +519,98 @@
 </div>
 
 <style>
-  /* The switcher's parts are items of the composer's row (ChatPanel's
-     `.composer-row`): the trigger, the crew chip, and "+ New session" sit
-     between attach and Send. The list is positioned against the composer box
-     (`.composer-box`, `position: relative`), so it opens above the whole box. */
-  .session-switcher,
-  .ss-line {
+  /* #1215 band: start */
+  /* The switcher's closed parts are items of the chat's band (ChatHeader), and what it opens is placed
+     against the band. Every number here is a token; the shrink order is in chatBandFit.ts. */
+  .session-switcher {
     display: contents;
   }
   .ss-trigger {
-    /* The trigger does not shrink until the last level (see the shrink order
-       below), so none of its parts can paint outside it. At that level it may
-       shrink, but never below ~96px (80px once tightened), so it cannot
-       collapse to a bare caret. */
-    min-width: var(--ss-trigger-min, 96px);
-    flex: 0 0 auto;
-    height: 44px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0 12px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: none;
-    color: var(--fg-1, #f0ede8);
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
+    flex: none;
+    gap: var(--chat-band-session-gap);
+    padding: 0 var(--chat-band-session-pad-x);
+    border-color: var(--border);
+    background: transparent;
+    color: var(--fg-1);
   }
   .ss-trigger:hover,
   .ss-trigger[aria-expanded='true'] {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--overlay-hover);
   }
+  .ss-trigger[aria-expanded='true'] {
+    border-color: var(--accent-light-border);
+  }
+  .ss-name {
+    min-width: 0;
+    /* The one cap on the name's width: past it the name truncates by itself. */
+    max-width: 32ch;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: var(--chat-band-line-height);
+  }
+  .ss-chev {
+    flex: none;
+    color: var(--fg-2);
+    transition: transform var(--dur-fast) var(--ease);
+  }
+  .ss-chev--open { transform: rotate(180deg); }
+  .ss-job-cue {
+    flex: none;
+    font-size: var(--jobs-font-pill);
+    letter-spacing: var(--chat-band-tag-spacing);
+    text-transform: uppercase;
+    color: var(--accent);
+    border: 1px solid var(--accent-light-border);
+    border-radius: var(--radius-pill);
+    padding: var(--jobs-pill-pad);
+  }
+  .ss-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: var(--desk-band-gap);
+    margin-left: auto;
+  }
+  .ss-crew,
+  .ss-new {
+    position: relative;
+  }
+  .ss-own-crew {
+    white-space: nowrap;
+    font-size: var(--due-font-meta);
+    color: var(--fg-2);
+  }
+
+  /* Level 1: Crew and New session are icons. Their words are clipped, not removed, for screen readers, and the
+     number of crew sits in its button's corner. `:global` on the band: Svelte drops a scoped rule for an
+     attribute the template never writes. */
+  :global(.chat-band:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-crew,
+  :global(.chat-band:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-new { width: var(--desk-control-h); padding: 0; }
+  :global(.chat-band:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  :global(.chat-band:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-crew-count { position: absolute; top: var(--chat-band-count-inset); right: var(--chat-band-count-inset); font-size: var(--chat-band-count-font); }
+  /* Level 2: the session name may shorten, down to the picker's floor. At level 3 the place's name may too. */
+  :global(.chat-band:is([data-compact='2'], [data-compact='3'], [data-compact='4'])) .ss-trigger { flex: 0 2 auto; min-width: var(--chat-band-session-min); }
+  /* Level 4, and a job's session at every width: the place is its dot, so the session name leads. */
+  :global(.chat-band[data-compact='4']) .ss-actions { gap: var(--chat-band-gap-tight); }
+  :global(.chat-band[data-compact='4']) .ss-trigger { min-width: var(--chat-band-session-min-last); }
+  :global(.chat-band[data-compact='4']) .ss-name,
+  :global(.chat-band--lead) .ss-name { font-size: var(--chat-band-name-size); font-weight: var(--chat-band-name-weight); }
+
+  .ss-error {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + var(--chat-band-drop));
+    z-index: 1;
+    margin: 0;
+    padding: var(--due-row-pad-y) var(--chat-band-pad-x);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    font-size: var(--due-font-meta);
+    color: var(--error-color);
+  }
+  /* #1215 band: end */
   .ss-trigger:focus-visible,
   .ss-new:focus-visible,
   .ss-crew:focus-visible,
@@ -565,169 +621,19 @@
     outline: 2px solid var(--accent, #00e4e4);
     outline-offset: 1px;
   }
-  .ss-ring {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    border: 1.5px solid #3dd6dc;
-    background: rgba(255, 255, 255, 0.06);
-    font-size: 10px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-  .ss-name {
-    min-width: 3ch;
-    /* The one cap on the name's width: past it the name truncates by itself,
-       so a very long title cannot squeeze the other controls. */
-    max-width: 32ch;
-    flex: 0 0 auto;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  /* `.ss-section` is the panel's group wrapper. It is not `.ss-group`: the row's compaction rule below hides that name. */
-  .ss-group,
   .ss-section {
     flex-shrink: 0;
     white-space: nowrap;
     font-size: 12px;
     color: var(--fg-3, #8b8b90);
   }
-  .ss-job-cue {
-    flex-shrink: 0;
-    font-size: 11px;
-    color: var(--accent, #00e4e4);
-    border: 1px solid rgba(0, 228, 228, 0.4);
-    border-radius: 999px;
-    padding: 1px 8px;
-  }
-  .ss-chev {
-    flex-shrink: 0;
-    color: #a0a0a0;
-    transition: transform 0.12s ease;
-  }
-  .ss-chev--open { transform: rotate(180deg); }
 
-  .ss-crew {
-    flex-shrink: 0;
-    height: 32px;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0 8px;
-    border-radius: 8px;
-    border: 1px dashed rgba(255, 255, 255, 0.18);
-    background: none;
-    color: var(--fg-2, #a0a0a0);
-    font: inherit;
-    font-size: 12px;
-    cursor: pointer;
-  }
-  .ss-crew:hover { color: var(--fg-1, #f0ede8); background: rgba(255, 255, 255, 0.04); }
-  .ss-av {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: #26262b;
-    color: var(--fg-2, rgba(255, 255, 255, 0.7));
-    font-size: 8px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .ss-av--more {
-    background: transparent;
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    width: auto;
-    min-width: 18px;
-    padding: 0 4px;
-    border-radius: 9px;
-  }
-  .ss-own-crew {
-    flex-shrink: 1;
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 12px;
-    color: var(--fg-3, #8b8b90);
-  }
-
-  .ss-new {
-    height: 44px;
-    padding: 0 10px;
-    border-radius: 10px;
-    border: 0;
-    background: none;
-    color: #a0a0a0;
-    font: inherit;
-    font-size: 13px;
-    white-space: nowrap;
-    flex: none;
-    position: relative;
-    cursor: pointer;
-  }
-  .ss-new:hover { color: var(--fg-1, #f0ede8); }
-
-  /* Narrow composer. The row measures its own content (`fitComposerRow` in
-     ChatPanel), parts inside each item included, and sets `data-compact` on
-     it: a step applies only when the steps before it were not enough, never
-     from a window or box width. The name leads the label and is the last
-     thing to give way:
-       1  the group is dropped
-       2  "+ New session" gives way to a "+" (its text stays for screen readers)
-       3  the crew chip compacts
-       4  Send and Stop (in ChatPanel) drop to the icon alone
-       5  the trigger tightens
-       6  the captain ring and the job tag hide
-       7  the name may truncate, down to its floor (the trigger's floor
-          drops with it)
-     Every rule keyed on `data-compact` is `:global`: Svelte drops a scoped
-     rule for an attribute the template never writes. */
-  :global(.composer-row:is([data-compact='1'], [data-compact='2'], [data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-group { display: none; }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-new--line {
-    width: 36px;
-    padding: 0;
-    font-size: 18px;
-    line-height: 1;
-  }
-  :global(.composer-row:is([data-compact='2'], [data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-new--line .ss-new-text {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  :global(.composer-row:is([data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-crew { max-width: 44px; overflow: hidden; }
-  :global(.composer-row:is([data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-crew .ss-crew-label { display: none; }
-  :global(.composer-row:is([data-compact='3'], [data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-own-crew { max-width: 3.5rem; }
-  :global(.composer-row:is([data-compact='5'], [data-compact='6'], [data-compact='7'])) .ss-trigger { --ss-trigger-min: 80px; padding: 0 8px; gap: 6px; }
-  :global(.composer-row:is([data-compact='6'], [data-compact='7'])) .ss-job-cue { display: none; }
-  :global(.composer-row:is([data-compact='6'], [data-compact='7'])) .ss-ring { display: none; }
-  :global(.composer-row[data-compact='7']) .ss-trigger { flex-shrink: 1; --ss-trigger-min: 64px; }
-  :global(.composer-row[data-compact='7']) .ss-name { flex-shrink: 1; }
-
-  .ss-error {
-    position: absolute;
-    left: 14px;
-    right: 14px;
-    bottom: calc(100% + 4px);
-    margin: 0;
-    font-size: 12px;
-    color: #f0a0a0;
-  }
-
-  /* The list opens above the composer, inside the chat's width. */
+  /* The list opens under the band, inside the chat's width. */
   .ss-panel {
     position: absolute;
     left: 0;
     right: 0;
-    bottom: calc(100% + 4px);
+    top: calc(100% + var(--chat-band-drop));
     max-width: 420px;
     max-height: min(60vh, 520px);
     box-sizing: border-box;
@@ -809,7 +715,9 @@
     height: 8px;
     border-radius: 50%;
     flex-shrink: 0;
+    background: var(--fg-4);
   }
+  .ss-dot--home { background: var(--place-home-dot); }
   .ss-group-name {
     font-size: 12px;
     font-weight: 600;

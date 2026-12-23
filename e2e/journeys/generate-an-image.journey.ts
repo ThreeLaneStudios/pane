@@ -174,7 +174,7 @@ const steps: JourneyStep[] = [
   {
     name: 'start-a-session-with-lumen',
     title: `Start a session with Lumen.`,
-    caption: `Back on Home, click “+ New session” in the chat box. Choose Lumen as captain — the agent connected to OpenRouter.`,
+    caption: `Back on Home, click “+ New session” at the top of the chat. Choose Lumen as captain — the agent connected to OpenRouter.`,
     action: async (tauriPage) => {
       await tauriPage.getByTitle('Home').click();
       // The session switcher sits in the chat box (#905); its "+ New session"

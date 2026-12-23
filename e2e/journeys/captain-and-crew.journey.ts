@@ -110,7 +110,7 @@ const steps: JourneyStep[] = [
   {
     name: 'open-new-session',
     title: `Open New Session.`,
-    caption: `Back on Home, click “+ New session” in the chat box. Scout is already selected as captain — add Juno as crew so it can take on jobs for this session too.`,
+    caption: `Back on Home, click “+ New session” at the top of the chat. Scout is already selected as captain — add Juno as crew so it can take on jobs for this session too.`,
     action: async (tauriPage) => {
       // Leave Settings — `<Sidebar>`'s own "Home" nav button is mounted
       // unconditionally (outside the view-specific main/chat area), so
@@ -154,7 +154,7 @@ const steps: JourneyStep[] = [
   {
     name: 'session-started',
     title: `Your session is ready.`,
-    caption: `Click “Start session.” Pane starts a new chat with your captain and crew. Your new session is the one open in the chat box, with its crew shown beside its name.`,
+    caption: `Click “Start session.” Pane starts a new chat with your captain and crew. Your new session is the one named at the top of the chat, with its crew beside it.`,
     action: async (tauriPage) => {
       // #503 round 2, item 2: two REAL clicks, synchronous and back-to-
       // back inside ONE `evaluate()` round trip — not two separate

@@ -61,13 +61,12 @@ describe('the old session controls are gone (#905c)', () => {
 // Two pins that lived in the deleted `SessionDropdownHeader.test.ts` but are about
 // files that stay, so they moved here rather than going with it.
 describe('pins kept from the deleted header test (#905c)', () => {
-  // #925 (amendment 1, row R5): the cap is still 900, never 700, but it is the
-  // token `--chat-max-width` now, read by the one layout rule, not a literal in
-  // the drag handler.
-  it('D-5: the chat column is capped at 900, not 700, by the --chat-max-width token the layout rule reads', () => {
+  // #925 (amendment 1, row R5): the cap is a token read by the one layout rule, not a
+  // literal in the drag handler. #1223: it is half the window now, never a pixel number.
+  it('D-5: the chat column is capped at half the window by the --chat-max-share token the layout rule reads, never a pixel cap', () => {
     const css = read('src/app.css');
-    const decls = css.match(/--chat-max-width:\s*[^;]+;/g) ?? [];
-    expect(decls).toEqual(['--chat-max-width: 900px;']);
+    expect(css.match(/--chat-max-share:\s*[^;]+;/g) ?? []).toEqual(['--chat-max-share: 0.5;']);
+    expect(css).not.toMatch(/--chat-max-width/);
     const source = read('src/routes/+page.svelte');
     // The layout code (the rule's call, the drag, the keys, the strip) sits
     // between two markers, found by the call to the rule.

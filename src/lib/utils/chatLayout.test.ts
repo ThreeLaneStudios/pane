@@ -25,13 +25,14 @@ import { chatSide, toChatSide } from '$lib/stores/app';
 // Made-up numbers: the rule takes every number as an input, so none of these
 // is a copy of a token.
 const base: ChatLayoutInput = {
-  available: 1360, // a 1400 window less a 40 rail
+  appWidth: 1800, // the chat's widest is a share of this: 900
+  available: 1360,
   desired: 420,
   open: true,
   chatMin: 280,
   deskMin: 424,
   divider: 4,
-  max: 900,
+  maxShare: 0.5,
   defaultWidth: 420,
 };
 const at = (over: Partial<ChatLayoutInput>) => resolveChatLayout({ ...base, ...over });
@@ -104,6 +105,30 @@ describe('#925 resolveChatLayout', () => {
   });
 });
 
+describe('#1223 the widest chat is half the window, and the Desk keeps its minimum', () => {
+  // The app's own numbers: a 40 rail, a 4 divider, and the Desk's 400 plus its gap on both sides.
+  const widest = (appWidth: number, rail = 40) => at({ appWidth, available: appWidth - rail, desired: 5000 });
+
+  it('half of the window at 1440, 1920, and 2560', () => {
+    expect([1440, 1920, 2560].map((w) => widest(w).width)).toEqual([720, 960, 1280]);
+    expect(widest(1920).room, "the divider's maximum is the same number").toBe(960);
+  });
+
+  it("the Desk's minimum wins where half the window would take from it", () => {
+    expect(widest(900).width).toBe(432); // 860 - 4 - 424, under the 450 half
+    expect(widest(1000, 220).width).toBe(352); // the menu pinned
+  });
+
+  it('half of an odd window is a whole number of pixels', () => {
+    expect(widest(1441).width).toBe(720);
+  });
+
+  it('a saved width over the half is drawn at the half and given back on a wider window', () => {
+    expect(at({ appWidth: 1440, available: 1400, desired: 880 }).width).toBe(720);
+    expect(at({ appWidth: 1920, available: 1880, desired: 880 }).width).toBe(880);
+  });
+});
+
 describe('#925 the drag maths', () => {
   it('the sign follows the side: toward the Desk grows the chat on either side', () => {
     expect(dragChatWidth({ startWidth: 420, startX: 500, x: 550, side: 'left' })).toBe(470);
@@ -158,14 +183,14 @@ describe('#925 readChatTokens', () => {
   it('reads every number from the CSS tokens on the element', () => {
     const el = document.createElement('div');
     const tokens: Record<string, string> = {
-      '--chat-min-width': '281px', '--chat-max-width': '901px', '--chat-default-width': '421px',
+      '--chat-min-width': '281px', '--chat-max-share': '0.4', '--chat-default-width': '421px',
       '--desk-min-width': '401px', '--desk-frame-gap': '13px', '--divider-width': '5px',
       '--divider-key-step': '17px', '--chat-strip-width': '37px', '--sidebar-rail-width': '41px',
     };
     for (const [k, v] of Object.entries(tokens)) el.style.setProperty(k, v);
     document.body.appendChild(el);
     expect(readChatTokens(el)).toEqual({
-      chatMin: 281, max: 901, defaultWidth: 421, deskMin: 401 + 2 * 13, divider: 5, keyStep: 17, strip: 37, rail: 41,
+      chatMin: 281, maxShare: 0.4, defaultWidth: 421, deskMin: 401 + 2 * 13, divider: 5, keyStep: 17, strip: 37, rail: 41,
     });
     el.remove();
   });
