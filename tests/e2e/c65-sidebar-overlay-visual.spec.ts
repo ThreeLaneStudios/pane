@@ -1008,16 +1008,17 @@ async function headerBoxes(page: import('@playwright/test').Page) {
     const byId = (id: string) => header.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
     const actions = header.querySelector('.desk-band__actions')!;
     const cs = getComputedStyle(header);
-    const h2 = header.querySelector('h2') as HTMLElement;
+    // The box the name is drawn and cut in: a project's name is a button inside the h2 (#1215), a page's title is the h2.
+    const name = header.querySelector('[data-testid="desk-band-name"], [data-testid="desk-band-title"]') as HTMLElement;
     const settings = byId('desk-band-settings');
     const cutButtons = Array.from(actions.querySelectorAll<HTMLElement>('button')).filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.dataset.testid);
     return {
       header: r(header)!,
       padLeft: parseFloat(cs.paddingLeft) || 0,
       padRight: parseFloat(cs.paddingRight) || 0,
-      name: r(h2),
-      nameCut: h2 ? h2.scrollWidth > h2.clientWidth + 1 : false,
-      nameOverflow: h2 ? getComputedStyle(h2).textOverflow : '',
+      name: r(name),
+      nameCut: name ? name.scrollWidth > name.clientWidth + 1 : false,
+      nameOverflow: name ? getComputedStyle(name).textOverflow : '',
       gear: r(settings),
       gearText: settings ? settings.innerText.trim() : null,
       gearHasSvg: !!settings?.querySelector('svg'),
@@ -1185,7 +1186,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     };
     const left = header.querySelector('.desk-band__left')!;
     const dot = header.querySelector('.desk-band__left .desk-band__dot') as HTMLElement | null;
-    const h2 = header.querySelector('h2') as HTMLElement;
+    const name = header.querySelector('[data-testid="desk-band-name"]') as HTMLElement;
     const probe = document.createElement('span');
     probe.style.background = 'var(--fg-4)';
     document.body.appendChild(probe);
@@ -1193,7 +1194,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     probe.remove();
     // #925 amendment 3: the width of an ellipsis in the name's own font, measured (the floor a cut name must keep).
     const ell = document.createElement('span');
-    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(h2).font}`;
+    ell.style.cssText = `position:absolute;visibility:hidden;white-space:nowrap;font:${getComputedStyle(name).font}`;
     ell.textContent = '\u2026';
     document.body.appendChild(ell);
     const ellipsisWidth = ell.getBoundingClientRect().width;
@@ -1205,7 +1206,7 @@ async function dotBoxes(page: import('@playwright/test').Page) {
     const room = header.clientWidth - (parseFloat(hcs.paddingLeft) || 0) - (parseFloat(hcs.paddingRight) || 0);
     const actionsWidth = header.querySelector('.desk-band__actions')!.getBoundingClientRect().width;
     return {
-      nameText: h2.textContent ?? '',
+      nameText: name.textContent ?? '',
       ellipsisWidth,
       naturalLeft,
       naturalFits: naturalLeft + (parseFloat(hcs.columnGap) || 0) + actionsWidth <= room + 0.5,
@@ -1213,7 +1214,8 @@ async function dotBoxes(page: import('@playwright/test').Page) {
       padLeft: parseFloat(getComputedStyle(header).paddingLeft) || 0,
       gap: parseFloat(getComputedStyle(left).columnGap) || 0,
       backBtns: header.querySelectorAll('.back-btn').length,
-      buttonsInLeft: left.querySelectorAll('button').length,
+      // #1215: the project's name is itself a button (it names a place). Nothing else on the left is.
+      buttonsInLeft: left.querySelectorAll('button:not([data-testid="desk-band-name"])').length,
       dot: rect(dot),
       dotBg: dot ? getComputedStyle(dot).backgroundColor : null,
       dotVisibility: dot ? getComputedStyle(dot).visibility : null,
@@ -1221,9 +1223,9 @@ async function dotBoxes(page: import('@playwright/test').Page) {
       dotLabel: dot?.getAttribute('aria-label') ?? null,
       dotTitle: dot?.getAttribute('title') ?? null,
       grey,
-      name: rect(h2)!,
-      nameCut: h2.scrollWidth > h2.clientWidth + 1,
-      nameOverflow: getComputedStyle(h2).textOverflow,
+      name: rect(name)!,
+      nameCut: name.scrollWidth > name.clientWidth + 1,
+      nameOverflow: getComputedStyle(name).textOverflow,
       actions: rect(header.querySelector('.desk-band__actions'))!,
     };
   });
@@ -1245,7 +1247,7 @@ function dotHeaderProblems(b: DotBoxes, expectedBg: string, menuDot: { width: nu
   const EPS = 0.5;
   const problems: string[] = [];
   if (b.backBtns !== 0) problems.push(`${b.backBtns} .back-btn left in the header`);
-  if (b.buttonsInLeft !== 0) problems.push(`${b.buttonsInLeft} button(s) inside .header-left`);
+  if (b.buttonsInLeft !== 0) problems.push(`${b.buttonsInLeft} button(s) besides the name on the band's left`);
   const d = b.dot;
   if (!d) return [...problems, 'there is no .desk-band__dot'];
   if (b.dotRole !== 'img' || b.dotVisibility !== 'visible') problems.push(`the dot is not drawn (role ${b.dotRole}, visibility ${b.dotVisibility})`);
