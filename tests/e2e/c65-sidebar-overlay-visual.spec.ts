@@ -2759,6 +2759,8 @@ test('#1151 a cut folder name on a note and a cut search query each show their f
   const longQuery = 'the long search query that cannot fit beside the page title when the chat is open'.padEnd(84, 'q');
   await openDeskPages(page, 900, 800);
   await openChatPanel(page);
+  // #1222: from Home, so there is nothing to go back to. While Back shows, this narrow a note has no folder in the band.
+  await go1222(page, { view: 'home' });
   await goToDeskPage(page, 'note');
   await deskPageUp(page, 'note');
   await page.evaluate(async (name) => {
