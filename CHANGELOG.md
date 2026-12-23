@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The chat has a header with the project, the session, Crew, and New session. The message box keeps only attach and Send. (#1215, #1202)
+- The chat starts at 500 wide and can widen to half the window. (#1215, #1223)
+- The divider lines up with the Desk. (#1224)
 - Clicking a job's notification now opens its session and shows the Jobs page with that job, and the menu closes. (#1217)
 - The job a notification points to gets a brief, light highlight, not a lasting teal fill. (#1217)
 - A one-time job now shows the right time in "Once at" and when you edit it. Before, saving an edit could move the job to the wrong time. (#1218)
