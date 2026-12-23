@@ -12,6 +12,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - The job a notification points to gets a brief, light highlight, not a lasting teal fill. (#1217)
 - A one-time job now shows the right time in "Once at" and when you edit it. Before, saving an edit could move the job to the wrong time. (#1218)
 - "Pin note" appears once in a note's menu, and the closed left menu shows its project arrows at every window width. (#1225)
+- A one-time job that is waiting for your OK, or was blocked, stays in Active in amber until you deal with it, even if its run failed. You can still edit it. (#1216, #1219)
+- A job that tried to use a tool labelled Deletes now says "Blocked", with a link to the tool's label in Settings. You can change the job, run it again, or dismiss it. (#1219)
+- The "Background jobs may act here" switch now says that background jobs can never use tools labelled Deletes. (#1219)
+- internal: `run_job_now` refuses helper and wake-up jobs. (#1204)
 
 ## [1.0.106] - 2026-12-22
 

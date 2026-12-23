@@ -6450,11 +6450,12 @@ for (const side of SIDES) {
     await check(`the Desk's narrowest (${t.deskMin}), Active`, false);
   });
 
-  test(`#1200 a job waiting for your OK says so in the warning colour: running, with its accent edge kept, and failed on Done (chat ${side})`, async ({ page }) => {
+  test(`#1200 a job waiting for your OK says so in the warning colour: running, with its accent edge kept, and stopped on Done (chat ${side})`, async ({ page }) => {
     const waiting = { ...JOB_ROWS_927[1], needs_ok: true };
     const rows = [
       { ...waiting, id: 'ok_running', status: 'running' },
-      { ...waiting, id: 'ok_failed', status: 'failed', kind: 'once', cron: null, next_run_at: null },
+      // #1216: a one-time job that failed with an open request waits in Active, so Done's row is one the user stopped.
+      { ...waiting, id: 'ok_stopped', status: 'stopped', kind: 'once', cron: null, next_run_at: null },
     ];
     await startJobs927(page, side, { width: 1440, height: 900 }, rows);
     await openJobs927(page, 1);
@@ -6485,12 +6486,91 @@ for (const side of SIDES) {
     expect(running.review, runNote).toBe(true);
 
     await page.getByRole('tab', { name: /Done/ }).click();
-    await expect(page.locator('[data-job-id="ok_failed"]')).toBeVisible();
-    const failed = await read('ok_failed');
-    const failNote = `failed Done row ${JSON.stringify(failed)}`;
-    expect(failed.words, failNote).toBe('Needs your OK');
-    expect(failed.pill, `the pill is the warning colour: ${failNote}`).toBe(failed.warning);
-    expect(failed.review, failNote).toBe(true);
+    await expect(page.locator('[data-job-id="ok_stopped"]')).toBeVisible();
+    const stopped = await read('ok_stopped');
+    const stopNote = `stopped Done row ${JSON.stringify(stopped)}`;
+    expect(stopped.words, stopNote).toBe('Needs your OK');
+    expect(stopped.pill, `the pill is the warning colour: ${stopNote}`).toBe(stopped.warning);
+    expect(stopped.review, stopNote).toBe(true);
+  });
+
+  test(`#1219 a blocked finished job: first in Active in the warning colour, Dismiss moves it to Done, the count drops, also at the Desk's narrowest (chat ${side})`, async ({ page }) => {
+    const plain = { ...JOB_ROWS_927[1], status: 'pending' };
+    const rows = [
+      { ...plain, id: 'soon', title: 'Morning brief' },
+      { ...plain, id: 'missed', title: 'Follow-ups', missed_count: 2 },
+      { ...plain, id: 'blocked', title: 'Water the plants', status: 'done', kind: 'once', cron: null, run_at: '2026-12-22T14:12', next_run_at: '2026-12-22 19:12:00', blocked: true, waiting_on_you: true },
+    ];
+    await startJobs927(page, side, { width: 1440, height: 900 }, rows);
+    // Dismiss closes the request, so the next read of the list no longer says the job waits.
+    await page.evaluate((all) => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__dismissed = [];
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd === 'consent_dismiss_blocked') { w.__dismissed.push(args.jobId); return null; }
+        if (cmd === 'list_scheduled_jobs') return all.map((r: any) => (w.__dismissed.includes(r.id) ? { ...r, blocked: false, waiting_on_you: false } : r));
+        return inner(cmd, args);
+      };
+    }, rows as any);
+    const badge = page.locator('[data-testid="jobs-badge"]');
+    await expect(badge).toHaveText('3');
+    await expect(badge).toHaveAttribute('aria-label', '3 active, 0 need your OK, 1 blocked');
+    await openJobs927(page, 3);
+
+    const read = () => page.evaluate(() => {
+      const token = (name: string, prop: 'color' | 'backgroundColor') => {
+        const t = document.createElement('i');
+        t.style[prop] = `var(${name})`;
+        document.body.appendChild(t);
+        const c = getComputedStyle(t)[prop];
+        t.remove();
+        return c;
+      };
+      const row = document.querySelector('[data-job-id="blocked"]') as HTMLElement;
+      const pill = row.querySelector('.st') as HTMLElement;
+      return {
+        order: Array.from(document.querySelectorAll('[data-testid="scheduled-row"]')).map((r) => (r as HTMLElement).dataset.jobId),
+        words: (pill.textContent ?? '').replace(/\s+/g, ' ').trim(), pill: getComputedStyle(pill).color, warning: token('--status-warning', 'color'),
+        count: getComputedStyle(document.querySelector('[data-testid="jobs-badge"]')!).backgroundColor, amber: token('--status-warning', 'backgroundColor'),
+        note: !!row.querySelector('[data-testid="blocked-note"]'),
+        buttons: Array.from(row.querySelectorAll('button')).map((b) => b.getAttribute('title') ?? b.textContent!.trim()),
+        controls: Array.from(row.querySelectorAll('.sc-acts button, .sc-acts .lnk')).map((el) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; }),
+      };
+    });
+    const check = async (where: string) => {
+      const r = await read();
+      const note = `${where}: ${JSON.stringify(r)}`;
+      expect(r.order, `blocked comes before missed and the rest: ${note}`).toEqual(['blocked', 'missed', 'soon']);
+      expect(r.words, note).toBe('Blocked');
+      expect(r.pill, `the pill is the warning colour: ${note}`).toBe(r.warning);
+      expect(r.count, `the menu's count is amber: ${note}`).toBe(r.amber);
+      expect(r.note, note).toBe(true);
+      expect(r.buttons, note).toEqual(['Run now', 'Edit', 'Dismiss', 'Delete (removes job and session)']);
+      const b = await jobsBoxes927(page);
+      expect(b.bodyScrollWidth, `no sideways scroll, ${where}: ${b.bodyScrollWidth} against ${b.bodyClientWidth}`).toBeLessThanOrEqual(b.bodyClientWidth);
+      const box = b.rows[0].box;
+      for (const [i, c] of r.controls.entries()) {
+        expect(c.left >= box.left - EPS925 && c.right <= box.right + EPS925 && c.bottom <= box.bottom + EPS925, `control ${i} is inside its row ${JSON.stringify(box)}: ${note}`).toBe(true);
+        for (const other of r.controls.slice(i + 1)) expect(intersects(c, other), `controls do not overlap: ${note}`).toBe(false);
+      }
+      expect((await topmostAtCentre(page.locator('[data-testid="dismiss-btn"]'))).ok, `Dismiss is what shows at its centre, ${where}`).toBe(true);
+    };
+    await check('1440 wide');
+    const t = await tokens925(page);
+    await setFrameWidth(page, t.deskMin);
+    await check(`the Desk's narrowest (${t.deskMin})`);
+
+    const session = await page.locator('[data-testid="ss-trigger"]').textContent();
+    await page.locator('[data-testid="dismiss-btn"]').click();
+    await expect(page.locator('[data-job-id="blocked"]')).toHaveCount(0);
+    await expect(badge).toHaveText('2');
+    await expect(badge).toHaveAttribute('aria-label', '2 active, 0 need your OK');
+    expect(await page.evaluate(() => (window as any).__dismissed), 'one click, one call, for this job').toEqual(['blocked']);
+    expect(await page.locator('[data-testid="ss-trigger"]').textContent(), 'Dismiss does not open the session').toBe(session);
+    await page.getByRole('tab', { name: /Done/ }).click();
+    await expect(page.locator('[data-job-id="blocked"] .st')).toHaveText('Completed');
+    await expect(page.locator('[data-job-id="blocked"] button')).toHaveCount(1);
   });
 }
 
