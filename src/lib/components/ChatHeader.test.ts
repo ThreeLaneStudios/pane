@@ -112,6 +112,21 @@ describe('the place', () => {
   });
 });
 
+describe('the place name has no hover text', () => {
+  // #1232 finding 1: the pane-driver finds "Home", "Jobs", and "Settings" by part of a title.
+  it.each([['workspace', 'Home'], ['p3', 'Home office'], ['p4', 'Jobs board']])('#1215 a cut place name in the band sets no title (%s, %s)', async (id, name) => {
+    const cut = vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(500);
+    projects.update((list) => [...list, project('p3', 'Home office', null), project('p4', 'Jobs board', null)]);
+    open({ project_id: id });
+    render(ChatPanel, props());
+    const place = screen.getByTestId('chat-band-place');
+    expect(place.textContent).toBe(name);
+    const seen = { cut: place.scrollWidth > place.clientWidth + 1, titled: place.hasAttribute('title') };
+    cut.mockRestore();
+    expect(seen).toEqual({ cut: true, titled: false });
+  });
+});
+
 describe('a job session', () => {
   it('#1215 a job session: Back, the dot, the name, the Job tag, no New session, and one Back in the chat', async () => {
     const onBackClick = vi.fn();

@@ -16,7 +16,7 @@
    *
    * Narrow chats: `fitChatBand` measures the real boxes and sets `data-compact` on the band (see
    * chatBandFit.ts for the order). No title here may hold a menu item's name ("Home", "Jobs",
-   * "Settings"): the pane-driver finds those by part of a title.
+   * "Settings"): the pane-driver finds those by part of a title. So a place name that is cut has none.
    */
   import { onMount } from 'svelte';
   import SessionSwitcher from '$lib/components/SessionSwitcher.svelte';
@@ -28,7 +28,6 @@
   import type { CategoryWithColor } from '$lib/types';
   import { ENTITY_CATEGORY, subscribeDataChanged } from '$lib/refreshEvent';
   import { fitChatBand } from '$lib/utils/chatBandFit';
-  import { titleWhenCut } from '$lib/utils/titleWhenCut';
 
   interface Props {
     /** There is a session to go back to from a job's session. */
@@ -99,7 +98,7 @@
       aria-hidden="true"
     ></span>
     {#if placeName && !isJob}
-      <h2 class="chat-band__place" data-testid="chat-band-place" use:titleWhenCut={placeName}>{placeName}</h2>
+      <h2 class="chat-band__place" data-testid="chat-band-place">{placeName}</h2>
     {/if}
   {/if}
   <SessionSwitcher {placeColor} />

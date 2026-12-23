@@ -71,7 +71,6 @@
   let isLoading = $state(false);
   let isCompacting = $state(false);
   let memoryIndicator = $state('');
-  let connectionError = $state('');
   // #3036 PR2 item 4 — visible error banner for a navigate stream payload
   // that `decideNavigationAction` couldn't resolve (unrecognized view, no
   // target at all, or a project/note id that doesn't resolve). Never
@@ -86,26 +85,46 @@
 
   let lastCreatedNote: { title: string; slug: string; project: string } | null = $state(null);
   let lastCreatedTask: { title: string; id: string } | null = $state(null);
-  let lastUserMessageContent = $state('');
-
-  // Streaming state
-  let streamingMessageId: string | null = $state(null);
-  let isStreaming = $state(false);
-  let streamError: string | null = $state(null);
-  let streamRetryCount = $state(0); // FIX #404: Track retry attempts
+  // #1215 (§42.8): each session keeps its own reply state. A reply, a reconnect, and an error belong to
+  // the session the message was sent in, so moving to another session shows that one's own.
   const MAX_STREAM_RETRIES = 1;
+  interface ReplyState {
+    streamingMessageId: string | null;
+    isStreaming: boolean;
+    streamError: string | null;
+    /** FIX #404: retries used for the current message. */
+    retries: number;
+    /** §22C.12.4 (#945): `attempting` is the first try, `reconnecting` is the backoff (Send off), `failed` is the end of the budget or a hard fail. */
+    reconnect: 'idle' | 'attempting' | 'reconnecting' | 'failed';
+    /** 1-indexed retry count; 0 = original attempt. */
+    attempt: number;
+    /** §22C.12.3 error code emitted by backend for #946 frontend copy rendering. */
+    errorCode: string | undefined;
+    connectionError: string;
+  }
+  const NO_REPLY: ReplyState = {
+    streamingMessageId: null, isStreaming: false, streamError: null, retries: 0,
+    reconnect: 'idle', attempt: 0, errorCode: undefined, connectionError: '',
+  };
+  let replies: Record<string, ReplyState> = $state({});
+  const replyOf = (threadId: string): ReplyState => replies[threadId] ?? NO_REPLY;
+  function setReply(threadId: string, change: Partial<ReplyState>) {
+    replies[threadId] = { ...replyOf(threadId), ...change };
+  }
+  /** The open session's. */
+  let reply = $derived(replyOf($activeChatThreadId ?? ''));
 
-  // §22C.12.4 — Reconnect state machine (#945)
-  // States: 'idle' | 'attempting' | 'reconnecting' | 'failed'
-  // - idle:         No active chat request (or last completed successfully).
-  // - attempting:   First attempt in flight.
-  // - reconnecting: First attempt failed, backoff timer running (Send disabled).
-  // - failed:       Budget exhausted or hard-fail; §22C.12.3 error copy surfaces.
-  type ReconnectState = 'idle' | 'attempting' | 'reconnecting' | 'failed';
-  let reconnectState = $state<ReconnectState>('idle');
-  let reconnectAttempt = $state(0); // 1-indexed retry count; 0 = original attempt
-  // §22C.12.3 error code emitted by backend for #946 frontend copy rendering
-  let gatewayErrorCode = $state<string | undefined>(undefined);
+  /** What a message was sent with, taken once at the send. A retry uses it again, wherever the chat is by then. */
+  interface Turn {
+    threadId: string;
+    /** The session's project; undefined for Home. */
+    projectId: string | undefined;
+    projectName: string;
+    deskProjectId: string | null;
+    content: string;
+    view: string;
+    desk: { noteId?: string; noteTitle?: string; taskId?: string; searchQuery?: string; folderName?: string };
+  }
 
   // Pagination state
   let hasMoreMessages = $state(true);
@@ -453,10 +472,8 @@
         // Patch 2 (#2051): Protect the streaming placeholder — even on a genuine session
         // switch, never remove the live in-flight message from allMessages. onDone will
         // finalize and re-map it once the stream completes.
-        allMessages = allMessages.filter((m: ChatMessage) =>
-          m.thread_id !== threadId ||
-          (isStreaming && streamingMessageId !== null && m.id === streamingMessageId)
-        );
+        const live = replyOf(threadId).streamingMessageId;
+        allMessages = allMessages.filter((m: ChatMessage) => m.thread_id !== threadId || m.id === live);
       }
       
       if (shouldLoadMessages) {
@@ -465,7 +482,14 @@
         const newMessages = messages.filter((m: ChatMessage) => !existingIds.has(m.id));
         // #1187: a Desk change sends the page the chat already shows. With no new row the list is
         // not reassigned, so the panel does not scroll to the end.
-        if (newMessages.length > 0) allMessages = [...allMessages, ...newMessages];
+        if (newMessages.length > 0) {
+          // #1215: back in a session that is still replying, its unfinished reply stays last.
+          const live = replyOf(threadId).streamingMessageId;
+          const unfinished = isSameThread ? undefined : allMessages.find((m: ChatMessage) => m.id === live);
+          allMessages = unfinished
+            ? [...allMessages.filter((m: ChatMessage) => m !== unfinished), ...newMessages, unfinished]
+            : [...allMessages, ...newMessages];
+        }
         previousThreadId = threadId;
         // #905a: a reply still being written for this thread is re-attached,
         // as `loadMessages` does (one shared function).
@@ -700,13 +724,12 @@
   let pendingDelete = $state<{ noteId: string; noteTitle: string } | null>(null);
   let showDeleteConfirm = $state(false);
 
-  async function extractAndSaveMemory(userMessage: string, assistantResponse: string, assistantMessageId?: string, userMessageId?: string) {
+  async function extractAndSaveMemory(threadId: string, assistantMessageId?: string, userMessageId?: string) {
     try {
       const status: any = await invoke('ai_status');
       if (!status.configured) return;
 
       // Queue extraction job for background worker (§27.7 — async extraction pipeline)
-      const threadId = $activeChatThreadId || 'workspace';
       await invoke('ai_enqueue_extraction', {
         threadId,
         messageId: assistantMessageId || '',
@@ -740,12 +763,11 @@
    * nav-complete handler (#905a).
    */
   function readoptActiveStream(threadId: string): void {
-    if (!streamManager.isStreamingThread(threadId) || isStreaming) return;
+    if (!streamManager.isStreamingThread(threadId) || replyOf(threadId).isStreaming) return;
     console.log('[CHAT-PERSIST] Re-adopting active stream for thread:', threadId);
     const currentBuffer = streamManager.getBuffer(threadId);
     const placeholderId = `adopted-${Date.now()}`;
-    streamingMessageId = placeholderId;
-    isStreaming = true;
+    setReply(threadId, { streamingMessageId: placeholderId, isStreaming: true });
 
     // Add placeholder with current buffer content
     allMessages = [...allMessages, {
@@ -757,14 +779,14 @@
     }];
 
     // Re-register callbacks so stream updates go to THIS component
-    const newCallbacks = createStreamCallbacks(threadId, placeholderId);
+    const newCallbacks = createStreamCallbacks({ ...turnFor(threadId, ''), deskProjectId: null }, placeholderId);
     streamManager.reattachCallbacks(threadId, newCallbacks);
   }
 
   async function loadMessages(threadId: string) {
     const startTime = Date.now();
     console.log('[NAV-DIAG] loadMessages START: threadId=' + threadId + ' at ' + startTime);
-    console.log('[CHAT-LOAD] loadMessages threadId=' + threadId, 'isStreaming=' + isStreaming, 'streamingMessageId=' + streamingMessageId);
+    console.log('[CHAT-LOAD] loadMessages threadId=' + threadId, 'isStreaming=' + replyOf(threadId).isStreaming);
     
     try {
       isLoading = true;
@@ -795,13 +817,14 @@
       if (get(activeChatThreadId) === threadId) previousThreadId = threadId;
 
       // Preserve streaming message if active — guard at the source
-      if (isStreaming && streamingMessageId) {
-        const hasStreamMsg = allMessages.find(m => m.id === streamingMessageId);
+      const live = replyOf(threadId).streamingMessageId;
+      if (live) {
+        const hasStreamMsg = allMessages.find(m => m.id === live);
         if (!hasStreamMsg) {
           const currentBuffer = streamManager.getBuffer(threadId);
           console.log('[CHAT-PERSIST] Preserving streaming message after reload, buffer length:', currentBuffer.length);
           allMessages = [...allMessages, {
-            id: streamingMessageId,
+            id: live,
             thread_id: threadId,
             role: 'assistant' as const,
             content: currentBuffer || '',
@@ -880,11 +903,30 @@
     return true;
   }
 
+  /** What a message sent now, in the open session `threadId`, goes out with. */
+  function turnFor(threadId: string, content: string): Turn {
+    const { context } = $canvasState;
+    return {
+      threadId, content,
+      projectId: currentProjectId,
+      projectName: currentProjectName,
+      // #901 (§42.10): the allow-list helper feeds the row and the wire value.
+      deskProjectId: deskProjectForStamp($canvasState),
+      view: $canvasState.view,
+      desk: {
+        noteId: context.noteId || $activeNote?.meta?.id, noteTitle: context.noteTitle || $activeNote?.meta?.title,
+        taskId: context.taskId, searchQuery: context.searchQuery, folderName: context.folderName,
+      },
+    };
+  }
+
   /**
    * Creates stream callbacks for sendMessage.
-   * Captures threadId and messageId at call time for nav-away safety.
+   * Captures the turn and messageId at call time for nav-away safety.
    */
-  function createStreamCallbacks(threadIdForStream: string, msgId: string, projectIdForStream: string | null = null, deskProjectIdForStream: string | null = null) {
+  function createStreamCallbacks(turn: Turn, msgId: string) {
+    const { threadId: threadIdForStream, deskProjectId: deskProjectIdForStream } = turn;
+    const projectIdForStream = turn.projectId ?? null;
     return {
       onChunk: (text: string) => {
         // ISSUE 3 DIAGNOSTIC: Log chunk arrival
@@ -940,36 +982,38 @@
 
         // 4. If STILL empty and no navigate, retry or show fallback (FIX #404)
         if (!displayText.trim() && !navigate) {
+          const { streamError, retries } = replyOf(threadIdForStream);
           if (streamError) {
             displayText = "Something went wrong — please try sending your message again.";
             console.error('[CHAT-ERROR] Stream error, showing error message:', streamError);
-            streamRetryCount = 0; // Reset retry counter on error
-          } else if (streamRetryCount < MAX_STREAM_RETRIES) {
+            setReply(threadIdForStream, { retries: 0 }); // Reset retry counter on error
+          } else if (retries < MAX_STREAM_RETRIES) {
             // First empty response — retry once
-            console.log('[CHAT] Empty response received, retrying (attempt ' + (streamRetryCount + 1) + ')...');
-            streamRetryCount++;
+            console.log('[CHAT] Empty response received, retrying (attempt ' + (retries + 1) + ')...');
             
             // Remove the empty assistant message before retrying
             allMessages = allMessages.filter(m => m.id !== msgId);
-            streamingMessageId = null;
-            isStreaming = false;
+            setReply(threadIdForStream, { retries: retries + 1, streamingMessageId: null, isStreaming: false });
             
-            // Re-send the same message
-            const lastUserMsg = allMessages[allMessages.length - 1];
+            // Re-send the same message, in the session it came from (#1215)
+            const lastUserMsg = allMessages.filter(m => m.thread_id === threadIdForStream).at(-1);
             if (lastUserMsg && lastUserMsg.role === 'user') {
               console.log('[CHAT] Retrying with last user message:', lastUserMsg.content.substring(0, 50));
-              await handleSendMessage(lastUserMsg.content, lastUserMsg.attachment_ids, true);
+              const { content } = lastUserMsg;
+              // The Desk as it is now while the session is still open, else as it was at the send.
+              const again = threadIdForStream === $activeChatThreadId ? turnFor(threadIdForStream, content) : { ...turn, content };
+              await handleSendMessage(content, lastUserMsg.attachment_ids, again);
             }
             return; // Don't continue with the rest of onDone
           } else {
             // Second empty response — show improved fallback
             displayText = "I wasn't able to generate a response after two attempts. Please try rephrasing your message.";
             console.log('[CHAT] Empty response after retry, showing fallback');
-            streamRetryCount = 0; // Reset for next message
+            setReply(threadIdForStream, { retries: 0 }); // Reset for next message
           }
         } else {
           // Successful response — reset retry counter
-          streamRetryCount = 0;
+          setReply(threadIdForStream, { retries: 0 });
         }
 
         // 5. ALWAYS persist to DB using captured context (§4A.4)
@@ -1073,15 +1117,15 @@
               '[COMPACTION]', '## Session Summary', '**Summary of Conversation**'
             ];
             const countMarkers = (text: string) => compactionMarkers.filter(m => text.includes(m)).length;
-            const isCompactionSummary = countMarkers(lastUserMessageContent) >= 2 || countMarkers(displayText) >= 2;
-            const wordCount = lastUserMessageContent.split(/\s+/).filter(Boolean).length;
+            const isCompactionSummary = countMarkers(turn.content) >= 2 || countMarkers(displayText) >= 2;
+            const wordCount = turn.content.split(/\s+/).filter(Boolean).length;
 
             if (isCompactionSummary) {
               console.log('[MEMORY] Skipped extraction: compaction summary message detected');
             } else {
               const structuralTools = ['create_note', 'create_folder', 'create_project', 'edit_note', 'set_status', 'move_note', 'delete_note', 'delete_folder'];
               const aiUsedStructuralTool = toolCalls.some((tc: any) => structuralTools.includes(tc.name));
-              const userMessageLongEnough = lastUserMessageContent && wordCount >= 5;
+              const userMessageLongEnough = turn.content && wordCount >= 5;
               const shouldExtract = aiUsedStructuralTool || userMessageLongEnough;
 
               if (!shouldExtract) {
@@ -1090,12 +1134,12 @@
                 if (aiUsedStructuralTool) {
                   console.log(`[MEMORY] Triggering extraction: AI used structural tool(s): ${toolCalls.filter((tc: any) => structuralTools.includes(tc.name)).map((tc: any) => tc.name).join(', ')}`);
                 } else {
-                  console.log(`[MEMORY] Triggering extraction for: "${lastUserMessageContent.slice(0, 50)}" word count: ${wordCount}`);
+                  console.log(`[MEMORY] Triggering extraction for: "${turn.content.slice(0, 50)}" word count: ${wordCount}`);
                 }
                 try {
-                  const lastUserMsg = allMessages[allMessages.length - 2];
+                  const lastUserMsg = allMessages.filter(m => m.thread_id === threadIdForStream).at(-2);
                   const lastUserMessageId = lastUserMsg?.id || undefined;
-                  await extractAndSaveMemory(lastUserMessageContent, displayText, msgId, lastUserMessageId);
+                  await extractAndSaveMemory(threadIdForStream, msgId, lastUserMessageId);
                 } catch (e) {
                   console.error('[MEMORY] Extraction failed (non-blocking):', e);
                 }
@@ -1143,19 +1187,13 @@
         }
 
         // 7. Clean up streaming state
-        streamingMessageId = null;
-        isStreaming = false;
-        connectionError = '';
         // §22C.12.4 — success: return to Idle
-        reconnectState = 'idle';
-        reconnectAttempt = 0;
-        gatewayErrorCode = undefined;
+        setReply(threadIdForStream, NO_REPLY);
       },
       onReconnecting: (retryAttempt: number) => {
         // §22C.12.4 — Attempting → Reconnecting: backend is retrying, disable Send
         console.log('[CHAT-RECONNECT] Reconnecting, retry_attempt:', retryAttempt);
-        reconnectState = 'reconnecting';
-        reconnectAttempt = retryAttempt;
+        setReply(threadIdForStream, { reconnect: 'reconnecting', attempt: retryAttempt });
         // Keep isStreaming true so the assistant message placeholder persists
         // Clear any partial text in the placeholder (spec: discard partial on retry)
         allMessages = allMessages.map(m =>
@@ -1164,10 +1202,7 @@
       },
       onError: async (errorMessage: string, partial: { fullText: string; toolCalls: any[]; toolResults: string[]; image_attachment_ids?: string[] }, errorCode?: string) => {
         // §22C.12.4 — budget exhausted or hard-fail: transition to Failed
-        console.log('[CHAT-RECONNECT] onError, errorCode:', errorCode, 'reconnectState:', reconnectState);
-        reconnectState = 'failed';
-        reconnectAttempt = 0;
-        gatewayErrorCode = errorCode;
+        console.log('[CHAT-RECONNECT] onError, errorCode:', errorCode, 'thread:', threadIdForStream);
 
         // Fix #1358: if the stream produced text before the error, preserve it.
         // Display format and persistence logic delegated to shared pure helpers
@@ -1187,10 +1222,11 @@
             attachment_ids: partial.image_attachment_ids?.length ? partial.image_attachment_ids.join(',') : m.attachment_ids
           } : m
         );
-        connectionError = errorMessage;
-        streamError = 'connection';  // Track error for fallback handling
-        streamingMessageId = null;
-        isStreaming = false;
+        setReply(threadIdForStream, {
+          reconnect: 'failed', attempt: 0, errorCode, connectionError: errorMessage,
+          streamError: 'connection',  // Track error for fallback handling
+          streamingMessageId: null, isStreaming: false,
+        });
 
         // Fix #1358: persist to DB so partial text survives page reload.
         // Mirrors the onDone persist path (ChatSidebar.svelte ~line 571).
@@ -1330,6 +1366,9 @@
    */
   async function seedProjectGreetingIfNeeded(threadId: string) {
     const projName = currentProjectName;
+    const projectId = currentProjectId || 'workspace';
+    // #1215: the project's name is the open session's, so a session the chat has already left is not greeted.
+    if (threadId !== $activeChatThreadId) return;
     // Only seed for real project threads, not home/workspace
     if (!projName || projName === 'General' || projName === 'Pane System') {
       return;
@@ -1352,7 +1391,7 @@
       await invoke('save_chat_message', {
         id: greetingId,
         threadId,
-        projectId: currentProjectId || 'workspace',
+        projectId,
         role: 'assistant',
         content: greetingText
       });
@@ -1393,37 +1432,37 @@
     }
   }
 
-  async function handleSendMessage(content: string, attachmentIds?: string, isRetry: boolean = false) {
-    if (!$activeChatThreadId) return;
+  async function handleSendMessage(content: string, attachmentIds?: string, retryOf?: Turn) {
+    const openThreadId = $activeChatThreadId;
+    if (!retryOf && !openThreadId) return;
     if (!content.trim() && !attachmentIds) return;
 
+    // #1215: everything below belongs to the session the message was written in, wherever the chat is by then.
+    const turn = retryOf ?? turnFor(openThreadId as string, content);
+    const { threadId, deskProjectId } = turn;
+    const inThread = () => allMessages.filter(m => m.thread_id === threadId);
+
     try {
-      lastUserMessageContent = content;
-      streamError = null;  // Reset error flag for new message
-      if (!isRetry) streamRetryCount = 0;  // FIX #404: Reset only on genuine new user message
-      // §22C.12.4 — new message resets reconnect budget (fresh cycle)
-      reconnectState = 'attempting';
-      reconnectAttempt = 0;
-      gatewayErrorCode = undefined;
+      setReply(threadId, {
+        streamError: null,  // Reset error flag for new message
+        ...(retryOf ? {} : { retries: 0 }),  // FIX #404: Reset only on genuine new user message
+        // §22C.12.4 — new message resets reconnect budget (fresh cycle)
+        reconnect: 'attempting', attempt: 0, errorCode: undefined,
+        isStreaming: true,  // Set BEFORE any await to guard effects — on a retry too
+      });
 
-      isStreaming = true;  // Set BEFORE any await to guard effects — must be outside !isRetry gate
-
-      // #901 (§42.10): captured ONCE, at send time, and carried by parameter.
-      // The same allow-list helper feeds the wire value below.
-      const deskProjectId = deskProjectForStamp($canvasState);
-
-      if (!isRetry) {
+      if (!retryOf) {
         const userMessage: ChatMessage = {
-          id: `temp-${Date.now()}`, thread_id: $activeChatThreadId || 'temp',
+          id: `temp-${Date.now()}`, thread_id: threadId,
           role: 'user', content, created_at: new Date().toISOString(),
           attachment_ids: attachmentIds,
           desk_project_id: deskProjectId,
         };
         allMessages = [...allMessages, userMessage];
 
-        console.log('[CHAT-PERSIST] Saving user message, threadId:', $activeChatThreadId, 'content:', content.substring(0, 50));
+        console.log('[CHAT-PERSIST] Saving user message, threadId:', threadId, 'content:', content.substring(0, 50));
         try {
-          const savedUserMsgId = await api.sendChatMessage($activeChatThreadId, currentProjectId || 'workspace', content, undefined, attachmentIds, deskProjectId);
+          const savedUserMsgId = await api.sendChatMessage(threadId, turn.projectId || 'workspace', content, undefined, attachmentIds, deskProjectId);
           // Update local message with actual DB ID (fixes #618 — extraction needs real ID)
           allMessages = allMessages.map(m => 
             m.id === userMessage.id ? { ...m, id: savedUserMsgId } : m
@@ -1434,32 +1473,30 @@
         } catch (e) {
           console.error('[CHAT-PERSIST] User save FAILED:', e);
         }
-      } // end !isRetry: skip user message creation and DB persistence on retry
+      } // end !retryOf: skip user message creation and DB persistence on retry
 
       const assistantMessage: ChatMessage = {
-        id: `assistant-${Date.now()}`, thread_id: $activeChatThreadId || 'temp',
+        id: `assistant-${Date.now()}`, thread_id: threadId,
         role: 'assistant', content: '', created_at: new Date().toISOString(),
         desk_project_id: deskProjectId,
       };
       allMessages = [...allMessages, assistantMessage];
-      streamingMessageId = assistantMessage.id;
-      // isStreaming already true from above
+      setReply(threadId, { streamingMessageId: assistantMessage.id });
 
       // #897: the Desk's project travels separately as `deskProjectId`; the
       // session's project drives `projectId` and `projectName`.
       let folderNames: string[] = [];
       // #1081: a Home session sends no project name and no folders ('General'
       // is only a placeholder), and a project session finds its folders by id.
-      if (currentProjectId) {
+      if (turn.projectId) {
         try {
           const allProjects = await api.listProjects();
-          const parent = allProjects.find((p: any) => p.id === currentProjectId && !p.parent_id);
+          const parent = allProjects.find((p: any) => p.id === turn.projectId && !p.parent_id);
           if (parent) folderNames = allProjects.filter((p: any) => p.parent_id === parent.id).map((p: any) => p.name);
         } catch {}
       }
       let noteContent = '';
-      const ctxNoteId = $canvasState.context.noteId || $activeNote?.meta?.id;
-      const ctxNoteTitle = $canvasState.context.noteTitle || $activeNote?.meta?.title;
+      const { noteId: ctxNoteId, noteTitle: ctxNoteTitle } = turn.desk;
       if (ctxNoteId) {
         try {
           const noteData: any = await invoke('get_note', { noteId: ctxNoteId });
@@ -1468,19 +1505,19 @@
       }
 
       const context = {
-        currentView: $canvasState.view,
+        currentView: turn.view,
         // Home is an ABSENT key, never 'workspace': the backend reads it as a project.
-        ...(currentProjectId ? { projectId: currentProjectId } : {}),
+        ...(turn.projectId ? { projectId: turn.projectId } : {}),
         deskProjectId,
-        ...(currentProjectId ? { projectName: currentProjectName } : {}),
+        ...(turn.projectId ? { projectName: turn.projectName } : {}),
         navigationContext: navigationContext || undefined,
         noteId: ctxNoteId, noteTitle: ctxNoteTitle,
         noteContent: noteContent ? noteContent.substring(0, 500) : undefined,
-        taskId: $canvasState.context.taskId, searchQuery: $canvasState.context.searchQuery,
-        folderName: $canvasState.context.folderName, folders: folderNames.length > 0 ? folderNames : undefined,
+        taskId: turn.desk.taskId, searchQuery: turn.desk.searchQuery,
+        folderName: turn.desk.folderName, folders: folderNames.length > 0 ? folderNames : undefined,
       };
 
-      const cleanHistory = messages
+      const cleanHistory = inThread()
         .filter(m => {
           if (m.role !== 'user' && m.role !== 'assistant') return false;
           const c = m.content.trim();
@@ -1493,13 +1530,11 @@
         .map(m => ({ role: m.role, content: m.content, ...(m.id ? { id: m.id } : {}), ...(m.attachment_ids ? { attachment_ids: m.attachment_ids } : {}) }));
       cleanHistory.push({ role: 'user', content, ...(attachmentIds ? { attachment_ids: attachmentIds } : {}) });
 
-      const memorySummary = await getMemoryContext(currentProjectId);
+      const memorySummary = await getMemoryContext(turn.projectId);
       if (memorySummary) {
         cleanHistory.unshift({ role: 'system', content: `Previous conversation summary:\n${memorySummary}` });
       }
 
-      const threadIdForStream = $activeChatThreadId;
-      const projectIdForStream = currentProjectId || null;
       // ADR-0062 D4/D7: session_id lets the backend resolve message attribution
       // (and the daily-log creation site) from the session's immutable agent
       // binding instead of ambient is_default. 'workspace'/'temp' aren't real
@@ -1525,19 +1560,16 @@
       // to the literal, non-existent string `"workspace"` instead of
       // get-or-creating a real session; fixed there
       // (`get_or_create_active_session_id`), not here.
-      const sessionIdForStream = threadIdForStream && threadIdForStream !== 'workspace' && threadIdForStream !== 'temp' ? threadIdForStream : undefined;
+      const sessionIdForStream = threadId !== 'workspace' && threadId !== 'temp' ? threadId : undefined;
       const streamId = await invoke('ai_chat_stream', { messages: cleanHistory, context, sessionId: sessionIdForStream }) as string;
       console.log('[CHAT] Started stream:', streamId);
 
-      streamManager.startStream(streamId, threadIdForStream, projectIdForStream, createStreamCallbacks(threadIdForStream, assistantMessage.id, projectIdForStream, deskProjectId));
+      streamManager.startStream(streamId, threadId, turn.projectId || null, createStreamCallbacks(turn, assistantMessage.id));
     } catch (error) {
       console.error('Failed to send message:', error);
-      const failedStreamId = streamingMessageId;
-      streamingMessageId = null;
-      isStreaming = false;
-      streamError = 'send_failed';  // Track send failure
+      const failedStreamId = replyOf(threadId).streamingMessageId;
       // §22C.12.4 — command-level failure (before stream started): transition to Failed
-      reconnectState = 'failed';
+      setReply(threadId, { streamingMessageId: null, isStreaming: false, streamError: 'send_failed', reconnect: 'failed' });
       const errStr = String(error);
       // D22 (#2649 family): the backend's deactivated-bound-agent guard
       // (agents::check_bound_agent_active, agents.rs:366-403) refuses dispatch
@@ -1562,7 +1594,7 @@
         );
       } else {
         const errorMessage: ChatMessage = {
-          id: `error-${Date.now()}`, thread_id: $activeChatThreadId || 'temp',
+          id: `error-${Date.now()}`, thread_id: threadId,
           role: 'assistant', content: displayError, created_at: new Date().toISOString(),
         };
         allMessages = [...allMessages, errorMessage];
@@ -1631,8 +1663,8 @@
 <div class="chat-sidebar layout-{layoutMode}" hidden={chatHidden} use:inertWhen={chatHidden}>
     <ChatPanel
       {messages}
-      {isStreaming}
-      {streamingMessageId}
+      isStreaming={reply.isStreaming}
+      streamingMessageId={reply.streamingMessageId}
       onSendMessage={handleSendMessage}
       onStop={handleStopTurn}
       placeholder={homePlaceholder || 'Message your agents…'}
@@ -1657,9 +1689,9 @@
       }}
       {isCompacting}
 
-      {connectionError}
-      {gatewayErrorCode}
-      onClearConnectionError={() => connectionError = ''}
+      connectionError={reply.connectionError}
+      gatewayErrorCode={reply.errorCode}
+      onClearConnectionError={() => { if ($activeChatThreadId) setReply($activeChatThreadId, { connectionError: '' }); }}
       {navError}
       onClearNavError={() => navError = null}
       onOpenSettings={() => { navigateTo({ view: 'settings' }); }}
@@ -1672,9 +1704,9 @@
       onLoadOlder={loadOlderMessages}
       {hasMoreMessages}
       {loadingOlder}
-      sendDisabled={reconnectState === 'reconnecting'}
-      reconnectIndicator={reconnectState === 'reconnecting'
-        ? `Reconnecting… (attempt ${reconnectAttempt} of 5)`
+      sendDisabled={reply.reconnect === 'reconnecting'}
+      reconnectIndicator={reply.reconnect === 'reconnecting'
+        ? `Reconnecting… (attempt ${reply.attempt} of 5)`
         : ''}
       {isFreshSession}
       {jobAwareHint}
