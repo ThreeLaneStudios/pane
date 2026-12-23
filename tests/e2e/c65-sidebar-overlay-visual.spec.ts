@@ -7692,3 +7692,52 @@ for (const side of SIDES) {
     await expect.poll(() => parts1215(page)).toEqual({ place: 'Website Redesign', session: 'Launch plan', said: ['Said in Website'], desk: 'Jobs', board: false });
   });
 }
+
+/**
+ * #1222 (part of #799, spec home-views §42.3): Back on the Desk, and Trash's small text. Real engine, each chat side.
+ * The words' room is measured, so a wider font moves where they are cut, never whether they fit.
+ */
+/** The contrast of a text colour on the Desk's own ground, as WCAG counts it. */
+function contrast1222(a: string, b: string): number {
+  const light = (c: string) => {
+    const [r, g, bl] = (c.match(/[\d.]+/g) ?? []).slice(0, 3).map((v) => Number(v) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [light(a), light(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+test('#1222 Trash\'s small text is --fg-2 and at least 4.5 to 1 on the frame', async ({ page }) => {
+  await openDeskPages(page, 1440, 900);
+  const read = (selectors: string[]) => page.evaluate((selectors) => {
+    const probe = document.createElement('i');
+    probe.style.color = 'var(--fg-2)';
+    probe.style.background = 'var(--desk-frame-bg)';
+    document.body.appendChild(probe);
+    const { color: want, backgroundColor: ground } = getComputedStyle(probe);
+    probe.remove();
+    return { want, ground, got: selectors.map((s) => [s, getComputedStyle(document.querySelector(s)!).color] as const) };
+  }, selectors);
+  const check = async (selectors: string[]) => {
+    const { want, ground, got } = await read(selectors);
+    for (const [selector, color] of got) {
+      const ratio = contrast1222(color, ground);
+      console.log(`#1222 Trash ${selector}: ${color} on ${ground}, ${ratio.toFixed(2)} to 1`);
+      expect.soft(ratio, `${selector}: ${color} on ${ground}`).toBeGreaterThanOrEqual(4.5);
+      expect.soft(color, selector).toBe(want);
+    }
+  };
+  await goToDeskPage(page, 'trash');
+  await expect(page.locator('.trash-item')).toHaveCount(1);
+  await check(['.trash-view .subtitle', '.trash-item .item-meta', '.trash-item .delete-btn']);
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => (cmd === 'get_trash' ? [] : inner(cmd, args));
+  });
+  await goToDeskPage(page, 'allTasks');
+  await deskPageUp(page, 'allTasks');
+  await goToDeskPage(page, 'trash');
+  await expect(page.locator('.empty-state p')).toBeVisible();
+  await check(['.trash-view .subtitle', '.empty-state p']);
+});

@@ -70,12 +70,13 @@ function typedSizes(files: Record<string, string>): string[] {
   return out;
 }
 
-/** Every colour Trash types for itself, and every Jobs token it reads, in its style. */
+/** Every colour Trash types for itself, every Jobs token it reads, and every text colour dimmer than --fg-2, in its style. */
 function trashProblems(source: string): string[] {
   const style = source.slice(source.indexOf('<style')).replace(/\/\*[\s\S]*?\*\//g, '');
   return [
     ...Array.from(style.matchAll(/#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)/g), (m) => `a typed colour: ${m[0]}`),
     ...Array.from(new Set(Array.from(style.matchAll(/--jobs-[a-z-]+/g), (m) => m[0])), (t) => `a Jobs token: ${t}`),
+    ...Array.from(style.matchAll(/--fg-3\b|--fg-4\b|--text-tertiary\b/g), (m) => `dim text: ${m[0]}`),
   ];
 }
 
@@ -106,6 +107,12 @@ describe('#1221 one page size', () => {
 
   it('#1203 Trash types no colour and reads no Jobs token', () => {
     expect(trashProblems(sources.Trash)).toEqual([]);
+  });
+
+  it('#1222 Trash uses no dim text token', () => {
+    expect(trashProblems(sources.Trash).filter((p) => p.startsWith('dim text'))).toEqual([]);
+    const injected = sources.Trash.replace('</style>', '.a { color: var(--fg-3); } .b { color: var(--fg-4); } .c { color: var(--text-tertiary); }\n</style>');
+    expect(trashProblems(injected), 'injection proof').toEqual(['dim text: --fg-3', 'dim text: --fg-4', 'dim text: --text-tertiary']);
   });
 
   it('the Trash scan reports a typed colour and a Jobs token (injection proof)', () => {
