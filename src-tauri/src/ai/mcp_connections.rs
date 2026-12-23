@@ -3795,7 +3795,7 @@ mod tests {
     /// contains `set_jobs_may_act`, so one needle covers both. The 4c-3
     /// entry is the statement Allow and the Settings switch close change
     /// requests with.
-    const SWITCH_WRITER_NAMES: [&str; 10] = [
+    const SWITCH_WRITER_NAMES: [&str; 12] = [
         "set_jobs_may_act",
         "consent_card_get",
         "consent_request_allow",
@@ -3806,6 +3806,9 @@ mod tests {
         "dismiss_consent_request",
         "run_job_again_for_request",
         "close_pending_change_requests",
+        // #1219: Dismiss is the user's alone, so no agent tool can reach it.
+        "consent_dismiss_blocked",
+        "dismiss_blocked_requests",
     ];
 
     /// Spec 41.10: no tool-dispatch or tool-registry file names the switch's

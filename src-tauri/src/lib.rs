@@ -1390,6 +1390,7 @@ pub fn run() {
             ai::mcp_consent::consent_request_allow,
             ai::mcp_consent::consent_request_dismiss,
             ai::mcp_consent::consent_run_job_again,
+            ai::mcp_consent::consent_dismiss_blocked,
             ai::mcp_connections::connection_check_address_origin,
             ai::mcp_connections::connection_edit_address,
             ai::mcp_connections::connection_delete,

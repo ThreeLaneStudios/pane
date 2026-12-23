@@ -12490,7 +12490,8 @@ fn execute_update_job(
 }
 
 #[tauri::command]
-pub fn update_job(
+pub fn update_job<R: tauri::Runtime>(
+    _app: tauri::AppHandle<R>,
     job_id: String,
     title: Option<String>,
     brief: String,
@@ -13452,6 +13453,88 @@ mod update_job_tests_3134_c26 {
         let (_, _, _, cron_after, _, _, _, after) = row(&db, &job_id);
         assert_eq!(cron_after, "0 9 * * 1", "the new cron must be stored");
         assert_ne!(after, before, "next_run_at must be recomputed against the NEW cron, not left stale");
+    }
+
+    /// #1219, through the command the page calls: saving an edit makes a
+    /// one-time job that is waiting on the user runnable again and closes its
+    /// blocked request. Any other finished job keeps its status, whatever else
+    /// the edit changes. Mutation: re-arm every finished job, or none, and this
+    /// reddens.
+    #[test]
+    fn saving_an_edit_rearms_a_waiting_once_job_and_no_other_finished_job_1219() {
+        use crate::ai::mcp_consent::{insert_consent_request, REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tauri::Listener;
+        let app = setup();
+        let db = app.state::<DbState>();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO connections (id, name, slug, kind, url, origin, auth_type, enabled, status, jobs_may_act) \
+                 VALUES ('conn-1219', 'Tracker', 'tracker', 'mcp_http', 'https://example.test/mcp', 'https://example.test', 'none', 1, 'connected', 0)",
+                [],
+            )
+            .expect("seed connection");
+        let events = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = events.clone();
+        app.listen("pane-consent-changed", move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // (label, kind, status, the open request's reason, what the edit leaves, request stays open)
+        for (label, kind, status, reason, after, open) in [
+            ("blocked", "once", "done", Some(REASON_DELETES_IN_JOB), "pending", false),
+            ("blocked and failed", "once", "failed", Some(REASON_DELETES_IN_JOB), "pending", false),
+            ("needs an OK", "once", "done", Some(REASON_JOBS_MAY_ACT_OFF), "pending", true),
+            ("nothing open", "once", "done", None, "done", false),
+            ("failed, nothing open", "once", "failed", None, "failed", false),
+            ("deleted", "once", "cancelled", Some(REASON_DELETES_IN_JOB), "cancelled", true),
+            ("stopped", "once", "stopped", Some(REASON_DELETES_IN_JOB), "stopped", true),
+            ("repeating, stopped after three failures", "recurring", "failed", Some(REASON_JOBS_MAY_ACT_OFF), "failed", true),
+            ("paused", "once", "paused", Some(REASON_DELETES_IN_JOB), "paused", true),
+        ] {
+            let job_id = seed_once_job(&db, "2026-12-01 09:00:00", status);
+            {
+                let conn = db.0.lock().unwrap();
+                conn.execute(
+                    "UPDATE agent_jobs SET kind = ?1, archived_at = datetime('now'), last_error = 'boom' WHERE id = ?2",
+                    rusqlite::params![kind, job_id],
+                )
+                .unwrap();
+                if let Some(reason) = reason {
+                    insert_consent_request(&conn, Some(&job_id), &job_id, "conn-1219", None, "t", "t", reason).unwrap().expect("written");
+                }
+            }
+            let before = events.load(Ordering::SeqCst);
+            update_job(
+                app.handle().clone(), job_id.clone(), Some("New title".to_string()), "new brief".to_string(), None,
+                "test-agent".to_string(), Some("2999-01-01T09:00".to_string()), None, db.clone(),
+            )
+            .unwrap_or_else(|e| panic!("{}: {}", label, e));
+
+            let conn = db.0.lock().unwrap();
+            let (now, archived, last_error, title): (String, bool, Option<String>, String) = conn
+                .query_row(
+                    "SELECT status, archived_at IS NOT NULL, last_error, title FROM agent_jobs WHERE id = ?1",
+                    rusqlite::params![job_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let rearmed = after == "pending";
+            assert_eq!(title, "New title", "{}: the edit itself is saved", label);
+            assert_eq!(now, after, "{}", label);
+            assert_eq!(archived, !rearmed, "{}: only a job made runnable again leaves the archive", label);
+            assert_eq!(last_error.is_none(), rearmed, "{}: only a job made runnable again drops its old failure", label);
+            let open_now: i64 = conn
+                .query_row("SELECT COUNT(*) FROM connection_consent_requests WHERE job_id = ?1 AND resolved_at IS NULL", rusqlite::params![job_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(open_now == 1, open, "{}: a blocked request closes, an OK request is never answered", label);
+            let superseded: i64 = conn
+                .query_row("SELECT COUNT(*) FROM connection_consent_requests WHERE job_id = ?1 AND resolution = 'superseded'", rusqlite::params![job_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(superseded == 1, rearmed && !open, "{}", label);
+            assert_eq!(events.load(Ordering::SeqCst) > before, rearmed, "{}: the page and the card are told", label);
+        }
     }
 
     /// Named test (task item: "no edit while running"). **Mutation: drop
@@ -22773,6 +22856,42 @@ mod schedule_family_tests_3050_pr4 {
             .unwrap();
         assert_eq!(flags(&project_context, serde_json::json!({})), (no.clone(), no.clone()), "answered, project scope");
         assert_eq!(flags(&home_context, serde_json::json!({ "scope": "all" })), (no.clone(), no), "answered, all scope");
+        teardown();
+    }
+
+    /// #1219: `list_jobs` says "blocked" apart from "needs an OK", in both
+    /// scopes, so the agent never says a blocked job can be allowed. Mutation:
+    /// count a blocked request in `needs_ok` and this reddens.
+    #[test]
+    #[serial]
+    fn list_jobs_reports_blocked_apart_from_needs_ok_1219() {
+        let (app, _fs_dir) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let project = make_project(&db, "Project Blocked", "captain");
+        let waiting = seed_job(&db, "waiting", "captain", &project);
+        let blocked = seed_job(&db, "blocked", "captain", &project);
+        seed_ok_request(&db, &waiting);
+        crate::ai::mcp_consent::insert_consent_request(
+            &db.0.lock().unwrap(), Some("run-1219"), &blocked, "conn-1184", None, "t", "t", crate::ai::mcp_consent::REASON_DELETES_IN_JOB,
+        )
+        .expect("write")
+        .expect("written");
+
+        for (context, params) in [
+            (serde_json::json!({ "projectId": project, "agentId": "captain" }), serde_json::json!({})),
+            (serde_json::json!({ "agentId": "captain" }), serde_json::json!({ "scope": "all" })),
+        ] {
+            let out = execute_single_tool("list_jobs", &params, &db, &Some(context), &app.handle()).expect("list_jobs");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&out).expect("rows");
+            let of = |id: &str| {
+                let r = rows.iter().find(|r| r["id"] == id).expect("row");
+                (r["needs_ok"].clone(), r["blocked"].clone())
+            };
+            let (yes, no) = (serde_json::json!(true), serde_json::json!(false));
+            assert_eq!(of(&waiting), (yes.clone(), no.clone()), "{}", params);
+            assert_eq!(of(&blocked), (no, yes), "{}", params);
+        }
         teardown();
     }
 
