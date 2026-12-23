@@ -371,10 +371,10 @@
 </div>
 
 <style>
-  /* #1195: the window is mounted inside the composer, so while it is open the boxes between it and the
+  /* #1195: the window is mounted inside the chat's band, so while it is open the boxes between it and the
      chat column stop being its containing block. It stays where it is in the DOM, so Tab order, focus,
      and keys are what they were. `.app` is there to outrank those boxes' own `position`. */
-  :global(.app .composer-box:has(.ns-sheet)),
+  :global(.app .chat-band:has(.ns-sheet)),
   :global(.app .chat-sidebar:has(.ns-sheet)) {
     position: static;
   }

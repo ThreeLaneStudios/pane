@@ -1,25 +1,22 @@
 /**
- * composerFit: #905 piece 905b and #1078 (part of #799), spec
+ * chatBandFit: #905 piece 905b, #1078, and #1215 (part of #799), spec
  * `docs/spec/home-views.md` §42.8.
  *
- * The composer's bottom row shrinks only when its content does not fit. The
- * row is measured, not guessed from a window or container width, so the words
- * stay spelled out whenever they fit and the rule holds for a long session
- * name, a crew chip, or a job cue.
+ * The chat's band shrinks only when its content does not fit. The band is
+ * measured, not guessed from a window or container width, so the words stay
+ * spelled out whenever they fit and the rule holds for a long name, crew, or a
+ * job visit.
  *
  * Levels, each applied only when the ones before it were not enough (the CSS
- * keys off `data-compact` on the row):
- *   0  nothing compacted. The name takes its natural width, up to its cap.
- *   1  the session's group is dropped.
- *   2  "+ New session" becomes "+".
- *   3  the crew chip compacts.
- *   4  Send and Stop show the icon only.
- *   5  the switcher trigger's minimum width and padding tighten.
- *   6  the captain ring and the job tag hide.
- *   7  the name may truncate with an ellipsis, down to its own floor.
+ * keys off `data-compact` on the band):
+ *   0  nothing compacted. The session name takes its natural width, up to its cap.
+ *   1  Crew and New session become icons.
+ *   2  the session name may shorten with an ellipsis, down to its floor.
+ *   3  the place's name may shorten too, down to its own floor.
+ *   4  the place is its dot, and the session name leads in the place's type size.
  */
 
-export const MAX_COMPACT_LEVEL = 7;
+export const MAX_COMPACT_LEVEL = 4;
 
 /** Rounding slack for sub-pixel layout. */
 const EPSILON = 0.5;
@@ -39,8 +36,8 @@ export function pickCompactionLevel(required: number[], available: number): numb
 
 /**
  * The row's items as they are laid out: its children, looking through any
- * `display: contents` wrapper (the session switcher uses them, so its parts
- * are the row's items), and skipping anything out of the flow (an absolutely
+ * `display: contents` wrapper (the session switcher uses one, so its parts
+ * are the band's items), and skipping anything out of the flow (an absolutely
  * positioned list or error) or not rendered.
  */
 function flowItems(parent: Element, out: Element[] = []): Element[] {
@@ -62,7 +59,7 @@ function clipsContent(style: CSSStyleDeclaration): boolean {
 
 /**
  * The furthest right edge among an item's rendered descendants. A part inside
- * an item can paint past the item's own box (the switcher's job tag and
+ * an item can paint past the item's own box (the picker's
  * chevron past the trigger), so the items alone can say "fits" while the
  * screen does not. Skips what is not painted in the flow: `display: none`,
  * absolute or fixed positioning, and zero-size boxes. It does not look inside
@@ -103,7 +100,7 @@ function contentExtent(row: HTMLElement): number {
 }
 
 /**
- * Measures the row at each level, starting from level 0 every time (so a stale
+ * Measures the row's content at each level, starting from level 0 every time (so a stale
  * deeper level never skews the result), stops at the first level that fits,
  * and leaves the row at the chosen level. Setting the attribute is followed by
  * a layout read, which forces the level to be applied before it is measured.
@@ -111,7 +108,9 @@ function contentExtent(row: HTMLElement): number {
  * into the observers.
  */
 export function measureCompactionLevel(row: HTMLElement): number {
-  const available = row.getBoundingClientRect().width;
+  // The content box: the band has side padding, and what sits in it does not fit.
+  const cs = getComputedStyle(row);
+  const available = row.getBoundingClientRect().width - (parseFloat(cs.paddingRight) || 0);
   const required: number[] = [];
   for (let level = 0; level <= MAX_COMPACT_LEVEL; level++) {
     row.dataset.compact = String(level);
@@ -124,12 +123,12 @@ export function measureCompactionLevel(row: HTMLElement): number {
 }
 
 /**
- * Svelte action for the composer row. Re-measures when the row is resized and
- * when its content changes (the label, the crew chip, or the job cue), and
+ * Svelte action for the chat's band. Re-measures when the band is resized and
+ * when its content changes (a name, the crew, or the job tag), and
  * once more when fonts finish loading. The row's own attributes are not
  * observed, so setting the level cannot retrigger it.
  */
-export function fitComposerRow(row: HTMLElement): { destroy: () => void } {
+export function fitChatBand(row: HTMLElement): { destroy: () => void } {
   const run = () => { measureCompactionLevel(row); };
   run();
 

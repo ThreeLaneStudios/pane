@@ -272,7 +272,7 @@ test('#905b a long label in a narrower band: New session is a plus before the na
   await openComposer(page, 1000);
   await setLongLabel(page);
   const levels: number[] = [];
-  for (const width of [640, 420, 340, 300]) {
+  for (const width of [640, 360, 320, 284]) {
     await setBandWidth(page, width);
     await expect.poll(async () => (await collectOverlaps(page)).problems, { message: `the band fits at ${width}px` }).toEqual([]);
     levels.push((await settledState(page, `settled at ${width}`)).level);
@@ -539,6 +539,8 @@ async function visibleState(page: import('@playwright/test').Page) {
       nameWidth: px(name.getBoundingClientRect().width),
       nameSize: parseFloat(getComputedStyle(name).fontSize),
       triggerWidth: px(trigger.getBoundingClientRect().width),
+      buttonGap: ((c, n) => (c && n ? px(n.getBoundingClientRect().left - c.getBoundingClientRect().right) : null))(row.querySelector('.ss-crew'), row.querySelector('.ss-new')),
+      bandGap: parseFloat(getComputedStyle(row).columnGap),
     };
   });
 }
@@ -590,7 +592,7 @@ test('#1078 stepping the band down: icons first, then the session name, then the
   await seedOpenSession(page, { title: LONG_TITLE, origin: 'user', projectId: 'proj_1' });
   const t = await bandTokens(page);
   const seen: Awaited<ReturnType<typeof visibleState>>[] = [];
-  for (let band = 740; band >= 256; band -= 12) {
+  for (let band = 860; band >= 256; band -= 24) {
     await setBandWidth(page, band);
     const v = await settledState(page, `settled at ${band}`);
     const note = `band ${band}: ${JSON.stringify(v)}`;
@@ -2065,12 +2067,13 @@ test('#1123 gear round trip: the back link reads "Board", and the folder tab, th
   console.log(`#1123 gear trip tab: before "${tabBefore}", after "${await selectedTab()}"`);
 });
 
+// 1480: the chat's default is 80 wider since #1215, so the window is too, and the Desk is as wide as before.
 test('#915 the window is made wider between leaving and coming back: the restored scrollLeft is the stored value clamped to the new maximum', async ({ page }) => {
   await openScrollBoard(page, 900);
   const stored = await scrollTheBoard(page);
   await clickAVisibleCard(page);
   await expect(page.locator('[data-testid="desk-band-board"]')).toBeVisible();
-  await page.setViewportSize({ width: 1400, height: 700 });
+  await page.setViewportSize({ width: 1480, height: 700 });
   await page.locator('[data-testid="desk-band-board"]').click();
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('.kanban-column.collapsed')).toHaveCount(1);
@@ -2709,8 +2712,8 @@ test('#1151 a cut project name shows its full name as a tooltip, and a name that
   await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the 60-character name is cut at 900 with the chat' }).toBe(true);
   const cut = await cutAndTitle(page, 'desk-band-name');
   expect(cut.title, `cut name carries its full text as the title (${JSON.stringify(cut)})`).toBe(GEAR_LONG_NAME);
-  await page.setViewportSize({ width: 1400, height: 800 });
-  await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the name fits at 1400' }).toBe(false);
+  await page.setViewportSize({ width: 1480, height: 800 });
+  await expect.poll(async () => (await cutAndTitle(page, 'desk-band-name')).cut, { message: 'the name fits at 1480 (the chat\'s default is 500)' }).toBe(false);
   const fits = await cutAndTitle(page, 'desk-band-name');
   expect(fits.title, `a name that fits has no title (${JSON.stringify(fits)})`).toBeNull();
 });
@@ -3571,7 +3574,7 @@ test('#925 the minimum widths are the real boxes\' needs: --chat-min-width is at
   const t = await tokens925(page);
   const floor = (await bandTokens(page)).sessionMinLast;
   const chatEl = page.locator('.app > .chat-panel');
-  const chat = await narrowestWidth(500, Math.floor(t.chatMin) - 40, async (w) => {
+  const chat = await narrowestWidth(330, Math.floor(t.chatMin) - 20, async (w) => {
     await chatEl.evaluate((el, w) => { (el as HTMLElement).style.setProperty('width', `${w}px`, 'important'); }, w);
     await frames2(page);
     const v = await visibleState(page);
@@ -7243,6 +7246,7 @@ for (const chat of [280, 500, 620]) {
     expect([v.dot, v.crewButton, v.newButton, v.tag, v.back], 'the dot, Crew, and New session; no tag and no Back').toEqual([true, true, true, false, false]);
     expect(v.place, 'the place is its dot at the narrowest chat, its name otherwise').toBe(chat > 280);
     expect(v.nameSize === nameSize, 'the session name leads at the narrowest').toBe(chat === 280);
+    expect(v.buttonGap, 'Crew and New session are as far apart as the band\'s other parts').toBe(v.bandGap);
     expect([v.crewWords, v.newWords], 'words only on the wider chat').toEqual([chat === 620, chat === 620]);
     if (chat > 280) expect([v.placeCut, v.nameTruncated], 'neither name is cut').toEqual([false, false]);
 

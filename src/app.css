@@ -39,6 +39,27 @@
   --desk-band-h: calc(var(--desk-control-h) + 2 * var(--desk-band-pad-y));
   --desk-btn-pad-x: 14px;
   --desk-btn-radius: 4px;
+  /* #1215: the chat's band (ChatHeader.svelte, and the band block of SessionSwitcher.svelte). Its ground, teal
+     edge, corners, grey line, and buttons are the Desk's tokens above; these are the chat's own numbers. */
+  --chat-band-h: calc(var(--desk-band-h) + 1px);  /* the Desk's band, plus the frame's own top line, so the two grey lines are level */
+  --chat-band-pad-x: clamp(14px, 4%, var(--desk-band-pad-x)); /* the Desk's at the default width, less on a narrow chat */
+  --chat-band-gap-tight: 6px;                     /* between the band's parts at its last shrink step */
+  --chat-band-dot-size: 8px;                      /* the Desk band's dot */
+  --chat-band-name-size: 20px;                    /* the Desk band's name (a real-engine test pins the two equal) */
+  --chat-band-name-weight: 600;
+  --chat-band-line-height: 1.2;
+  --chat-band-back-pull: -8px;                    /* Back's arrow lines up with the band's edge */
+  --chat-band-place-min: 64px;                    /* the place's name at its floor */
+  --chat-band-session-min: 96px;                  /* the picker at its floor */
+  --chat-band-session-min-last: 64px;             /* and once the session name leads */
+  --chat-band-session-pad-x: 8px;
+  --chat-band-session-gap: 6px;
+  --chat-band-count-font: 10px;                   /* the number of crew on Crew's icon, inside the button's corner */
+  --chat-band-count-inset: 3px;
+  --chat-band-tag-spacing: 0.08em;                /* the Job tag */
+  --chat-band-drop: 4px;                          /* between the band and what opens under it */
+  --place-home-dot: var(--fg-2);                  /* Home has no category: its dot is grey */
+  --chat-pad-x: clamp(16px, 6%, 30px);            /* the chat's side room: 30 at 500, about 16 at 280 */
   /* #927: the Jobs page (frame L) and its New job window (frame M). */
   --jobs-block-max-width: 760px;
   --jobs-block-pad-top: 56px;
@@ -95,7 +116,7 @@
      one layout rule (src/lib/utils/chatLayout.ts) through getComputedStyle. The two minimums are the
      measured needs of the real boxes, and the real-engine test "#925 the minimum widths ..." in
      tests/e2e/c65-sidebar-overlay-visual.spec.ts fails if either is set below what they need. */
-  --chat-min-width: 280px;                        /* the composer row at its last compaction level (measured 275) */
+  --chat-min-width: 280px;                        /* the band on a job visit with crew, at its last shrink step (measured 232) */
   --chat-max-share: 0.5;                          /* #1223: the widest chat, as a share of the app's width */
   --chat-default-width: 500px;                    /* a new install and the divider's double-click */
   --desk-min-width: 400px;                        /* the Desk frame: a note's title row and pills (measured 396), the band, the tab row */

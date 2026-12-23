@@ -632,7 +632,7 @@ describe('crew chip', () => {
     await mount();
     const btn = await screen.findByTestId('ss-crew-btn');
     expect(btn.querySelector('.ss-crew-count')?.textContent).toBe('1');
-    expect(btn.getAttribute('title')).toBe('Quill Second');
+    expect(btn.getAttribute('title')).toBe('Crew: Quill Second');
   });
 
   it('an OpenClaw captain shows "own crew" with no button', async () => {
@@ -1010,7 +1010,8 @@ describe('the panel shares no class with the band\'s shrink rules (#1162)', () =
     const bandClasses = new Set<string>();
     for (const line of s.slice(styleAt).split('\n')) {
       if (!line.includes(':global(.chat-band')) continue;
-      const after = line.slice(line.lastIndexOf(')') + 1);
+      const selector = line.split('{')[0];
+      const after = selector.slice(selector.lastIndexOf(')') + 1);
       for (const m of after.matchAll(/\.([a-z][\w-]*)/g)) bandClasses.add(m[1]);
     }
     expect(bandClasses.size, 'the scan found the shrink rules').toBeGreaterThan(3);

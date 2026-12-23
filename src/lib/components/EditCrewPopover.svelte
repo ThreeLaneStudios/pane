@@ -27,6 +27,7 @@
     crew: Agent[];
     /** Every selectable candidate — API agents minus the captain. */
     crewPool: Agent[];
+    /** Where it opens: the bottom of the chat's band and the crew button's left edge. It keeps itself inside the window. */
     top: number;
     left: number;
     onSave: (crewAgentIds: string[]) => void;
@@ -62,7 +63,7 @@
 <div class="ecp-backdrop" onclick={onCancel} aria-hidden="true" data-testid="ecp-backdrop"></div>
 <div
   class="ecp-pop"
-  style="top:{top}px; left:{left}px;"
+  style="--ecp-top:{top}px; --ecp-left:{left}px;"
   role="dialog"
   aria-label="Edit crew"
   data-testid="ecp-pop"
@@ -130,7 +131,14 @@
   .ecp-pop {
     position: fixed;
     z-index: 200;
-    width: 360px;
+    --ecp-width: 360px;
+    --ecp-edge: 8px;
+    /* #1215: under the band, and never past the window's edge on either side. */
+    top: calc(var(--ecp-top) + var(--chat-band-drop));
+    left: clamp(var(--ecp-edge), var(--ecp-left), 100vw - var(--ecp-width) - var(--ecp-edge));
+    max-height: calc(100vh - var(--ecp-top) - var(--chat-band-drop) - var(--ecp-edge));
+    overflow-y: auto;
+    width: var(--ecp-width);
     background: var(--surface-2);
     border: 1px solid var(--border-strong);
     border-radius: 12px;

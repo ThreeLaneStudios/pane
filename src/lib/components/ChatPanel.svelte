@@ -9,8 +9,7 @@
   import type { JobReceiptFields } from '$lib/api';
   import { resolveSaveMemoryProject } from '$lib/utils/deskStamp';
   import ReadOnlySessionNotice from '$lib/components/ReadOnlySessionNotice.svelte';
-  import { fitComposerRow } from '$lib/utils/composerFit';
-  import SessionSwitcher from '$lib/components/SessionSwitcher.svelte';
+  import ChatHeader from '$lib/components/ChatHeader.svelte';
   import { createSessionInGroup } from '$lib/services/createSessionInGroup';
   import ConsentCard from '$lib/components/ConsentCard.svelte';
   import JobReceipt from '$lib/components/JobReceipt.svelte';
@@ -117,7 +116,8 @@
     onClearNavError?: () => void;
     onOpenSettings?: () => void;
     /**
-     * Mounts the session switcher in the composer row. Only the real chat
+     * Mounts the chat's band (the place, the session switcher, Crew, and New
+     * session; #1215). Only the real chat
      * (ChatSidebar) turns it on. The onboarding workshop chat has no sessions,
      * so it leaves this off (the default).
      */
@@ -1121,6 +1121,10 @@
 </script>
 
 <div class="chat-panel" ondragover={handleDragOver} ondragleave={handleDragLeave} ondrop={handleDrop} class:drag-over={isDragOver}>
+  {#if showSessionSwitcher}
+    <ChatHeader showBack={showBackButton} onBack={onBackClick} />
+  {/if}
+
   {#if reconnectIndicator}
     <!-- §22C.12.4: Passive reconnect indicator — does NOT block input (#945) -->
     <div class="reconnect-indicator" role="status" aria-live="polite">
@@ -1245,37 +1249,7 @@
                "this is bookkeeping, not a person" visual language as the
                continuation divider. -->
           <div class="job-brief" data-message-id={message.id} data-job-id={message.job_id}>
-            <span class="job-brief-label">
-              {#if showBackButton}
-                <!-- #3155 C49b: the one-deep back button moved HERE, out
-                     of its old floating position, attached to the left
-                     edge of the JOB BRIEF strip — rendered only while
-                     `showBackButton` is true, which (per
-                     `ChatSidebar.svelte`'s own derivation) requires BOTH a
-                     pending back target AND the active session's own
-                     `origin` being a job session's (`'spawn'`/`'schedule'`).
-                     This `.job-brief` block ALSO renders for a wake job's
-                     brief sitting in its ORIGIN chat (that chat's own
-                     `origin` is never 'spawn'/'schedule') — the two halves
-                     compose for free here: the glyph is absent there
-                     because `showBackButton` is false there, never because
-                     this markup special-cases job KIND. One-deep, same as
-                     before: the `{#if}` guard IS the "second press is a
-                     no-op" mechanism — once `onBackClick` clears the store
-                     (`goToJobSessionBackTarget`), `showBackButton` goes
-                     false and the glyph is gone from the DOM, not merely
-                     disabled. `Cmd+[` (`+page.svelte`) calls the same
-                     shared action. -->
-                <button
-                  type="button"
-                  class="job-brief-back-button"
-                  onclick={() => onBackClick?.()}
-                  title="Back (⌘[)"
-                  aria-label="Back to previous session"
-                ><span class="job-brief-back-arrow" aria-hidden="true">←</span><span class="job-brief-back-text">Back</span></button>
-              {/if}
-              Job brief
-            </span>
+            <span class="job-brief-label">Job brief</span>
             <span class="job-brief-text">{message.content}</span>
           </div>
         {:else}
@@ -1416,7 +1390,7 @@
 
   {#if memoryToast}
     <!-- §5.4B memory extraction toast: auto-fades 5s, dismiss button soft-deletes (#641) -->
-    <div style="margin: 0 12px 8px 12px; padding: 8px 12px; background: rgba(0,228,228,0.05); border: 1px solid rgba(0,228,228,0.2); border-radius: 4px; display: flex; align-items: center; gap: 8px; animation: toastFadeIn 0.3s ease;">
+    <div style="margin: 0 var(--chat-pad-x) 8px; padding: 8px 12px; background: rgba(0,228,228,0.05); border: 1px solid rgba(0,228,228,0.2); border-radius: 4px; display: flex; align-items: center; gap: 8px; animation: toastFadeIn 0.3s ease;">
       <span style="color: #e0e0e0; font-size: 12px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;">{memoryToast}</span>
       {#if onDismissMemoryToast}
         <button
@@ -1429,7 +1403,7 @@
   {/if}
 
   {#if saveMemoryToastText}
-    <div style="margin: 0 12px 8px 12px; padding: 8px 12px; background: rgba(0,228,228,0.05); border: 1px solid rgba(0,228,228,0.2); border-radius: 4px; display: flex; align-items: center; gap: 8px; animation: toastFadeIn 0.3s ease;">
+    <div style="margin: 0 var(--chat-pad-x) 8px; padding: 8px 12px; background: rgba(0,228,228,0.05); border: 1px solid rgba(0,228,228,0.2); border-radius: 4px; display: flex; align-items: center; gap: 8px; animation: toastFadeIn 0.3s ease;">
       <span style="color: #00E4E4; font-size: 12px; flex-shrink: 0;">&#10003;</span>
       <span style="color: #e0e0e0; font-size: 12px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;">{saveMemoryToastText}</span>
     </div>
@@ -1484,14 +1458,10 @@
     />
   {/if}
 
-  <!-- #905b: ONE composer box (design frames A and F). The message box is on
-       top and grows with its text. Under it is ONE row: attach, the session
-       switcher line, "+ New session", and Send at the right end. The switcher's
-       list opens above the box. The row is also there when the composer is
-       read-only, or a locked session could not be left: attach and Send are not
-       shown then, as before, and the switcher line and "+ New session" stay.
-       `showSessionSwitcher` is turned on only by the real chat (ChatSidebar),
-       not by the onboarding workshop chat, which has no sessions. -->
+  <!-- #905b, #1215: ONE composer box. The message box is on top and grows with
+       its text. Under it is ONE row: attach, and Send at the right end. A
+       read-only composer has neither, so it has no row. The session controls
+       are in the chat's band (ChatHeader). -->
   <div class="input-area">
     <div class="composer-box" data-testid="composer-box">
       {#if readOnlyState}
@@ -1513,8 +1483,8 @@
           spellcheck="true"
         ></textarea>
       {/if}
-      <div class="composer-row" data-testid="composer-row" use:fitComposerRow>
-        {#if !readOnlyState}
+      {#if !readOnlyState}
+      <div class="composer-row" data-testid="composer-row">
         <button
           type="button"
           class="composer-action-btn attach-file-btn"
@@ -1526,12 +1496,7 @@
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
         </button>
-        {/if}
-        {#if showSessionSwitcher}
-          <SessionSwitcher />
-        {/if}
         <div class="composer-row-spacer"></div>
-        {#if !readOnlyState}
         <!-- §36.2.3 (#3050 PR 6, Ruling 4's composer sentence): Send/Stop
              occupy the SAME slot, toggling on `isStreaming` — not a Stop
              button that pops in and out of an otherwise-empty composer
@@ -1566,8 +1531,8 @@
             <span class="composer-btn-label">Send</span>
           </button>
         {/if}
-        {/if}
       </div>
+      {/if}
     </div>
   </div>
 </div>
@@ -1671,7 +1636,7 @@
   }
 
   /* §395 PR7: Old chat header styles removed. The session header itself went
-     in #905c; the session switcher in the composer is the one session control. */
+     in #905c; the chat's band (ChatHeader, #1215) holds the one session control. */
 
   .collapse-btn {
     display: flex;
@@ -1693,7 +1658,7 @@
   .messages-area {
     flex: 1;
     overflow-y: auto;
-    padding: 16px 20px;
+    padding: 16px var(--chat-pad-x);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -1751,47 +1716,19 @@
     display: flex;
     align-items: baseline;
     gap: 8px;
-    margin: 10px 4px;
+    margin: 10px 0;
     padding: 8px 12px;
     border-left: 2px solid rgba(255, 255, 255, 0.12);
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
   }
 
   .job-brief-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
     flex-shrink: 0;
     font-size: 10.5px;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--fg-4, #5A5A5E);
-  }
-
-  /* #3155 C49b: the one-deep back button, moved from its old floating
-     position (`.job-session-back-button`, deleted) to the left edge of
-     the job-brief strip's own label. #934: it reads "Back" next to a teal
-     arrow, the same teal link look as Open session. Deliberately NOT
-     uppercase/letter-spaced like the label text next to it. */
-  .job-brief-back-button {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    background: none;
-    border: none;
-    padding: 0;
-    margin: 0;
-    color: var(--accent);
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1;
-    cursor: pointer;
-    text-transform: none;
-    letter-spacing: normal;
-  }
-  .job-brief-back-button:hover {
-    color: var(--accent-hover);
   }
 
   .job-brief-text {
@@ -2079,7 +2016,7 @@
   }
 
   .memory-indicator {
-    padding: 8px 16px;
+    padding: 8px var(--chat-pad-x);
     font-size: 11px;
     color: #00E4E4;
     background: rgba(0, 228, 228, 0.03);
@@ -2097,15 +2034,15 @@
 
   .input-area {
     flex-shrink: 0;
-    padding: 16px;
+    padding: 16px var(--chat-pad-x);
     border-top: none;
   }
 
-  /* #905b, design frames A and F: ONE box. The message box on top (it grows
-     with its text), then one row under it. `position: relative` anchors the
-     switcher's list, which opens above the whole box. */
+  /* The read-only notice sits on the chat's own side room. */
+  .chat-panel > :global(.ron-wrap) { padding-inline: var(--chat-pad-x); }
+
+  /* #905b: ONE box. The message box on top (it grows with its text), then one row under it. */
   .composer-box {
-    position: relative;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -2115,9 +2052,7 @@
     background: rgba(255, 255, 255, 0.03);
   }
 
-  /* The row: attach, the switcher line, "+ New session", then Send at the
-     right end. `min-width: 0` lets the session name shorten with an ellipsis
-     in a narrow window. */
+  /* The row: attach, then Send at the right end (#1215). It always fits: the chat's minimum leaves it room. */
   .composer-row {
     display: flex;
     align-items: center;
@@ -2126,28 +2061,6 @@
     max-width: 100%;
   }
   .composer-row-spacer { flex: 1; min-width: 0; }
-
-  /* Level 4 of the shrink order (see SessionSwitcher's rules, and levels 5 to
-     7 keep it): Send and Stop drop to the icon alone, only when
-     `fitComposerRow` found the row did not fit without it. The text stays in the page, and the buttons keep their
-     aria-label, so the accessible name is unchanged. */
-  /* `:global` on the row: Svelte drops a scoped attribute selector for an
-     attribute the template does not write (the action sets it at run time),
-     so without it these rules were compiled away. */
-  :global(.composer-row:is([data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) { gap: 6px; }
-  :global(.composer-row:is([data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .composer-action-btn:not(.attach-file-btn) {
-      width: 44px;
-      padding: 0;
-      justify-content: center;
-  }
-  :global(.composer-row:is([data-compact='4'], [data-compact='5'], [data-compact='6'], [data-compact='7'])) .composer-action-btn .composer-btn-label {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-  }
 
   /* ADR-0062 D5: composer stays visible, dashed + disabled, restating the
      read-only reason — removing it would read as broken. */
@@ -2295,7 +2208,7 @@
   .messages-area::-webkit-scrollbar-thumb:hover { background: rgba(0, 228, 228, 0.15); }
   /* §22C.12.4: Passive reconnect indicator — amber, non-blocking (#945) */
   .reconnect-indicator {
-    padding: 6px 12px;
+    padding: 6px var(--chat-pad-x);
     background: rgba(251, 191, 36, 0.08);
     border-bottom: 1px solid rgba(251, 191, 36, 0.2);
     color: #FBB024;
@@ -2315,7 +2228,7 @@
   }
 
   .connection-error {
-    padding: 8px 12px;
+    padding: 8px var(--chat-pad-x);
     background: rgba(239, 68, 68, 0.1);
     border-bottom: 1px solid rgba(239, 68, 68, 0.2);
     color: #EF4444;
@@ -2582,7 +2495,7 @@
   .attachment-strip {
     display: flex;
     gap: 8px;
-    padding: 8px 16px;
+    padding: 8px var(--chat-pad-x);
     overflow-x: auto;
     border-top: 1px solid rgba(255,255,255,0.06);
   }
