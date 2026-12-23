@@ -600,7 +600,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "navigate_home".to_string(),
-            description: "Go Home: the chat, with nothing on the Desk. The chat and its session stay as they are. Use when the user asks to go home.".to_string(),
+            description: "Go Home: the chat, with nothing on the Desk. Use when the user asks to go home.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {},
@@ -25429,10 +25429,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 46, "2c8c869da8120dd8b711d827995dba48675a538a6e3dcff80fdd638308296577"),
-            ("anthropic", true, 47, "fd05224c5ef58d66a07d79a97cacca1daac09b91079649e766315d47efb810bb"),
-            ("openclaw", false, 43, "d489614a2082490960da0e4910272fc41d18de89fcaf0d33af03e98dfc03f8de"),
-            ("openclaw", true, 44, "4f8db146c53366a50c6e415a08644796684b0260369dfa39c0330a7f35e7e496"),
+            ("anthropic", false, 46, "5358a2e069bab64608f10544e12f48c50e955b8e46db1a6619649ff09dd51aed"),
+            ("anthropic", true, 47, "4cee739c73ec78dc45fda9ba0b91d0f98f601cef6892a20833d79f39aa6465f5"),
+            ("openclaw", false, 43, "c69833be9d28fdf7ce572f1d13f028dcbf906c933f57692fdf717ebd1cc2417c"),
+            ("openclaw", true, 44, "5f8874246db36f159af52374ef2f4e0fc7018af5af750d74155767d2cc1aefb9"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25770,6 +25770,8 @@ mod tests_909_navigation_text {
         }
         let home = tool("navigate_home").description;
         assert!(home.contains("nothing on the Desk"), "navigate_home must say what Home is: {}", home);
+        // #1215: from a project's session it offers Home, so it no longer says the chat stays as it is.
+        assert!(!home.contains("stay as they are"), "{}", home);
     }
 
     /// #921: the due-today tool is one read tool with one optional text
