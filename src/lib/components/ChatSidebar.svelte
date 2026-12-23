@@ -23,14 +23,14 @@
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
   import { navigateTo } from '$lib/services/navigation';
-  import { moveUnderWay, openedByAgent, placeError } from '$lib/services/openPlace';
+  import { moveUnderWay, openedByAgent, openPlace, placeError } from '$lib/services/openPlace';
   import { rememberOpenSession, isJobSessionOrigin } from '$lib/services/openSession';
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
   import { openSessionRecord, syncOpenSessionRecord } from '$lib/stores/openSessionRecord';
-  import { refreshSessionGroups } from '$lib/stores/sessionGroups';
+  import { HOME_PROJECT_ID, refreshSessionGroups } from '$lib/stores/sessionGroups';
   import { createLockRecheck, resolveBoundAgent, agentRuntimeType } from '$lib/services/sessionReadOnlyCheck';
   import { subscribeConnectionChanges } from '$lib/services/connectionChangeSignal';
   import { jobAwareEmptyStateHint } from '$lib/scheduledPanel';
@@ -1705,7 +1705,11 @@
       activeThreadId={$activeChatThreadId}
       onChipInserted={(jobId, sessionId) => { void loadMessages(sessionId); }}
       onNoteLinkClick={navigateToNoteById}
-      onOpenChip={(nav) => handleNavigateFromStream(nav)}
+      onOpenChip={(nav) => {
+        // #1215: "Go to Home" is a place's name. An item goes down the agent's own path, and the place rule moves the chat.
+        if (nav.view === 'home') void openPlace(HOME_PROJECT_ID);
+        else void handleNavigateFromStream(nav);
+      }}
       showBackButton={isActiveSessionAJobSession}
       onBackClick={() => { void goToJobSessionBackTarget(); }}
       onLoadOlder={loadOlderMessages}

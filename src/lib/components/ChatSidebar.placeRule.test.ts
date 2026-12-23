@@ -1,9 +1,10 @@
 /**
  * ChatSidebar.placeRule.test.ts: #1215 PR 2 (part of #799), spec `docs/spec/home-views.md` §42.2, §42.14.
  *
- * Until PR 3, an agent in Project A can put a Project B item beside it: the chat stays, because only the
- * user moves between places. The same item from a chip is opened by hand, and the chat goes there. The
- * real rule, stores, stream manager, and open path run over one small backend.
+ * The backend does not show Project A's session a Project B item (rule 4). If one ever got past it, the chat
+ * still stays, because only the user moves between places. The same item from a chip, or from the button
+ * under a refusal, is opened by hand, and the chat goes there. The real rule, stores, stream manager, and
+ * open path run over one small backend.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte/svelte5';
@@ -95,6 +96,37 @@ describe('who opened it', () => {
     await waitFor(() => expect(screen.getByText('earlier in B')).toBeTruthy());
     // The chip left with the old session, so the message box has the focus.
     await waitFor(() => expect(document.activeElement).toBe(screen.getByPlaceholderText('Message your agents…')));
+  });
+
+  /** The open session's reply, with the call the backend did not show. */
+  async function offerButton(offered: Record<string, unknown>): Promise<HTMLElement> {
+    be.messages[A.id][0] = { ...be.messages[A.id][0], tool_calls: JSON.stringify([{ name: 'navigate', params: {}, offered }]) } as any;
+    await openSessionInChat(B);
+    await openSessionInChat(A);
+    await navigateTo({ view: 'kanban', projectId: 'proj-a' });
+    return waitFor(() => {
+      const el = document.querySelector('.history-chip') as HTMLElement | null;
+      expect(el?.getAttribute('aria-label')).toMatch(/^(Open Beta|Go to Home)$/);
+      return el!;
+    });
+  }
+
+  it('#1215 pressing it moves the chat and shows the item asked for', async () => {
+    be.notes = { 'note-b': 'proj-b' };
+    const button = await offerButton({ note_id: 'note-b', note_title: 'Plan', project_id: 'proj-b', project_name: 'Beta' });
+    expect(desk()).toEqual(['kanban', 'proj-a']);
+    expect(get(activeChatThreadId)).toBe(A.id);
+    await fireEvent.click(button);
+    await waitFor(() => expect(get(activeChatThreadId)).toBe(B.id));
+    expect([...desk(), get(canvasState).context.noteId]).toEqual(['note_editor', 'proj-b', 'note-b']);
+    await waitFor(() => expect(screen.getByText('earlier in B')).toBeTruthy());
+  });
+
+  it('#1215 "Go to Home" opens Home\'s last session', async () => {
+    const button = await offerButton({ view: 'home' });
+    await fireEvent.click(button);
+    await waitFor(() => expect(get(activeChatThreadId)).toBe('home-1'));
+    expect(get(canvasState).view).toBe('home');
   });
 
   it('what a reply wanted to open is dropped while the chat is moving away', async () => {

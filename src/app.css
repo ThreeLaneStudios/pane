@@ -183,6 +183,9 @@
   --history-chip-showing-bg: rgba(0, 228, 228, 0.1);
   --history-chip-status-opacity: 0.8;
   --history-chip-gone-opacity: 0.5;
+  --history-chip-offer-fg: var(--fg-1);           /* #1215: the "Open <project>" button under a refusal */
+  --history-chip-arrow-size: 15px;
+  --history-chip-arrow-fg: var(--fg-3);
   /* #1195: the New session window, over the chat column only. */
   --new-session-width: 620px;                     /* or the column less its side gaps, if that is narrower */
   --new-session-gap: 8px;                         /* at least this much beside it, so it never touches the window's edge */
