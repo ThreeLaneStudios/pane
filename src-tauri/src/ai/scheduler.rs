@@ -4924,36 +4924,64 @@ pub(crate) fn create_wake_job(
     .map_err(|e| format!("create_wake_job upsert failed: {}", e))
 }
 
-/// #553 build PR 4d (§41.9): the SQL for "a consent request for this job is
-/// pending", one definition for every read that shows it (the Jobs page,
-/// `list_scheduled_jobs`, the receipt in the chat where the job was created,
-/// `get_job_status`, and the agent's `list_jobs`, #1188). `job_id_expr` is the job's id
-/// column as that query spells it, qualified by its table or alias (an
-/// unqualified `id` would bind to the request's own `id`). Any pending request for the job counts,
-/// from any run; Allow, Not now, and a supersede each close one, so the
-/// state clears when the user answers (Matt's rulings 3 and 9). A literal
-/// column name only, never user input.
-pub(crate) fn needs_ok_sql(job_id_expr: &str) -> String {
+/// The SQL for "a consent request with this reason is open". `owner_column` is
+/// the request's own column (`job_id` for a job, `run_id` for one run) and
+/// `owner_expr` is the column it must equal, as the outer query spells it,
+/// qualified by its table or alias (an unqualified `id` would bind to the
+/// request's own `id`). Literal column names and Pane's own reason values
+/// only, never user input.
+fn open_request_sql(owner_column: &str, owner_expr: &str, reason: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL)",
-        job_id_expr
+        "EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.{} = {} AND cr.resolved_at IS NULL AND cr.reason = '{}')",
+        owner_column, owner_expr, reason
     )
 }
 
-/// #939 (spec runtime.md 36.3.8, mcp-and-secrets.md 41.9): the SQL for "this
-/// finished job is waiting on the user": the job is `done` and has an
-/// unresolved request the user can answer, which is a `jobs_may_act_off`
-/// request (Allow or Not now). A delete request has no buttons and is
-/// closed only by the job's next run, which a one-time job never has, so it
-/// never counts. `job_id_expr` and `status_expr` are literal column names as
-/// the query spells them, never user input. One definition for the panel's
-/// `waiting_on_you` field.
-fn waiting_on_you_sql(job_id_expr: &str, status_expr: &str) -> String {
+/// #553 build PR 4d (§41.9): the SQL for "this job needs the user's OK", one
+/// definition for every read that shows it (the Jobs page,
+/// `list_scheduled_jobs`, `get_job_status`, and the agent's `list_jobs`,
+/// #1188). Any open request the user can allow counts, from any run; Allow and
+/// Not now each close one, so the state clears when the user answers (Matt's
+/// rulings 3 and 9). A blocked call has no OK to give, so it is not counted
+/// here (#1219); see `blocked_sql`.
+pub(crate) fn needs_ok_sql(job_id_expr: &str) -> String {
+    open_request_sql("job_id", job_id_expr, crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF)
+}
+
+/// #1219: the SQL for "this job was blocked": it called a tool labelled
+/// Deletes, which a background job can never use, and the user has not yet
+/// dismissed it, run it again, or edited it. The one definition, read beside
+/// `needs_ok_sql` everywhere.
+pub(crate) fn blocked_sql(job_id_expr: &str) -> String {
+    open_request_sql("job_id", job_id_expr, crate::ai::mcp_consent::REASON_DELETES_IN_JOB)
+}
+
+/// The job kinds that run again on their own: "Not now" can say the job will
+/// ask again (#939 Part 3), and such a job never waits once it has stopped.
+pub(crate) const REPEATING_KINDS: [&str; 2] = ["recurring", "heartbeat"];
+
+/// The background kinds the Jobs page offers no Run now for (#1184, #1204).
+const HELPER_KINDS: [&str; 2] = ["spawn", "wake"];
+
+/// A constant list of Pane's own words as SQL literals.
+fn sql_list(words: &[&str]) -> String {
+    words.iter().map(|w| format!("'{}'", w)).collect::<Vec<_>>().join(", ")
+}
+
+/// #939, #1216, #1219 (spec runtime.md 36.3.8, mcp-and-secrets.md 41.9): the
+/// SQL for "this finished job is waiting on the user": it ended `done` or
+/// `failed`, it does not run again on its own, and it has an open request of
+/// either reason. The job's status is not changed, so it is never claimed; the
+/// open request alone keeps it in Active. `alias` is the job's table or alias
+/// in the query, never user input. One definition for the page's
+/// `waiting_on_you` field, the archive, Run now, and Edit.
+pub(crate) fn waiting_on_you_sql(alias: &str) -> String {
+    let id = format!("{}.id", alias);
     format!(
-        "({} = 'done' AND EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.job_id = {} AND cr.resolved_at IS NULL AND cr.reason = '{}'))",
-        status_expr,
-        job_id_expr,
-        crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF
+        "({alias}.status IN ('done', 'failed') AND {alias}.kind NOT IN ({}) AND ({} OR {}))",
+        sql_list(&REPEATING_KINDS),
+        needs_ok_sql(&id),
+        blocked_sql(&id)
     )
 }
 
@@ -4993,14 +5021,16 @@ fn waiting_on_you_sql(job_id_expr: &str, status_expr: &str) -> String {
 ///
 /// `needs_ok` added (#553 build PR 4d, §41.9): a consent request for the job
 /// is pending (`needs_ok_sql`). The receipt in the chat where the job was
-/// created says so while it is true.
+/// created says so while it is true. `blocked` (#1219, `blocked_sql`) is the
+/// same for a call no OK can allow.
 #[tauri::command]
 pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde_json::Value>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     conn.query_row(
         &format!(
-            "SELECT status, started_at, finished_at, last_error, next_run_at, {} FROM agent_jobs WHERE id = ?1",
-            needs_ok_sql("agent_jobs.id")
+            "SELECT status, started_at, finished_at, last_error, next_run_at, {}, {} FROM agent_jobs WHERE id = ?1",
+            needs_ok_sql("agent_jobs.id"),
+            blocked_sql("agent_jobs.id")
         ),
         params![job_id],
         |row| {
@@ -5011,6 +5041,7 @@ pub fn get_job_status(job_id: String, db: State<DbState>) -> Result<Option<serde
                 "last_error": row.get::<_, Option<String>>(3)?,
                 "next_run_at": row.get::<_, Option<String>>(4)?,
                 "needs_ok": row.get::<_, bool>(5)?,
+                "blocked": row.get::<_, bool>(6)?,
             }))
         },
     )
@@ -5090,26 +5121,31 @@ pub struct JobReceiptFields {
     pub anchor_exists: bool,
     /// A consent request for THIS run is still pending (§41.9), not the job.
     pub needs_ok: bool,
+    /// THIS run was blocked at a tool labelled Deletes, and that is still open
+    /// (#1219).
+    pub blocked: bool,
 }
 
 /// #810: the receipt fields for every report row of a thread, oldest first.
 /// One read, all live: the job's name and session come from `agent_jobs` and
 /// `chat_sessions` as they are now, `anchor_exists` looks for the run's own
-/// message in the job's own session, and `needs_ok` asks for a pending
-/// consent request for THIS run (`run_id`), not for the job. A deleted job
+/// message in the job's own session, and `needs_ok` and `blocked` ask for a
+/// pending consent request for THIS run (`run_id`), not for the job. A deleted job
 /// leaves its report row, so every job field is a LEFT JOIN and reads as
 /// missing. Only rows with a run id count; an old report bubble has none.
 pub(crate) fn read_job_receipts(conn: &rusqlite::Connection, thread_id: &str) -> Result<Vec<JobReceiptFields>, rusqlite::Error> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT m.id, m.job_run_id, m.job_run_outcome, m.job_id, j.id, j.title, s.id, m.oc_message_id, \
                 (s.id IS NOT NULL AND EXISTS(SELECT 1 FROM chat_messages_local a WHERE a.thread_id = j.session_id AND a.id = m.oc_message_id)), \
-                EXISTS(SELECT 1 FROM connection_consent_requests cr WHERE cr.run_id = m.job_run_id AND cr.resolved_at IS NULL) \
+                {}, {} \
          FROM chat_messages_local m \
          LEFT JOIN agent_jobs j ON j.id = m.job_id \
          LEFT JOIN chat_sessions s ON s.id = j.session_id \
          WHERE m.thread_id = ?1 AND m.job_run_id IS NOT NULL \
          ORDER BY m.created_at, m.rowid",
-    )?;
+        open_request_sql("run_id", "m.job_run_id", crate::ai::mcp_consent::REASON_JOBS_MAY_ACT_OFF),
+        open_request_sql("run_id", "m.job_run_id", crate::ai::mcp_consent::REASON_DELETES_IN_JOB)
+    ))?;
     let rows = stmt.query_map(params![thread_id], |r| {
         let job_row_id: Option<String> = r.get(4)?;
         let title: Option<String> = r.get(5)?;
@@ -5124,6 +5160,7 @@ pub(crate) fn read_job_receipts(conn: &rusqlite::Connection, thread_id: &str) ->
             anchor_message_id: r.get(7)?,
             anchor_exists: r.get(8)?,
             needs_ok: r.get(9)?,
+            blocked: r.get(10)?,
         })
     })?;
     rows.collect()
@@ -5296,7 +5333,7 @@ fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Va
                         j.brief, j.cron, j.run_at, j.agent_id, {}, \
                         (j.status = 'pending' AND j.kind != 'reminder' AND j.next_run_at IS NOT NULL \
                          AND j.next_run_at <= datetime('now') AND ({}) >= ?1), \
-                        {} \
+                        {}, {} \
                  FROM agent_jobs j \
                  JOIN ai_agents a ON a.id = j.agent_id \
                  LEFT JOIN projects p ON p.id = j.project_id \
@@ -5304,7 +5341,8 @@ fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Va
                  ORDER BY j.next_run_at",
                 needs_ok_sql("j.id"),
                 RUNNING_JOBS_COUNT_SQL,
-                waiting_on_you_sql("j.id", "j.status"),
+                waiting_on_you_sql("j"),
+                blocked_sql("j.id"),
                 needs_ok_sql("j.id")
             ),
         )?;
@@ -5331,11 +5369,13 @@ fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Va
                 "cron": row.get::<_, Option<String>>(14)?,
                 "run_at": row.get::<_, Option<String>>(15)?,
                 "agent_id": row.get::<_, String>(16)?,
-                // #553 build PR 4d (§41.9): a request for this job is pending.
+                // #553 build PR 4d (§41.9): an OK for this job can be given.
                 "needs_ok": row.get::<_, bool>(17)?,
                 "queued": row.get::<_, bool>(18)?,
-                // #939: a finished job with an open Allow or Not now request.
+                // #939, #1216: a finished job with an open request, kept in Active.
                 "waiting_on_you": row.get::<_, bool>(19)?,
+                // #1219: it called a tool no background job can use.
+                "blocked": row.get::<_, bool>(20)?,
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -5383,18 +5423,18 @@ fn archive_terminal_jobs(conn: &rusqlite::Connection, max_age_days: Option<u32>)
                     "UPDATE agent_jobs SET archived_at = datetime('now') \
                      WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL \
                      AND finished_at IS NOT NULL AND finished_at <= ?1 AND NOT {}",
-                    waiting_on_you_sql("agent_jobs.id", "agent_jobs.status")
+                    waiting_on_you_sql("agent_jobs")
                 ),
                 params![cutoff],
             )
         }
-        // #939: a finished job waiting on the user (an open Allow or Not now
-        // request) stays in Active, so neither arm archives it.
+        // #939, #1219: a finished job waiting on the user (an open request)
+        // stays in Active, so neither arm archives it.
         None => conn.execute(
             &format!(
                 "UPDATE agent_jobs SET archived_at = datetime('now') \
                  WHERE status IN ('done', 'failed', 'cancelled') AND archived_at IS NULL AND NOT {}",
-                waiting_on_you_sql("agent_jobs.id", "agent_jobs.status")
+                waiting_on_you_sql("agent_jobs")
             ),
             [],
         ),
@@ -5522,6 +5562,9 @@ fn sweep_archivable_jobs(conn: &rusqlite::Connection) {
 /// `done`, `failed`, `cancelled`, `sent`) is left alone — same
 /// "no meaning" status-guard shape `pause_job`/`resume_job`
 /// (`ai/tools.rs::execute_pause_job`/`execute_resume_job`) already use.
+/// #1219: one exception, a finished one-time job that waits only because it
+/// was blocked. #1204: a helper or wake-up job is refused, as the page offers
+/// no Run now for one.
 ///
 /// #820: after the update succeeds (and the DB lock is released), it wakes
 /// the scheduler tick so the job starts at once, through the tick's one
@@ -5545,26 +5588,71 @@ pub fn run_job_now(job_id: String, db: State<DbState>, wake: State<SchedulerWake
     Ok(())
 }
 
+/// Whether the job finished and waits on the user only because it was blocked
+/// (#1219). One that also needs an OK is not: it would only be refused again.
+fn waits_only_on_a_block(conn: &rusqlite::Connection, job_id: &str) -> Result<bool, String> {
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM agent_jobs WHERE id = ?1 AND kind = 'once' AND {} AND NOT {}",
+            waiting_on_you_sql("agent_jobs"),
+            needs_ok_sql("agent_jobs.id")
+        ),
+        params![job_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| format!("run_job_now: lookup failed for {}: {}", job_id, e))
+}
+
+/// Make a one-time job that ended on its own runnable again: `pending`, due
+/// now, and out of the archive. The one re-arm, shared by Run now on a blocked
+/// job (#1219) and Run job again (§41.7). Its open blocked request is closed by
+/// the claim, as at every run's start.
+fn rearm_finished_once_job(conn: &rusqlite::Connection, job_id: &str) -> Result<(), String> {
+    let updated = conn
+        .execute(
+            &format!(
+                "UPDATE agent_jobs SET status = 'pending', next_run_at = datetime('now'), \
+                        archived_at = NULL, updated_at = datetime('now') \
+                 WHERE id = ?1 AND kind = 'once' AND status IN ({})",
+                sql_list(&RUN_ONCE_MORE_REARM_STATUSES)
+            ),
+            params![job_id],
+        )
+        .map_err(|e| format!("re-arm failed for {}: {}", job_id, e))?;
+    if updated == 0 {
+        return Err(format!("job {} changed while it was being re-armed", job_id));
+    }
+    eprintln!("[rearm_finished_once_job] job_id={} pending and due now", job_id);
+    Ok(())
+}
+
 /// The body of `run_job_now`, on a connection the caller already holds, so
 /// the card's "Run job again" (§41.9, build PR 4c-2, #553) makes exactly the
 /// same update for a pending or paused job.
 pub(crate) fn run_job_now_on(conn: &rusqlite::Connection, job_id: &str) -> Result<(), String> {
     let updated = conn
         .execute(
-            "UPDATE agent_jobs SET next_run_at = datetime('now'), \
-                    status = CASE WHEN status = 'paused' THEN 'pending' ELSE status END, \
-                    updated_at = datetime('now') \
-             WHERE id = ?1 AND status IN ('pending', 'paused')",
+            &format!(
+                "UPDATE agent_jobs SET next_run_at = datetime('now'), \
+                        status = CASE WHEN status = 'paused' THEN 'pending' ELSE status END, \
+                        updated_at = datetime('now') \
+                 WHERE id = ?1 AND status IN ('pending', 'paused') AND kind NOT IN ({})",
+                sql_list(&HELPER_KINDS)
+            ),
             params![job_id],
         )
         .map_err(|e| format!("run_job_now failed for {}: {}", job_id, e))?;
     if updated == 0 {
+        if waits_only_on_a_block(conn, job_id)? {
+            return rearm_finished_once_job(conn, job_id);
+        }
         let exists: bool = conn
             .query_row("SELECT COUNT(*) FROM agent_jobs WHERE id = ?1", params![job_id], |row| row.get::<_, i64>(0))
             .map(|c| c > 0)
             .unwrap_or(false);
         return Err(if exists {
-            format!("Job {} is not pending or paused (already running or finished) — cannot run now.", job_id)
+            format!("Job {} is not pending or paused (already running or finished), or is a helper or wake-up job — cannot run now.", job_id)
         } else {
             format!("Job not found: {}", job_id)
         });
@@ -5629,17 +5717,7 @@ pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Re
         eprintln!("[run_job_once_more] job_id={} is '{}', not re-armed", job_id, status);
         return Err(format!("This job was {}, so it can't be run again from here.", status));
     }
-    let updated = conn
-        .execute(
-            "UPDATE agent_jobs SET status = 'pending', next_run_at = datetime('now'), \
-                    archived_at = NULL, updated_at = datetime('now') \
-             WHERE id = ?1 AND kind = 'once' AND status IN ('done', 'failed', 'missed')",
-            params![job_id],
-        )
-        .map_err(|e| format!("run_job_once_more: re-arm failed for {}: {}", job_id, e))?;
-    if updated == 0 {
-        return Err(format!("run_job_once_more: job {} changed while it was being re-armed", job_id));
-    }
+    rearm_finished_once_job(conn, job_id).map_err(|e| format!("run_job_once_more: {}", e))?;
     eprintln!("[run_job_once_more] job_id={} re-armed from '{}' and due now", job_id, status);
     Ok(RunOnceMoreOutcome::Started)
 }
@@ -5816,8 +5894,9 @@ pub(crate) fn write_job_terminal_status_with_reason(
     ) {
         eprintln!("[SCHEDULER] job {}: failed to write terminal status '{}': {}", job_id, status, e);
     }
-    // #948: a job that ended has nothing left to answer its delete requests.
-    // A `stopped` job can resume, so it is not in the list and nothing closes.
+    // #948: a helper or wake-up job that ended has nothing left to clear its
+    // delete requests. A `stopped` job can resume, so nothing closes. #1219: a
+    // one-time job keeps its own and waits in Active until the user clears it.
     crate::ai::mcp_consent::close_delete_requests_of_ended_jobs_logged(conn, Some(job_id));
     status
 }
@@ -6211,7 +6290,8 @@ fn record_dispatch_failure<R: tauri::Runtime>(
         max_attempts,
         terminal,
         DISPATCH_FAILURE_BELL_BODY,
-        chip_target,
+        // Matt, Dec 22: the job's own session, like the other two job bells.
+        &job.session_id,
     );
 }
 
@@ -8708,7 +8788,9 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                             max_attempts,
                             terminal,
                             JOB_FAILED_ERROR_TEXT,
-                            chip_target_api,
+                            // Matt, Dec 22: the job's own session, like the
+                            // other two job bells.
+                            &job_session_id_for_report,
                         );
                     }
 

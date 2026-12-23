@@ -3531,7 +3531,7 @@ pub(crate) fn check_connection_job_gate(
             Err((
                 "deletes_in_job",
                 format!(
-                    "Needs your OK: {} can remove or overwrite things on {}, so background jobs can't use it.",
+                    "Blocked: {} can remove or overwrite things on {}, so background jobs can't use it.",
                     tool_name, connection_name
                 ),
             ))

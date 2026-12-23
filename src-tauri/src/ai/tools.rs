@@ -11697,9 +11697,11 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
 
     // #1188: the Jobs page's own "waiting for your OK" test, never a second one.
     let needs_ok = crate::ai::scheduler::needs_ok_sql("j.id");
+    // #1219: blocked is its own field, so the agent never says an OK would help.
+    let blocked = crate::ai::scheduler::blocked_sql("j.id");
     let rows_result = if scope == "all" {
         conn.prepare(&format!(
-            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok} \
+            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok}, {blocked} \
              FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id \
              ORDER BY j.next_run_at"
         ))
@@ -11711,7 +11713,7 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
         let target_project_id =
             resolve_project_id(&conn, target_project_id_raw).unwrap_or_else(|_| target_project_id_raw.to_string());
         conn.prepare(&format!(
-            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok} \
+            "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {needs_ok}, {blocked} \
              FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id \
              WHERE j.project_id = ?1 \
              ORDER BY j.next_run_at"
@@ -11735,6 +11737,7 @@ fn list_jobs_row_mapper(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Val
         "status": row.get::<_, String>(5)?,
         "missed_count": row.get::<_, i64>(6)?,
         "needs_ok": row.get::<_, bool>(7)?,
+        "blocked": row.get::<_, bool>(8)?,
     }))
 }
 
@@ -12444,7 +12447,22 @@ fn execute_update_job(
 
     let title_resolved = title.filter(|t| !t.is_empty()).unwrap_or(brief);
 
-    let updated = conn
+    // #1219: saving an edit on a finished one-time job that waits on the user
+    // makes it runnable again, at the time just saved. Any other finished job
+    // keeps its status. The edit and the closed request are one transaction.
+    let tx = conn.unchecked_transaction().map_err(|e| format!("update_job: could not start a transaction: {}", e))?;
+    let rearmed: bool = tx
+        .query_row(
+            &format!(
+                "SELECT kind = 'once' AND {} FROM agent_jobs WHERE id = ?1",
+                crate::ai::scheduler::waiting_on_you_sql("agent_jobs")
+            ),
+            params![job_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("update_job: could not read whether job {} waits: {}", job_id, e))?;
+
+    let updated = tx
         .execute(
             // Matt's pin 1, verbatim: "the old failures were against a
             // different definition." TEXTUALLY IDENTICAL to
@@ -12454,6 +12472,9 @@ fn execute_update_job(
             // every future edit to either site.
             "UPDATE agent_jobs SET title = ?1, brief = ?2, project_id = ?3, agent_id = ?4, kind = ?5, \
              cron = ?6, run_at = ?7, next_run_at = ?8, consecutive_failures = 0, last_failed_at = NULL, \
+             status = CASE WHEN ?10 THEN 'pending' ELSE status END, \
+             archived_at = CASE WHEN ?10 THEN NULL ELSE archived_at END, \
+             last_error = CASE WHEN ?10 THEN NULL ELSE last_error END, \
              updated_at = datetime('now') \
              WHERE id = ?9 AND status != 'running'",
             params![
@@ -12465,7 +12486,8 @@ fn execute_update_job(
                 cron,
                 run_at,
                 next_run_at_stored,
-                job_id
+                job_id,
+                rearmed
             ],
         )
         .map_err(|e| format!("update_job failed: {}", e))?;
@@ -12474,7 +12496,7 @@ fn execute_update_job(
         // call (same reasoning `execute_cancel_job` already documents) —
         // status cannot change between the failed UPDATE above and this
         // SELECT.
-        let status: Option<String> = conn
+        let status: Option<String> = tx
             .query_row("SELECT status FROM agent_jobs WHERE id = ?1", params![job_id], |row| row.get::<_, String>(0))
             .ok();
         return Err(match status.as_deref() {
@@ -12483,15 +12505,22 @@ fn execute_update_job(
         });
     }
 
+    if rearmed {
+        crate::ai::mcp_consent::supersede_pending_delete_requests(&tx, job_id)?;
+        eprintln!("[update_job] job_id={} was waiting on the user, now pending", job_id);
+    }
+    tx.commit().map_err(|e| format!("update_job: commit failed: {}", e))?;
+
     Ok(serde_json::json!({
         "job_id": job_id,
         "next_run_at": next_run_at_stored,
+        "rearmed": rearmed,
     }))
 }
 
 #[tauri::command]
 pub fn update_job<R: tauri::Runtime>(
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     job_id: String,
     title: Option<String>,
     brief: String,
@@ -12505,7 +12534,12 @@ pub fn update_job<R: tauri::Runtime>(
         "[update_job] called job_id={} agent={} project_id={:?} cron={:?} run_at={:?}",
         job_id, agent, project_id, cron, run_at
     );
-    execute_update_job(&job_id, title.as_deref(), &brief, project_id.as_deref(), &agent, run_at.as_deref(), cron.as_deref(), &db)
+    let saved = execute_update_job(&job_id, title.as_deref(), &brief, project_id.as_deref(), &agent, run_at.as_deref(), cron.as_deref(), &db)?;
+    // The job's card and its receipt re-read: the blocked request is closed.
+    if saved["rearmed"] == true {
+        crate::ai::mcp_consent::emit_consent_changed_for_job(&app, &job_id);
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]

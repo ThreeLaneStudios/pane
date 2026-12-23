@@ -13,15 +13,16 @@
 //! starts, and deleting requests and cards with their connection or job.
 //! Build PR 4d adds the request's one bell (rung by `raise_consent_request`)
 //! and `run_rang_consent_bell`, the read the scheduler uses to give a
-//! blocked run that bell instead of "finished".
+//! blocked run that bell instead of "finished". #1219 adds Dismiss
+//! (`consent_dismiss_blocked`), a fifth command, for a blocked job's row.
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
-//! four commands are Tauri commands the frontend invokes; a source-derived
+//! commands are Tauri commands the frontend invokes; a source-derived
 //! test in `mcp_connections.rs` pins that no tool-dispatch file names them
 //! or the functions behind them.
 
-use crate::ai::scheduler::{RunOnceMoreOutcome, SchedulerWake, RUN_ONCE_MORE_KINDS};
+use crate::ai::scheduler::{RunOnceMoreOutcome, SchedulerWake, REPEATING_KINDS, RUN_ONCE_MORE_KINDS};
 use crate::database::DbState;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -37,7 +38,7 @@ pub const VALID_REASONS: [&str; 2] = [REASON_JOBS_MAY_ACT_OFF, REASON_DELETES_IN
 
 /// The user clicked Allow (or turned the switch on in Settings).
 pub const RESOLUTION_ALLOWED: &str = "allowed";
-/// The user clicked Not now.
+/// The user clicked Not now, or Dismiss on a blocked job (#1219).
 pub const RESOLUTION_DISMISSED: &str = "dismissed";
 /// A delete request closed by Pane when its job's next run starts or the
 /// job is deleted (Matt's ruling 1 on Kitteh's scope, #553).
@@ -46,8 +47,9 @@ pub const RESOLUTION_SUPERSEDED: &str = "superseded";
 /// pending request has `resolved_at` and `resolution` both NULL.
 pub const VALID_RESOLUTIONS: [&str; 3] = [RESOLUTION_ALLOWED, RESOLUTION_DISMISSED, RESOLUTION_SUPERSEDED];
 
-/// At most this many requests per connection can be pending at once
-/// (§41.7, Matt's ruling 5). Past it, the job is still refused and the
+/// At most this many requests of one reason can be pending at once on a
+/// connection (§41.7, Matt's ruling 5). Each reason is counted on its own, so
+/// 20 blocked jobs cannot hide a real request for an OK (#1219). Past it, the job is still refused and the
 /// refusal is still logged, but no new row is written.
 pub const MAX_PENDING_REQUESTS_PER_CONNECTION: i64 = 20;
 
@@ -92,7 +94,8 @@ pub fn validate_resolution(resolution: &str) -> Result<(), String> {
 /// Returns `Ok(Some(id))` only when a row was newly written. Returns
 /// `Ok(None)` when nothing was written because this run already has a
 /// request for this connection and reason, or because the connection
-/// already has `MAX_PENDING_REQUESTS_PER_CONNECTION` pending requests. The
+/// already has `MAX_PENDING_REQUESTS_PER_CONNECTION` pending requests with
+/// this reason. The
 /// caller (4c-3) writes the card and the bell only for `Some`.
 ///
 /// `run_id` is the run's own id (`ownRunId` in the job context). When it
@@ -138,7 +141,7 @@ pub fn insert_consent_request(
                  (id, connection_id, job_id, run_id, session_id, pane_name, tool_name, reason)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
              WHERE (SELECT COUNT(*) FROM connection_consent_requests
-                    WHERE connection_id = ?2 AND resolved_at IS NULL) < ?9
+                    WHERE connection_id = ?2 AND reason = ?8 AND resolved_at IS NULL) < ?9
              ON CONFLICT (run_id, connection_id, reason) DO NOTHING",
             params![
                 id,
@@ -177,7 +180,7 @@ pub fn insert_consent_request(
             run_key, existing, connection_id, reason
         ),
         None => eprintln!(
-            "[CONSENT] Request not written: connection={} already has {} pending requests (job={} run={} reason={})",
+            "[CONSENT] Request not written: connection={} already has {} pending requests of this reason (job={} run={} reason={})",
             connection_id, MAX_PENDING_REQUESTS_PER_CONNECTION, job_id, run_key, reason
         ),
     }
@@ -386,9 +389,12 @@ pub fn supersede_pending_delete_requests(conn: &Connection, job_id: &str) -> Res
 }
 
 /// #948 (§41.7, Matt's Dec 13 ruling 1): a job has ended, so its pending
-/// delete requests close as `superseded`. A delete request has no button and
-/// nothing will answer it once the job is finished, so it must not stay
-/// pending. Only `deletes_in_job` requests of jobs whose status is one of
+/// delete requests close as `superseded`, when nothing is left that could
+/// clear them: a deleted job, a repeating job's third failure, and a helper or
+/// wake-up job, which is on the Jobs page only while it needs an OK. #1219: a
+/// one-time job that ended `done` or `failed` keeps its own. It stays in
+/// Active, blocked, until the user dismisses it, runs it again, or edits it.
+/// Only `deletes_in_job` requests of jobs whose status is one of
 /// `TERMINAL_JOB_STATUSES` are closed; change requests, other jobs' requests,
 /// and a job that can still run (including `stopped`, which can resume) are
 /// never touched. `job_id` of `None` is the startup sweep over every job.
@@ -405,7 +411,9 @@ pub fn close_delete_requests_of_ended_jobs(conn: &Connection, job_id: Option<&st
     let sql = format!(
         "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
          WHERE reason = ?2 AND resolved_at IS NULL
-           AND job_id IN (SELECT id FROM agent_jobs WHERE status IN ({}) AND (?3 IS NULL OR id = ?3))",
+           AND job_id IN (SELECT id FROM agent_jobs WHERE status IN ({})
+                              AND NOT (kind = 'once' AND status IN ('done', 'failed'))
+                              AND (?3 IS NULL OR id = ?3))",
         statuses
     );
     let closed = conn
@@ -494,8 +502,9 @@ pub fn delete_consent_for_job(conn: &Connection, job_id: &str) -> Result<(usize,
 }
 
 /// The event every card listens for. Emitted when a request is raised,
-/// after Allow, Not now, and Run job again, when the Settings switch closes
-/// requests, and when a job's next run supersedes its delete requests, so
+/// after Allow, Not now, Dismiss, and Run job again, when the Settings switch
+/// closes requests, and when a job's next run or an edit supersedes its delete
+/// requests, so
 /// each card on screen re-reads its own request (one change can close
 /// several at once).
 pub const CONSENT_CHANGED_EVENT: &str = "pane-consent-changed";
@@ -575,10 +584,6 @@ fn request_gone() -> String {
 fn job_not_rerunnable_line(status: &str) -> String {
     format!("{}{}{}", JOB_NOT_RERUNNABLE_LINE_START, status, JOB_NOT_RERUNNABLE_LINE_END)
 }
-
-/// The job kinds that run again on their own, so "Not now" can say the job
-/// will ask again (#939 Part 3).
-pub(crate) const REPEATING_KINDS: [&str; 2] = ["recurring", "heartbeat"];
 
 /// Read one request as the card draws it.
 pub fn consent_card_for(conn: &Connection, request_id: &str) -> Result<ConsentCard, String> {
@@ -732,9 +737,22 @@ pub fn dismiss_consent_request(conn: &Connection, request_id: &str) -> Result<St
     Ok(connection_id)
 }
 
-/// Signature only, so the tests below compile. The fix fills it in.
-pub fn dismiss_blocked_requests(_conn: &Connection, _job_id: &str) -> Result<usize, String> {
-    Ok(0)
+/// Dismiss on a blocked job (#1219, §41.7): closes that job's open delete
+/// requests as `dismissed` and nothing else. It never answers a request for an
+/// OK and never touches the switch or the job's own row. Returns how many were
+/// closed; none open (the page was out of date) is not an error, because the
+/// job is already as the user asked.
+pub fn dismiss_blocked_requests(conn: &Connection, job_id: &str) -> Result<usize, String> {
+    validate_resolution(RESOLUTION_DISMISSED).map_err(|_| action_failed("resolution_value"))?;
+    let closed = conn
+        .execute(
+            "UPDATE connection_consent_requests SET resolved_at = datetime('now'), resolution = ?1
+             WHERE job_id = ?2 AND reason = ?3 AND resolved_at IS NULL",
+            params![RESOLUTION_DISMISSED, job_id, REASON_DELETES_IN_JOB],
+        )
+        .map_err(|_| action_failed("dismiss_blocked_update"))?;
+    eprintln!("[CONSENT] Dismissed {} blocked request(s) for job={}", closed, job_id);
+    Ok(closed)
 }
 
 /// Run job again (§41.7, §41.9): only for an `allowed` request, and only
@@ -784,7 +802,8 @@ pub(crate) fn emit_consent_changed_for_connection<R: tauri::Runtime>(app: &tauri
     emit_consent_payload(app, serde_json::json!({ "connection_id": connection_id }));
 }
 
-/// A job's next run superseded its delete requests (4c-3).
+/// A job's delete requests were closed: its next run superseded them (4c-3),
+/// or the user dismissed or edited the job (#1219).
 pub(crate) fn emit_consent_changed_for_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: &str) {
     emit_consent_payload(app, serde_json::json!({ "job_id": job_id }));
 }
@@ -836,15 +855,20 @@ pub fn consent_request_dismiss<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Signature only, so the tests below compile. The fix fills it in.
+/// "Dismiss" on a blocked job's row (#1219, §41.9). Frontend-invoked only.
 #[tauri::command]
 pub fn consent_dismiss_blocked<R: tauri::Runtime>(
-    _app: tauri::AppHandle<R>,
+    app: tauri::AppHandle<R>,
     job_id: String,
     db: State<'_, DbState>,
 ) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
-    dismiss_blocked_requests(&conn, &job_id).map(|_| ())
+    eprintln!("[CONSENT] consent_dismiss_blocked: job={}", job_id);
+    {
+        let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
+        dismiss_blocked_requests(&conn, &job_id)?;
+    }
+    emit_consent_changed_for_job(&app, &job_id);
+    Ok(())
 }
 
 /// "Run job again" (§41.9). Frontend-invoked only.
