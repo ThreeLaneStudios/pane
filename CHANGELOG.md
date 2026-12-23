@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A slow link no longer replaces what you clicked after it. (#1237)
 - Every Desk screen now has a header, including the due list and Settings, and it lines up with the board under it. (#799)
 - Trash now matches the rest of the Desk. (#799)
 - Back, at the top left of the Desk, returns to what was there before. Cmd+[ does the same. (#1222)

@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
-import { canvasState, type CanvasState, type CanvasViewType } from '$lib/stores/canvas';
+import { canvasState, type CanvasViewType } from '$lib/stores/canvas';
+import { claimDesk, deskItemKey } from '$lib/services/deskClaim';
 import { activeProject, activeChatThreadId, activeSessionOrigin, activeSessionProjectId, projects } from '$lib/stores/app';
 import * as api from '$lib/api';
 import type { Session } from '$lib/types';
@@ -8,13 +9,8 @@ import { rememberOpenSession, resolveLaunchSession } from '$lib/services/openSes
 import { sessionStore } from '$lib/stores/sessionStore';
 
 let navigationGeneration = 0;
-/** #1215: Desk changes only. `navigationGeneration` also counts sessions opened in the chat. */
-let deskGeneration = 0;
 
-/** What is on the Desk, as one string: the view, its project, and its note. A folder tab is not in it. */
-export function deskItemKey({ view, context }: CanvasState): string {
-  return [view, context.projectId ?? '', context.noteId ?? ''].join('|');
-}
+export { deskItemKey };
 
 /**
  * #904: one counter for everything that changes what the chat shows.
@@ -93,13 +89,13 @@ export async function navigateTo(
 ): Promise<NavigationResult> {
   const { skipMessageLoad = false, clearMessages = true, forceReload = false } = options;
   const gen = beginChatChange();
-  const deskGen = ++deskGeneration;
+  // #1237: the Desk has its own claim; `gen` also counts sessions opened in the chat.
+  const isNewest = claimDesk();
   
   console.log('[NAV] navigateTo:', destination.view, 'projectId:', destination.projectId, 'gen:', gen);
 
   // STEP 0: Auto-resolve projectId for note_editor when absent
   if (destination.view === 'note_editor' && destination.noteId && !destination.projectId) {
-    const before = deskItemKey(get(canvasState));
     try {
       const rawNote: any = await api.getNoteRaw(destination.noteId);
       if (rawNote?.meta?.project_id) {
@@ -111,7 +107,7 @@ export async function navigateTo(
       // Fall through — same graceful no-op as today
     }
     // #1215: the user has clicked something else since (or a note was opened by a direct write).
-    if (deskGen !== deskGeneration || deskItemKey(get(canvasState)) !== before) {
+    if (!isNewest()) {
       console.log('[NAV] Stale navigation cancelled (after the note lookup), gen:', gen);
       return { threadId: '', messages: [], shouldClearMessages: false, shouldLoadMessages: false };
     }

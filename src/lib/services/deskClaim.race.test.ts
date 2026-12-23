@@ -16,6 +16,7 @@ import { canvasState } from '$lib/stores/canvas';
 import { activeChatThreadId, activeNote, jobSessionBackTarget, projects } from '$lib/stores/app';
 import { deskSteps, goBackOnDesk, startDeskHistory } from '$lib/stores/deskHistory';
 import { navigateWikiLink } from '$lib/utils/wikiLinkNavigation';
+import { claimDesk } from './deskClaim';
 import { navigateTo } from './navigation';
 import { selectNote } from './noteService';
 import { openSessionInChat } from './openInChat';
@@ -179,5 +180,26 @@ describe('the newest click owns the Desk', () => {
     expect(desk()).toBe('note_editor|note-a');
     expect(get(activeNote)?.meta.id).toBe('note-a');
     expect(thread(), 'and the chat follows it').toBe(S.a.id);
+  });
+});
+
+describe('claimDesk', () => {
+  const show = (view: 'jobs' | 'kanban', projectId?: string, folderId?: string) =>
+    canvasState.set({ view, data: {}, context: { projectId, folderId } });
+
+  it('#1237 holds until a newer claim', () => {
+    const first = claimDesk();
+    expect(first()).toBe(true);
+    const second = claimDesk();
+    expect([first(), second()]).toEqual([false, true]);
+  });
+
+  it('#1237 ends when the Desk\'s item changes, and not for a folder tab', () => {
+    show('kanban', B);
+    const mine = claimDesk();
+    show('kanban', B, 'folder-1');
+    expect(mine(), 'a folder tab is the same item').toBe(true);
+    show('jobs');
+    expect(mine()).toBe(false);
   });
 });

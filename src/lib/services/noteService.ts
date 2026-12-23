@@ -4,6 +4,7 @@ import { editorSavePromise } from '$lib/stores/editorSave';
 import { canvasState } from '$lib/stores/canvas';
 import { clearBoardReturn } from '$lib/stores/boardReturn';
 import { navigateTo } from '$lib/services/navigation';
+import { claimDesk } from '$lib/services/deskClaim';
 import { get } from 'svelte/store';
 import type { NoteMeta, NoteContent, TaskStatus, TaskPriority } from '$lib/types';
 
@@ -182,13 +183,10 @@ export function clearStaleActiveNoteOnMount(): void {
   activeNote.set(null);
 }
 
-// Monotonic counter — discards out-of-order API responses from concurrent clicks.
-let selectSeq = 0;
-
 // Cancel any pending selectNote async call — used by goBackToCards() so an
 // in-flight selection cannot reopen the panel after an intentional close.
 export function cancelPendingSelection(): void {
-  ++selectSeq;
+  claimDesk();
 }
 
 /**
@@ -206,7 +204,8 @@ export async function selectNote(
   note: NoteMeta,
   contextOverride?: { projectId?: string; folderId?: string }
 ): Promise<void> {
-  const mySeq = ++selectSeq;
+  // #1237: discards a late answer once something newer has happened on the Desk.
+  const isNewest = claimDesk();
   const current = get(activeNote);
   
   // In v9, IDs are UUIDs not path-based. Use slug and notebook directly.
@@ -249,7 +248,7 @@ export async function selectNote(
       ...noteWithContent,
       meta: enrichedMeta,
     };
-    if (mySeq !== selectSeq) return; // Superseded by a newer click — discard
+    if (!isNewest()) return; // Superseded by a newer click, discard
     logActiveNoteSet('selectNote[set-enriched]', get(activeNote), enriched);
     activeNote.set(enriched);
     
@@ -275,7 +274,7 @@ export async function selectNote(
     }));
   } catch (e) {
     console.error('[NOTE-SELECT] Failed to read note:', e);
-    if (mySeq !== selectSeq) return; // Superseded — don't clobber with error placeholder
+    if (!isNewest()) return; // Superseded, don't clobber with error placeholder
     // Set a placeholder to avoid infinite loading state
     const _placeholderNote = {
       meta: note,
