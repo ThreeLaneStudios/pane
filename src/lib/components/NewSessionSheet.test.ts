@@ -356,7 +356,19 @@ describe('NewSessionSheet — Name field (#906)', () => {
 });
 
 describe('NewSessionSheet — Project dropdown (#906)', () => {
-  it('opens on Home, whatever else exists, with a combobox that has the right roles', () => {
+  it('#1215 New session opens on the current place', () => {
+    const { combo, container, unmount } = setupSheet({ initialProjectId: 'p-web' });
+    expect(combo.value).toBe('Website');
+    expect(container.querySelector('[data-testid="ns-footer-text"]')?.textContent).toBe('Website · Astro · works alone');
+    unmount();
+    // A place the list does not offer (one just deleted) falls back to Home, in the field and in what is sent.
+    const gone = setupSheet({ initialProjectId: 'p-deleted' });
+    expect(gone.combo.value).toBe('Home');
+    gone.container.querySelector<HTMLElement>('[data-testid="ns-start-btn"]')!.click();
+    expect(gone.onConfirm).toHaveBeenCalledWith('a1', [], 'workspace', '');
+  });
+
+  it('opens on Home when no place is given, with a combobox that has the right roles', () => {
     const { combo, container } = setupSheet();
     expect(combo.getAttribute('role')).toBe('combobox');
     expect(combo.getAttribute('aria-expanded')).toBe('false');

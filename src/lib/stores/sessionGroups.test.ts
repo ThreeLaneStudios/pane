@@ -25,7 +25,7 @@ vi.mock('$lib/api', () => ({
 import * as api from '$lib/api';
 import { projects, activeChatThreadId } from '$lib/stores/app';
 import { sessionStore } from '$lib/stores/sessionStore';
-import { groupSessions, sessionGroups, sessionGroupsFailed, refreshSessionGroups, resetSessionGroups } from './sessionGroups';
+import { groupSessions, groupsForPlace, placeOf, sessionGroups, sessionGroupsFailed, refreshSessionGroups, resetSessionGroups } from './sessionGroups';
 
 let n = 0;
 function item(o: Partial<SessionListItem> = {}): SessionListItem {
@@ -127,6 +127,21 @@ describe('groupSessions', () => {
     const g = groupSessions([a], [proj('p1', 'Secret Name')], null);
     expect(g[0].visible[0].agent_id).toBe('agent-9');
     expect(JSON.stringify(g)).not.toContain('Secret Name');
+  });
+
+  it('#1215 a job\'s session is listed with the others, and is never in a Hidden list', () => {
+    const job = item({ id: 'j', project_id: 'p1', origin: 'schedule', hidden_at: '2026-12-02T00:00:00Z' });
+    const [, p1] = groupSessions([job, item({ id: 'a', project_id: 'p1' })], [proj('p1')], null);
+    expect([ids(p1.visible).sort(), ids(p1.hidden)]).toEqual([['a', 'j'], []]);
+  });
+
+  it('#1215 groupsForPlace: the current place, then Home; on Home, only Home', () => {
+    const all = groupSessions([], [proj('p1'), proj('p2')], null);
+    const at = (place: string) => groupsForPlace(all, place).map((g) => g.projectId);
+    expect(at('p2')).toEqual(['p2', 'workspace']);
+    expect(at('workspace')).toEqual(['workspace']);
+    expect(at('gone')).toEqual(['workspace']);
+    expect(['workspace', '__recovered__', null, undefined, '', 'p1'].map(placeOf)).toEqual(['workspace', 'workspace', 'workspace', 'workspace', 'workspace', 'p1']);
   });
 
   it('does not mutate its inputs', () => {

@@ -15,6 +15,7 @@ import * as api from '$lib/api';
 
 vi.mock('$lib/api', () => ({
   listSessions: vi.fn(),
+  listProjects: vi.fn(),
   switchSession: vi.fn(),
   getActiveSession: vi.fn(),
 }));
@@ -48,6 +49,7 @@ beforeEach(() => {
   vi.mocked(api.getActiveSession).mockResolvedValue(HOME_ACTIVE);
   vi.mocked(api.switchSession).mockImplementation(async (id: string) => mkSession({ id, is_active: true }));
   vi.mocked(api.listSessions).mockResolvedValue([]);
+  vi.mocked(api.listProjects).mockResolvedValue([{ id: 'proj-b' }] as any);
 });
 
 describe('rememberOpenSession (#899, T7 unit pair)', () => {
@@ -83,6 +85,25 @@ describe('resolveLaunchSession (#899)', () => {
     expect(api.switchSession).toHaveBeenCalledWith('sess-remembered');
     expect(api.getActiveSession).not.toHaveBeenCalled();
     expect(session.id).toBe('sess-remembered');
+  });
+
+  /// #1215: `list_sessions` does not check that the project exists, so launch does.
+  it('#1215 launch opens the project\'s board with its session; a deleted project opens Home', async () => {
+    rememberOpenSession(mkSession());
+    vi.mocked(api.listSessions).mockResolvedValue([mkSession()]);
+    expect((await resolveLaunchSession()).project_id, 'the project the board is opened for').toBe('proj-b');
+    vi.mocked(api.listProjects).mockResolvedValue([{ id: 'proj-other' }] as any);
+    vi.mocked(api.switchSession).mockClear();
+    expect((await resolveLaunchSession()).id).toBe('sess-home-active');
+    expect(api.switchSession).not.toHaveBeenCalled();
+  });
+
+  /// #1215: Home is not a project, so nothing is checked for it.
+  it('a remembered Home session needs no project check', async () => {
+    rememberOpenSession(mkSession({ project_id: 'workspace' }));
+    vi.mocked(api.listSessions).mockResolvedValue([mkSession({ project_id: 'workspace' })]);
+    expect((await resolveLaunchSession()).id).toBe('sess-remembered');
+    expect(api.listProjects).not.toHaveBeenCalled();
   });
 
   /// T6: nothing saved. Same as launch today: Home's active session.

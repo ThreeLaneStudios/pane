@@ -26787,6 +26787,40 @@ mod tests_902_list_all_sessions {
         assert_eq!(ids, vec![keep.as_str()], "only the non-job session may be returned, got {:?} (spawn {}, sched {})", ids, spawn, sched);
     }
 
+    /// #1215 (§42.8): the picker lists a job's session only when its job is on the Jobs page: not a
+    /// helper's or a wake-up's, and not an archived one. `list_sessions` still lists no job session.
+    #[test]
+    fn list_all_sessions_lists_a_jobs_page_job_and_no_helper_wake_or_archived_job_1215() {
+        let conn = migrated();
+        seed_project(&conn, "p1");
+        let job = |id: &str, kind: &str, origin: &str, archived: bool| {
+            let sid = session(&conn, "p1", origin);
+            conn.execute(
+                "INSERT INTO agent_jobs (id, kind, brief, agent_id, project_id, session_id, archived_at) \
+                 VALUES (?1, ?2, 'b', 'cap', 'p1', ?3, CASE WHEN ?4 THEN datetime('now') END)",
+                rusqlite::params![id, kind, &sid, archived],
+            ).expect("seed job");
+            sid
+        };
+        let chat = session(&conn, "p1", "user");
+        let recurring = job("recurring", "recurring", "schedule", false);
+        let once = job("once", "once", "schedule", false);
+        job("helper", "spawn", "spawn", false);
+        job("wake", "wake", "schedule", false);
+        job("archived", "recurring", "schedule", true);
+        session(&conn, "p1", "schedule"); // its job was deleted
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = app.state::<DbState>();
+        let mut got: Vec<String> = list_all_sessions(db.clone()).expect("list").into_iter().map(|i| i.session.id).collect();
+        let mut want = vec![chat.clone(), recurring, once];
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        let plain: Vec<String> = list_sessions("p1".into(), true, db).expect("list_sessions").into_iter().map(|s| s.id).collect();
+        assert_eq!(plain, vec![chat], "list_sessions is unchanged");
+    }
+
     #[test]
     fn list_all_sessions_marks_hidden_with_hidden_at_and_returns_hidden_rows() {
         let conn = migrated();
