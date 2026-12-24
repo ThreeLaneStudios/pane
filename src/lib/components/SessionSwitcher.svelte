@@ -7,11 +7,14 @@
    * it is the band's own parts: the picker (the open session's name), a Job
    * tag on a job's session, Crew, and New session (not on a job's session).
    * The band draws the place, so nothing here repeats it. Open, it is a list of
-   * the current place's sessions and then Home's (on Home, only Home's; #1215),
+   * the current place's sessions and then Home's (on Home, Home's, then those of
+   * the project on the Desk, or a "New session in <project>" row when it has none; #1215, #1255),
    * with search, a Hidden list per group, each row's "..." menu (Rename and
-   * Hide, or Unhide in a Hidden list), and "New session in <place>" last. No
+   * Hide, or Unhide in a Hidden list), and "New session in <place>" last. The
+   * sessions of the Jobs page's Active jobs are one group, "Jobs", under them,
+   * closed until opened (#1254). No
    * move between groups, no delete. The current place is the open session's
-   * own, never the page on the Desk.
+   * own, never the page on the Desk. The Desk only adds that second project on Home.
    *
    * The closed picker reads `openSessionRecord`, never the list. The list comes
    * from `sessionGroups` (#903), through `groupsForPlace`. The store is subscribed only while the list
@@ -19,7 +22,7 @@
    *
    * Picking a row sends `switch_session`, clears `jobSessionBackTarget`, then
    * hands the session to `openSessionInChat` (#904): one open path. A job's
-   * session (tagged Job, with no menu) is a visit, so it sets the back target
+   * session (in the Jobs group, with no menu) is a visit, so it sets the back target
    * instead. New session opens the New session window on the current place; the
    * window stays open if the chat moves, and the list and crew box close. What it
    * returns (the chosen group and the optional Name) goes through
@@ -37,12 +40,19 @@
   import {
     sessionGroups,
     sessionGroupsFailed,
+    sessionGroupsLoaded,
     refreshSessionGroups,
     HOME_PROJECT_ID,
     groupsForPlace,
     placeOf,
+    splitJobSessions,
     type SessionGroup,
   } from '$lib/stores/sessionGroups';
+  import { jobs, refreshJobs, type JobsState } from '$lib/stores/jobs';
+  import { partitionScheduledJobs } from '$lib/scheduledPanel';
+  import { canvasState } from '$lib/stores/canvas';
+  import { deskProjectForStamp } from '$lib/utils/deskStamp';
+  import { isOfferedProject } from '$lib/utils/sessionGroupOptions';
   import { openSessionRecord } from '$lib/stores/openSessionRecord';
   import { sessionStore, getSessionDisplayTitle } from '$lib/stores/sessionStore';
   import { projects, jobSessionBackTarget } from '$lib/stores/app';
@@ -70,6 +80,8 @@
   let groupList = $state<SessionGroup[]>([]);
   let expandedByUser = $state<Record<string, boolean>>({});
   let hiddenOpen = $state<Record<string, boolean>>({});
+  let jobsOpenByUser = $state(false);
+  let jobsState = $state<JobsState | null>(null);
   let agents = $state<Agent[]>([]);
   let errorMsg = $state<string | null>(null);
   let busy = false;
@@ -80,6 +92,9 @@
   let crewBtnEl: HTMLButtonElement | null = $state(null);
 
   let sheetOpen = $state(false);
+  let sheetProjectId = $state(HOME_PROJECT_ID);
+  /** #1255: the Desk project whose own row opened the New session window, else null. */
+  let sheetRowProject: string | null = null;
   let pickerAgents = $state<Agent[]>([]);
   let categories = $state<CategoryWithColor[]>([]);
   let editCrewOpen = $state(false);
@@ -141,6 +156,11 @@
     if (!open) return;
     return sessionGroups.subscribe((g) => { groupList = g; });
   });
+  // #1254: the same store as the menu's count and the Jobs page.
+  $effect(() => {
+    if (!open) return;
+    return untrack(() => jobs.subscribe((s) => { jobsState = s; }));
+  });
 
   // #1215: the chat moved. The list and the crew box were the old session's; the New session window stays.
   $effect(() => {
@@ -183,22 +203,39 @@
   // ─── Derived rows ────────────────────────────────────────────────────────
 
   const searching = $derived(query.trim() !== '');
+  /** #1255: the project on the Desk, when the chat is Home's. */
+  const beside = $derived.by(() => {
+    const id = openGroupId === HOME_PROJECT_ID ? deskProjectForStamp($canvasState) : null;
+    return $projects.some((p) => p.id === id && isOfferedProject(p)) ? id : null;
+  });
+  const activeJobIds = $derived(new Set(partitionScheduledJobs(jobsState?.rows ?? []).active.map((r) => r.session_id)));
+  const split = $derived(splitJobSessions(groupsForPlace(groupList, openGroupId, beside), activeJobIds, openId));
+  const titleMatches = (s: SessionListItem) => matchesSearchQuery(getSessionDisplayTitle(s), query);
   const shownGroups = $derived(
-    groupsForPlace(groupList, openGroupId)
-      .map((g) => {
-        const visible = g.visible.filter((s) => matchesSearchQuery(getSessionDisplayTitle(s), query));
-        const hidden = g.hidden.filter((s) => matchesSearchQuery(getSessionDisplayTitle(s), query));
-        return { projectId: g.projectId, visible, hidden, lastVisible: g.visible.filter((s) => !isJobSessionOrigin(s.origin)).length === 1 };
-      })
+    split.groups
+      .map((g) => ({
+        projectId: g.projectId,
+        visible: g.visible.filter(titleMatches),
+        hidden: g.hidden.filter(titleMatches),
+        lastVisible: g.visible.length === 1,
+      }))
       .filter((g) => {
         if (searching) return g.visible.length > 0 || g.hidden.length > 0;
         return g.projectId === HOME_PROJECT_ID || g.visible.length > 0 || g.hidden.length > 0;
       }),
   );
+  /** #1255: that project, once the list is read and has no session of it, shown or hidden. */
+  const newBeside = $derived(
+    !searching && $sessionGroupsLoaded
+      ? (split.groups.find((g) => g.projectId === beside && g.visible.length === 0 && g.hidden.length === 0)?.projectId ?? null)
+      : null,
+  );
+  const shownJobs = $derived(split.jobs.filter(titleMatches));
+  const jobsExpanded = $derived(searching || jobsOpenByUser);
 
   function isExpanded(projectId: string): boolean {
     if (searching) return true;
-    return expandedByUser[projectId] ?? (projectId === HOME_PROJECT_ID || projectId === openGroupId);
+    return expandedByUser[projectId] ?? (projectId === HOME_PROJECT_ID || projectId === openGroupId || projectId === beside);
   }
   function toggleGroup(projectId: string) {
     expandedByUser = { ...expandedByUser, [projectId]: !isExpanded(projectId) };
@@ -279,8 +316,10 @@
     });
   };
 
-  async function startNew(): Promise<void> {
+  async function startNew(projectId: string, fromRow = false): Promise<void> {
     closePanel(false);
+    sheetProjectId = projectId;
+    sheetRowProject = fromRow ? projectId : null;
     errorMsg = null;
     try {
       const [all, connections, cats] = await Promise.all([
@@ -309,7 +348,7 @@
   async function confirmNew(agentId: string, crew: string[], projectId: string, title: string): Promise<void> {
     sheetOpen = false;
     try {
-      await createSessionInGroup(projectId, agentId, crew, title);
+      await createSessionInGroup(projectId, agentId, crew, title, { keepDesk: projectId === sheetRowProject });
     } catch (e) {
       console.error('[SESSION-SWITCHER] create failed:', e);
       errorMsg = 'Could not start a new session.';
@@ -362,7 +401,10 @@
 
   const OPEN_ROW_HIDE_REASON = 'This session is open. Switch to another session to hide it.';
 
-  function retry() { void refreshSessionGroups(); }
+  function retry() {
+    void refreshSessionGroups();
+    void refreshJobs();
+  }
 </script>
 
 {#snippet crewGlyph()}
@@ -402,7 +444,7 @@
       {/if}
     {/if}
     {#if !isJobSession}
-      <button type="button" class="desk-btn btn--primary ss-new" title="New session" data-testid="ss-new-line" onclick={startNew}>
+      <button type="button" class="desk-btn btn--primary ss-new" title="New session" data-testid="ss-new-line" onclick={() => startNew(openGroupId)}>
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M7 2V12M2 7H12"/></svg><span class="ss-word">New session</span>
       </button>
     {/if}
@@ -427,7 +469,7 @@
         placeholder="Search sessions…"
       />
 
-      {#if $sessionGroupsFailed}
+      {#if $sessionGroupsFailed || jobsState?.loadFailed}
         <div class="ss-failed" data-testid="ss-failed" role="status">
           <span>Could not refresh the session list.</span>
           <button type="button" class="ss-retry" data-ss-nav onclick={retry}>Try again</button>
@@ -460,14 +502,13 @@
                     session={asRow(item)}
                     allAgents={agents}
                     compact={true}
-                    isJob={isJobSessionOrigin(item.origin)}
                     isLastVisible={item.id === openId || g.lastVisible}
                     hideDisabledReason={item.id === openId ? OPEN_ROW_HIDE_REASON : undefined}
                     onSwitch={(s) => pick(s.id)}
                     onHide={hideRow}
                     onRename={renameRow}
                   />
-                  {#if item.id === openId && !isJobSessionOrigin(item.origin)}
+                  {#if item.id === openId}
                     <p class="ss-open-note" data-testid="ss-open-note">Open now. Switch to another session to hide it.</p>
                   {/if}
                 </div>
@@ -502,11 +543,41 @@
           </div>
         {/each}
 
-        {#if searching && shownGroups.length === 0}
+        {#if newBeside}
+          <button type="button" class="ss-new-here ss-new-beside" data-ss-nav data-testid="ss-new-beside" onclick={() => startNew(newBeside, true)}>New session in {groupName(newBeside)}</button>
+        {/if}
+
+        {#if shownJobs.length > 0}
+          <div role="group" aria-label="Jobs" class="ss-section">
+            <button
+              type="button"
+              class="ss-group-head"
+              data-ss-nav
+              aria-expanded={jobsExpanded}
+              aria-label={`Jobs, ${shownJobs.length} ${shownJobs.length === 1 ? 'session' : 'sessions'}`}
+              onclick={() => { if (!searching) jobsOpenByUser = !jobsExpanded; }}
+            >
+              <span class="ss-dot" aria-hidden="true"></span>
+              <span class="ss-group-name">Jobs</span>
+              <span class="ss-count">{shownJobs.length}</span>
+              <span class="ss-spacer"></span>
+              <svg class="ss-group-chev" class:ss-group-chev--open={jobsExpanded} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+            </button>
+            {#if jobsExpanded}
+              {#each shownJobs as item (item.id)}
+                <div class="ss-row" role="presentation">
+                  <SessionRow session={asRow(item)} allAgents={agents} compact={true} isJob={true} onSwitch={(s) => pick(s.id)} />
+                </div>
+              {/each}
+            {/if}
+          </div>
+        {/if}
+
+        {#if searching && shownGroups.length === 0 && shownJobs.length === 0}
           <p class="ss-empty">No sessions match "{query}"</p>
         {/if}
       </div>
-      <button type="button" class="ss-new-here" data-ss-nav data-testid="ss-new-here" onclick={startNew}>New session in {openGroupName}</button>
+      <button type="button" class="ss-new-here" data-ss-nav data-testid="ss-new-here" onclick={() => startNew(openGroupId)}>New session in {openGroupName}</button>
     </div>
   {/if}
 
@@ -514,7 +585,7 @@
     <NewSessionSheet
       agents={pickerAgents}
       projects={$projects}
-      initialProjectId={openGroupId}
+      initialProjectId={sheetProjectId}
       {categories}
       onConfirm={confirmNew}
       onCancel={() => { sheetOpen = false; }}
@@ -618,7 +689,7 @@
     left: 0;
     right: 0;
     top: calc(100% + var(--chat-band-drop));
-    z-index: 1;
+    z-index: 2;
     margin: 0;
     padding: var(--due-row-pad-y) var(--chat-band-pad-x);
     border-radius: var(--radius-md);
@@ -777,6 +848,8 @@
     cursor: pointer;
   }
   .ss-new-here:hover { background: var(--overlay-hover); }
+  /* #1255: the Desk project's row sits where its group would, in the scroll box. */
+  .ss-new-beside { display: block; width: 100%; }
   .ss-open-note {
     margin: 0 0 4px 22px;
     font-size: 11px;

@@ -409,6 +409,49 @@ describe('a new session', () => {
     expect([thread(), desk().view, desk().project]).toEqual(['new-1', 'home', undefined]);
   });
 
+  const keep = { keepDesk: true };
+  const beside = async (to: Parameters<typeof navigateTo>[0]) => {
+    await startIn(S.home);
+    await navigateTo(to);
+    await settle();
+  };
+
+  it.each([
+    ['its board', { view: 'kanban', projectId: B }], ['a note or sheet', { view: 'note_editor', noteId: 'note-b', projectId: B }],
+    ['its settings', { view: 'project_config', projectId: B }],
+  ] as Array<[string, any]>)('#1255 from the Desk project\'s own row, a Home chat beside %s: the item stays', async (_name, to) => {
+    await beside(to);
+    const before = desk();
+    made(B);
+    await createSessionInGroup(B, 'ag1', undefined, undefined, keep);
+    await settle();
+    expect([thread(), currentPlace(), desk()]).toEqual(['new-1', B, before]);
+    expect(shown.at(-1)).toBe('new-1');
+  });
+
+  it('#1255 the same without the row moves you to the board, as before', async () => {
+    await beside({ view: 'note_editor', noteId: 'note-b', projectId: B });
+    made(B);
+    await createSessionInGroup(B, 'ag1');
+    await settle();
+    expect([thread(), desk().view, desk().project]).toEqual(['new-1', 'kanban', B]);
+  });
+
+  it.each([
+    ['another project\'s note is on the Desk', S.home, { view: 'note_editor', noteId: 'note-a', projectId: A }, B],
+    ['a page with no project is on the Desk', S.home, { view: 'jobs' }, B],
+    ['the chat is a project\'s', S.a, { view: 'note_editor', noteId: 'note-a', projectId: A }, B],
+    ['Home is chosen from inside a project', S.a, { view: 'note_editor', noteId: 'note-a', projectId: A }, HOME],
+  ] as Array<[string, typeof S.a, any, string]>)('#1255 the row keeps nothing when %s', async (_name, from, to, chosen) => {
+    await startIn(from);
+    await navigateTo(to);
+    await settle();
+    made(chosen);
+    await createSessionInGroup(chosen, 'ag1', undefined, undefined, keep);
+    await settle();
+    expect([thread(), desk().view, desk().project]).toEqual(chosen === HOME ? ['new-1', 'home', undefined] : ['new-1', 'kanban', chosen]);
+  });
+
   it('in the place you are in leaves the Desk as it is', async () => {
     await startIn(S.a);
     await navigateTo({ view: 'note_editor', noteId: 'note-a', projectId: A });
