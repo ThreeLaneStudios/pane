@@ -93,6 +93,8 @@
 
   let sheetOpen = $state(false);
   let sheetProjectId = $state(HOME_PROJECT_ID);
+  /** #1255: the Desk project whose own row opened the New session window, else null. */
+  let sheetRowProject: string | null = null;
   let pickerAgents = $state<Agent[]>([]);
   let categories = $state<CategoryWithColor[]>([]);
   let editCrewOpen = $state(false);
@@ -314,9 +316,10 @@
     });
   };
 
-  async function startNew(projectId: string): Promise<void> {
+  async function startNew(projectId: string, fromRow = false): Promise<void> {
     closePanel(false);
     sheetProjectId = projectId;
+    sheetRowProject = fromRow ? projectId : null;
     errorMsg = null;
     try {
       const [all, connections, cats] = await Promise.all([
@@ -345,7 +348,7 @@
   async function confirmNew(agentId: string, crew: string[], projectId: string, title: string): Promise<void> {
     sheetOpen = false;
     try {
-      await createSessionInGroup(projectId, agentId, crew, title);
+      await createSessionInGroup(projectId, agentId, crew, title, { keepDesk: projectId === sheetRowProject });
     } catch (e) {
       console.error('[SESSION-SWITCHER] create failed:', e);
       errorMsg = 'Could not start a new session.';
@@ -541,7 +544,7 @@
         {/each}
 
         {#if newBeside}
-          <button type="button" class="ss-new-here ss-new-beside" data-ss-nav data-testid="ss-new-beside" onclick={() => startNew(newBeside)}>New session in {groupName(newBeside)}</button>
+          <button type="button" class="ss-new-here ss-new-beside" data-ss-nav data-testid="ss-new-beside" onclick={() => startNew(newBeside, true)}>New session in {groupName(newBeside)}</button>
         {/if}
 
         {#if shownJobs.length > 0}
@@ -552,7 +555,7 @@
               data-ss-nav
               aria-expanded={jobsExpanded}
               aria-label={`Jobs, ${shownJobs.length} ${shownJobs.length === 1 ? 'session' : 'sessions'}`}
-              onclick={() => { jobsOpenByUser = !jobsExpanded; }}
+              onclick={() => { if (!searching) jobsOpenByUser = !jobsExpanded; }}
             >
               <span class="ss-dot" aria-hidden="true"></span>
               <span class="ss-group-name">Jobs</span>

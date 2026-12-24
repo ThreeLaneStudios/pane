@@ -69,7 +69,7 @@
   --chat-band-drop: 4px;                          /* between the band and what opens under it */
   --place-home-dot: var(--fg-2);                  /* Home has no category: its dot is grey */
   --chat-ground: #0a0a0f;                         /* the chat's own ground, the same in every theme */
-  --chat-fade-h: 16px;                            /* #1253: messages fade into the ground under the band's grey line */
+  --chat-fade-h: 48px;                            /* #1253: messages fade out under the band's grey line, over two lines of text */
   --chat-pad-x: clamp(16px, 6%, 30px);            /* the chat's side room: 30 at 500, about 16 at 280 */
   /* #1221 (spec home-views §42.3): the one size of a centred Desk page (DeskPage.svelte). The `cqi` units are
      of the page's own box, which is as wide as the Desk, so these are used only inside a DeskPage. */

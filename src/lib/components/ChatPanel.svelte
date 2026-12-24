@@ -593,7 +593,11 @@
     };
   }
 
+  /** #1253: how far the messages are scrolled. The fade is this tall, up to its token, so it is nothing at the top. */
+  let fadeScroll = $state(0);
+
   async function handleScroll() {
+    fadeScroll = messagesContainer?.scrollTop ?? 0;
     if (!messagesContainer || !onLoadOlder || !hasMoreMessages || loadingOlder) return;
 
     if (messagesContainer.scrollTop < 100) {
@@ -1211,7 +1215,7 @@
   {#if showSessionSwitcher}
     <!-- #1253: takes no room of its own. The messages pass under the fade as they scroll up to the band. -->
     <div class="chat-fade-anchor">
-      <div class="chat-fade" data-testid="chat-fade" aria-hidden="true"></div>
+      <div class="chat-fade" data-testid="chat-fade" aria-hidden="true" style:height={`min(${fadeScroll}px, var(--chat-fade-h))`}></div>
     </div>
   {/if}
 
@@ -1725,15 +1729,14 @@
     top: 0;
     left: var(--desk-frame-gap);
     right: var(--desk-frame-gap);
-    height: var(--chat-fade-h);
-    background: linear-gradient(var(--chat-ground), transparent);
+    background: linear-gradient(var(--desk-frame-bg), transparent);
     pointer-events: none;
   }
 
   .messages-area {
     flex: 1;
     overflow-y: auto;
-    padding: var(--chat-fade-h) var(--chat-pad-x) 16px;
+    padding: 16px var(--chat-pad-x);
     display: flex;
     flex-direction: column;
     gap: 12px;
