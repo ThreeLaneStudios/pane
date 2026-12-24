@@ -8020,6 +8020,282 @@ test('#1222 board, note, Back: the same folder tab and scroll', async ({ page })
 });
 
 /**
+ * #1253 (part of #799): messages fade out under the chat header's grey line. Real engine.
+ */
+const fade1253 = (page: Pg) => page.evaluate(() => {
+  const box = (sel: string) => { const r = document.querySelector(sel)!.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height }; };
+  const fade = document.querySelector('[data-testid="chat-fade"]') as HTMLElement | null;
+  if (!fade) return null;
+  const s = getComputedStyle(fade);
+  const area = document.querySelector('.messages-area') as HTMLElement;
+  const f = box('[data-testid="chat-fade"]');
+  const first = box('.messages-area [data-message-id]');
+  // What is painted on top. The fade takes no pointer, so it is asked with one.
+  fade.style.pointerEvents = 'auto';
+  const across = [0.25, 0.5, 0.75].map((x) => f.left + (f.right - f.left) * x);
+  const onTop = [f.top + 1, f.top + f.height / 2, f.bottom - 1].every((y) => across.every((x) => document.elementFromPoint(x, y) === fade));
+  const coversFirst = document.elementFromPoint((first.left + first.right) / 2, Math.max(first.top, f.top) + 1) === fade;
+  fade.style.pointerEvents = '';
+  return {
+    fade: f, band: box('[data-testid="chat-band"]'), first, onTop, coversFirst,
+    token: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--chat-fade-h')),
+    line: parseFloat(getComputedStyle(document.querySelector('.messages-area .message-content')!).fontSize) * 1.5,
+    ground: getComputedStyle(document.querySelector('[data-testid="chat-band"]')!).backgroundColor,
+    image: s.backgroundImage, pointer: s.pointerEvents, scrolled: area.scrollTop, overflow: area.scrollHeight - area.clientHeight,
+  };
+});
+
+/**
+ * How far the first line of one message stands out from what is behind it, as painted, with the line's middle
+ * `below` px under the header's line: with the fade, and with the fade taken away.
+ */
+async function seen1253(page: Pg, below: number) {
+  const clip = await page.evaluate((below) => {
+    const area = document.querySelector('.messages-area') as HTMLElement;
+    const line = () => {
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelectorAll('.messages-area .message-content')[8]);
+      return range.getClientRects()[0];
+    };
+    const under = document.querySelector('[data-testid="chat-band"]')!.getBoundingClientRect().bottom;
+    area.scrollTop += line().top + line().height / 2 - (under + below);
+    const r = line();
+    return { x: Math.floor(r.left), y: Math.round(r.top + r.height / 2) - 4, width: Math.ceil(r.width), height: 8 };
+  }, below);
+  await expect.poll(async () => (await fade1253(page))!.fade.height).toBeCloseTo((await fade1253(page))!.token, 0);
+  const contrast = async (hidden: boolean) => {
+    await page.locator('[data-testid="chat-fade"]').evaluate((el, hide) => { (el as HTMLElement).style.visibility = hide ? 'hidden' : ''; }, hidden);
+    const png = (await page.screenshot({ clip })).toString('base64');
+    return page.evaluate(async (data) => {
+      const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = [image.width, image.height];
+      const context = canvas.getContext('2d')!;
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, image.width, image.height).data;
+      let low = 255;
+      let high = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const light = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+        low = Math.min(low, light);
+        high = Math.max(high, light);
+      }
+      return high - low;
+    }, png);
+  };
+  const [with_, without] = [await contrast(false), await contrast(true)];
+  await contrast(false);
+  return { with: with_, without, left: with_ / without };
+}
+
+/** From now on every session loaded has enough messages to scroll. */
+async function longChats1253(page: Pg) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd !== 'load_chat_messages') return inner(cmd, args);
+      return Array.from({ length: 30 }, (_, i) => ({ id: `${args.sessionId}_${i}`, thread_id: args.sessionId, role: i % 2 ? 'assistant' : 'user', content: `Line ${i} of a long conversation about the launch plan.`, created_at: '2026-12-01T10:00:00Z' }));
+    };
+  });
+}
+
+async function checkFade1253(page: Pg) {
+  const area = page.locator('.messages-area');
+  const scrollTo = async (top: number) => {
+    await area.evaluate((el, to) => { el.scrollTop = to; }, top);
+    await expect.poll(async () => (await fade1253(page))!.scrolled).toBe(top);
+  };
+  await scrollTo(0);
+  await expect.poll(async () => (await fade1253(page))!.fade.height, { message: 'at the top of a conversation there is no fade' }).toBe(0);
+  const rest = (await fade1253(page))!;
+  expect(rest.overflow, 'the conversation scrolls').toBeGreaterThan(200);
+  expect(rest.coversFirst, `the first message is not covered: ${JSON.stringify(rest)}`).toBe(false);
+
+  await scrollTo(150);
+  await expect.poll(async () => (await fade1253(page))!.fade.height).toBeCloseTo(rest.token, 0);
+  const full = (await fade1253(page))!;
+  const note = JSON.stringify(full);
+  expect(full.fade.height, `tall enough to read as a fade, two lines of text: ${note}`).toBeGreaterThanOrEqual(2 * full.line);
+  expect(Math.abs(full.fade.top - full.band.bottom), `right under the grey line: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(Math.abs(full.fade.left - full.band.left), `the header's left: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(Math.abs(full.fade.right - full.band.right), `the header's right: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(full.image, 'from the header\'s own ground to nothing').toBe(`linear-gradient(${full.ground}, rgba(0, 0, 0, 0))`);
+  expect(full.pointer).toBe('none');
+  expect(full.onTop, `the fade is painted above the messages, all the way down: ${note}`).toBe(true);
+
+  // As painted: a line at the grey line has all but gone, and a line low in the band is still nearly whole.
+  const high = await seen1253(page, 9);
+  expect(high.without, `the line can be seen without the fade: ${JSON.stringify(high)}`).toBeGreaterThan(40);
+  expect(high.left, `just under the header: ${JSON.stringify(high)}`).toBeLessThan(0.4);
+  const low = await seen1253(page, rest.token - 6);
+  expect(low.left, `near the foot of the fade: ${JSON.stringify(low)}`).toBeGreaterThan(0.7);
+}
+
+test('#1253 messages fade out under the header\'s line: Home with no Desk', async ({ page }) => {
+  await startPlaces1215(page, 'left');
+  await clickInMenu1215(page, 'Website Redesign');
+  await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+  await longChats1253(page);
+  await page.keyboard.press('ControlOrMeta+1');
+  await expect.poll(async () => [(await parts1215(page)).place, (await parts1215(page)).desk, (await parts1215(page)).board]).toEqual(['Home', null, false]);
+  await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
+  await checkFade1253(page);
+});
+
+for (const side of SIDES) {
+  test(`#1253 messages fade out under the header's line: the Desk open (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await longChats1253(page);
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
+    await expect.poll(async () => (await parts1215(page)).board).toBe(true);
+    await settleDeskMotion(page);
+    await checkFade1253(page);
+  });
+}
+
+test('#1253 an error under the header is painted over the fade', async ({ page }) => {
+  await startPlaces1215(page, 'left');
+  await clickInMenu1215(page, 'Website Redesign');
+  await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+  await longChats1253(page);
+  await page.keyboard.press('ControlOrMeta+1');
+  await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
+  await page.locator('.messages-area').evaluate((el) => { el.scrollTop = 150; });
+  await expect.poll(() => page.locator('[data-testid="chat-fade"]').evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(0);
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'switch_session') throw new Error('no');
+      // A second Home session, so there is one to pick.
+      if (cmd === 'list_all_sessions') { const rows = await inner(cmd, args); return [...rows, { ...rows[0], id: 'home2', title: 'Other chat' }]; }
+      return inner(cmd, args);
+    };
+  });
+  await page.locator('[data-testid="ss-trigger"]').click();
+  await page.locator('[data-testid="ss-panel"] .session-row', { hasText: 'Other chat' }).click();
+  await expect(page.locator('.ss-error')).toBeVisible();
+  const seen = await page.evaluate(() => {
+    const fade = document.querySelector('[data-testid="chat-fade"]') as HTMLElement;
+    const error = document.querySelector('.ss-error') as HTMLElement;
+    const f = fade.getBoundingClientRect();
+    const e = error.getBoundingClientRect();
+    fade.style.pointerEvents = 'auto';
+    const onTop = document.elementFromPoint(e.left + e.width / 2, e.top + 2) === error;
+    fade.style.pointerEvents = '';
+    return { onTop, overlap: f.bottom - e.top };
+  });
+  expect(seen.overlap, 'the two share some room').toBeGreaterThanOrEqual(10);
+  expect(seen.onTop, 'the error is on top').toBe(true);
+});
+
+/**
+ * #1254 (part of #799): jobs' sessions sit in one Jobs group, closed until opened. Real engine.
+ */
+for (const side of SIDES) {
+  test(`#1254 the Jobs group is closed, then opens, in a 280 chat (chat ${side})`, async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
+    await startPlaces1215(page, side);
+    await clickInMenu1215(page, 'Personal Journal');
+    await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Journal']);
+    await settleDeskMotion(page);
+    await expect.poll(async () => (await shell925(page)).chat!.width).toBeCloseTo(280, 0);
+    await page.locator('[data-testid="ss-trigger"]').click();
+    const panel = page.locator('[data-testid="ss-panel"]');
+    const head = panel.getByRole('button', { name: 'Jobs, 1 session' });
+    await expect(head).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel.getByText('Weekly digest')).toHaveCount(0);
+    await head.click();
+    await expect(head).toHaveAttribute('aria-expanded', 'true');
+    await expect(panel.getByText('Weekly digest')).toBeVisible();
+    const boxes = await panel.evaluate((el) => {
+      const r = (e: Element) => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; };
+      const group = el.querySelector('[role="group"][aria-label="Jobs"]')!;
+      return {
+        list: r(el), head: r(group.querySelector('.ss-group-head')!), row: r(group.querySelector('.session-row')!),
+        before: Array.from(el.querySelectorAll('[role="group"]')).filter((g) => g !== group).map((g) => r(g).bottom), jobsTop: r(group).top,
+      };
+    });
+    const note = JSON.stringify(boxes);
+    expect(boxes.row.left, note).toBeGreaterThanOrEqual(boxes.list.left);
+    expect(boxes.row.right, note).toBeLessThanOrEqual(boxes.list.right);
+    expect(boxes.row.bottom, note).toBeLessThanOrEqual(boxes.list.bottom);
+    expect(boxes.row.top, `under its head: ${note}`).toBeGreaterThanOrEqual(boxes.head.bottom - EPS925);
+    expect(Math.max(...boxes.before), `the last group, and nothing overlaps it: ${note}`).toBeLessThanOrEqual(boxes.jobsTop + EPS925);
+  });
+}
+
+/**
+ * #1255 (part of #799): a Home chat beside a project can pick that project's sessions. Real engine.
+ */
+const groups1255 = (page: Pg) => page.locator('[data-testid="ss-panel"] [role="group"]').evaluateAll((all) => all.map((g) => g.getAttribute('aria-label')));
+
+/** The Home chat stays, and the Desk shows the project's board. */
+async function boardBesideHome1255(page: Pg, projectId: string) {
+  await page.evaluate(async (id) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/services/navigation.ts')).navigateTo({ view: 'kanban', projectId: id });
+  }, projectId);
+  await expect.poll(async () => (await parts1215(page)).board).toBe(true);
+  await settleDeskMotion(page);
+}
+
+for (const side of SIDES) {
+  test(`#1255 a Home chat beside a board picks the project's session (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await boardBesideHome1255(page, 'proj_2');
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: true });
+    await page.locator('[data-testid="ss-trigger"]').click();
+    await expect.poll(() => groups1255(page)).toEqual(['Home', 'Personal Journal', 'Jobs']);
+    await page.locator('[data-testid="ss-panel"] .session-row', { hasText: 'Evening notes' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: true });
+  });
+
+  test(`#1255 a Home chat beside a note picks the project's session, and the note stays (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await page.keyboard.press('ControlOrMeta+Shift+f');
+    await page.locator('.quick-switcher-modal .search-input').fill('Garden');
+    await page.locator('.quick-switcher-modal .result-item', { hasText: 'Garden plan' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
+    await settleDeskMotion(page);
+    await page.locator('[data-testid="ss-trigger"]').click();
+    await page.locator('[data-testid="ss-panel"] .session-row', { hasText: 'Evening notes' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: false });
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  });
+
+  test(`#1255 a project with no sessions gets its New session row, inside the list, in a 280 chat (chat ${side})`, async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
+    await startPlaces1215(page, side);
+    await boardBesideHome1255(page, 'proj_1');
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        // A connected agent, so the New session window has one to offer.
+        if (cmd === 'get_agents') return [{ id: 'agent-0', name: 'Agent 1', slug: 'agent-0', role: 'main', is_default: true, is_active: true, runtime_type: 'mock', runtime_ref: null, workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '' }];
+        if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+        const answer = await inner(cmd, args);
+        return cmd === 'list_all_sessions' ? answer.filter((s: any) => s.project_id !== 'proj_1') : answer;
+      };
+    });
+    await page.locator('[data-testid="ss-trigger"]').click();
+    const row = page.locator('[data-testid="ss-new-beside"]');
+    await expect(row).toHaveText('New session in Website Redesign');
+    const fit = await row.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      const list = el.closest('[data-testid="ss-panel"]')!.getBoundingClientRect();
+      return { inside: b.left >= list.left && b.right <= list.right && b.bottom <= list.bottom, hit: el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)) };
+    });
+    expect([fit.inside, fit.hit], JSON.stringify(fit)).toEqual([true, true]);
+    await row.click();
+    await expect(page.locator('[data-testid="ns-sheet"]').getByRole('combobox')).toHaveValue('Website Redesign');
+  });
+}
+
+/**
  * #1256: a board column is outlined only while a card is being dragged over it.
  * A real mouse drag in the real engine, ended off the board (released on the
  * chat) and cancelled with Escape. The outline is the `drag-target` class.
@@ -8057,5 +8333,37 @@ for (const side of SIDES) {
     await page.keyboard.press('Escape');
     await expect(outlined, 'a drag cancelled with Escape').toHaveCount(0);
     await page.mouse.up();
+  });
+}
+
+/**
+ * #1255: the maintainer, Dec 24, "keep the note". A session made from the Desk project's own row leaves the
+ * item where it is. Real engine.
+ */
+for (const side of SIDES) {
+  test(`#1255 a session made from the New session row keeps the note on the Desk (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await page.keyboard.press('ControlOrMeta+Shift+f');
+    await page.locator('.quick-switcher-modal .search-input').fill('Garden');
+    await page.locator('.quick-switcher-modal .result-item', { hasText: 'Garden plan' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
+    await settleDeskMotion(page);
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd === 'get_agents') return [{ id: 'agent-0', name: 'Agent 1', slug: 'agent-0', role: 'main', is_default: true, is_active: true, runtime_type: 'mock', runtime_ref: null, workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '' }];
+        if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+        if (cmd === 'create_session' || cmd === 'create_session_with_crew') return { id: 'made', project_id: 'proj_2', title: 'Fresh start', origin: 'user', agent_id: 'agent-0', crew_agent_ids: null, created_at: '', last_active_at: '', hidden_at: null, is_active: true };
+        const answer = await inner(cmd, args);
+        return cmd === 'list_all_sessions' ? answer.filter((s: any) => s.project_id !== 'proj_2' || s.origin !== 'user') : answer;
+      };
+    });
+    await page.locator('[data-testid="ss-trigger"]').click();
+    await page.locator('[data-testid="ss-new-beside"]').click();
+    await page.locator('[data-testid="ns-start-btn"]').click();
+    await expect.poll(async () => [(await parts1215(page)).place, (await parts1215(page)).session]).toEqual(['Personal Journal', 'Fresh start']);
+    await expect.poll(async () => [(await parts1215(page)).desk, (await parts1215(page)).board]).toEqual(['Personal Journal', false]);
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
   });
 }

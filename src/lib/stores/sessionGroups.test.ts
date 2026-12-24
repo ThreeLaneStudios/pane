@@ -25,7 +25,8 @@ vi.mock('$lib/api', () => ({
 import * as api from '$lib/api';
 import { projects, activeChatThreadId } from '$lib/stores/app';
 import { sessionStore } from '$lib/stores/sessionStore';
-import { groupSessions, groupsForPlace, placeOf, sessionGroups, sessionGroupsFailed, refreshSessionGroups, resetSessionGroups } from './sessionGroups';
+import { partitionScheduledJobs, type ScheduledJobRow } from '$lib/scheduledPanel';
+import { groupSessions, groupsForPlace, splitJobSessions, placeOf, sessionGroups, sessionGroupsFailed, refreshSessionGroups, resetSessionGroups } from './sessionGroups';
 
 let n = 0;
 function item(o: Partial<SessionListItem> = {}): SessionListItem {
@@ -142,6 +143,37 @@ describe('groupSessions', () => {
     expect(at('workspace')).toEqual(['workspace']);
     expect(at('gone')).toEqual(['workspace']);
     expect(['workspace', '__recovered__', null, undefined, '', 'p1'].map(placeOf)).toEqual(['workspace', 'workspace', 'workspace', 'workspace', 'workspace', 'p1']);
+  });
+
+  it('#1255 groupsForPlace: on Home, a project beside it comes after Home; a project\'s own list does not change', () => {
+    const all = groupSessions([], [proj('p1'), proj('p2')], null);
+    const at = (place: string, beside: string | null) => groupsForPlace(all, place, beside).map((g) => g.projectId);
+    expect(at('workspace', 'p2')).toEqual(['workspace', 'p2']);
+    expect(at('workspace', null)).toEqual(['workspace']);
+    expect(at('workspace', 'workspace')).toEqual(['workspace']);
+    expect(at('workspace', 'gone'), 'an unknown project adds nothing').toEqual(['workspace']);
+    expect(at('p1', 'p2')).toEqual(['p1', 'workspace']);
+  });
+
+  it('#1254 splitting keeps the Jobs page\'s partition', () => {
+    const job = (id: string, o: Partial<SessionListItem> = {}) => item({ id, project_id: 'p1', origin: 'schedule', ...o });
+    const all = groupSessions([
+      item({ id: 'chat', project_id: 'p1' }),
+      job('pending', { last_active_at: '2026-12-01T10:00:01Z' }),
+      job('paused', { last_active_at: '2026-12-01T10:00:03Z' }),
+      job('waiting', { last_active_at: '2026-12-01T10:00:02Z', origin: 'spawn' }),
+      job('done'),
+      // A wake job's session is its origin chat: an ordinary session stays where it is.
+      item({ id: 'origin', project_id: 'p1' }),
+    ], [proj('p1')], null);
+    const rows = ([['pending', 'pending'], ['paused', 'paused'], ['waiting', 'done'], ['done', 'done'], ['origin', 'pending']] as const)
+      .map(([session_id, status]) => ({ session_id, status, waiting_on_you: session_id === 'waiting' }) as ScheduledJobRow);
+    const active = new Set(partitionScheduledJobs(rows).active.map((r) => r.session_id));
+    const split = splitJobSessions(groupsForPlace(all, 'p1'), active, null);
+    expect(ids(split.jobs), 'Active only, newest first').toEqual(['paused', 'waiting', 'pending']);
+    expect(ids(split.groups[0].visible).sort(), 'no job is left in a chat group').toEqual(['chat', 'origin']);
+    expect(ids(splitJobSessions(all, active, 'pending').jobs)[0], 'the open one leads').toBe('pending');
+    expect(ids(all[1].visible), 'the list it was given is not touched').toContain('done');
   });
 
   it('does not mutate its inputs', () => {
