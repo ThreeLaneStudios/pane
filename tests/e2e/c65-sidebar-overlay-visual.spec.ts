@@ -8227,3 +8227,44 @@ for (const side of SIDES) {
     await expect(page.locator('[data-testid="ns-sheet"]').getByRole('combobox')).toHaveValue('Website Redesign');
   });
 }
+
+/**
+ * #1256: a board column is outlined only while a card is being dragged over it.
+ * A real mouse drag in the real engine, ended off the board (released on the
+ * chat) and cancelled with Escape. The outline is the `drag-target` class.
+ */
+for (const side of SIDES) {
+  test(`#1256 a card dragged over a column and released off the board leaves no outline (chat ${side})`, async ({ page }) => {
+    await openScrollBoard(page, 1920, 900);
+    await setChatSide(page, side);
+    await settleDeskMotion(page);
+
+    const outlined = page.locator('.kanban-column.drag-target');
+    const centre = async (selector: string) => {
+      const box = await page.locator(selector).first().boundingBox();
+      expect(box, `${selector} is drawn`).not.toBeNull();
+      return { x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 };
+    };
+    const over = async (from: string) => {
+      const card = await centre(`.kanban-column[data-status="${from}"] .pane-card`);
+      const column = await centre('.kanban-column[data-status="in_progress"]');
+      await page.mouse.move(card.x, card.y);
+      await page.mouse.down();
+      await page.mouse.move(column.x, column.y, { steps: 8 });
+      await expect(outlined, `a ${from} card held over In Progress outlines it`).toHaveAttribute('data-status', 'in_progress');
+    };
+
+    for (const from of ['todo', 'cabinet']) {
+      await over(from);
+      const chat = await centre('.app > .chat-panel');
+      await page.mouse.move(chat.x, chat.y, { steps: 8 });
+      await page.mouse.up();
+      await expect(outlined, `a ${from} card released on the chat`).toHaveCount(0);
+    }
+
+    await over('todo');
+    await page.keyboard.press('Escape');
+    await expect(outlined, 'a drag cancelled with Escape').toHaveCount(0);
+    await page.mouse.up();
+  });
+}

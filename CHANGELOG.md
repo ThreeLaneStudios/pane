@@ -11,6 +11,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Messages now fade out cleanly under the chat header. (#1253)
 - Job sessions sit in one Jobs group in the session list, closed until you open it, with only your active jobs. (#1254)
 - A Home chat beside a project can now pick that project's sessions, or start one there if it has none. (#1255)
+- A board column no longer keeps its teal outline after you drag a card, and dragging a file or text over the board no longer outlines a column. (#1256)
 
 ## [1.0.107] - 2026-12-24
 
