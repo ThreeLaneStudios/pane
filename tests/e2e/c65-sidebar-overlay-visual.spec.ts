@@ -8094,3 +8094,32 @@ for (const side of SIDES) {
     await checkFade1253(page);
   });
 }
+
+test('#1253 an error under the header is painted over the fade', async ({ page }) => {
+  await startPlaces1215(page, 'left');
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'switch_session') throw new Error('no');
+      // A second Home session, so there is one to pick.
+      if (cmd === 'list_all_sessions') { const rows = await inner(cmd, args); return [...rows, { ...rows[0], id: 'home2', title: 'Other chat' }]; }
+      return inner(cmd, args);
+    };
+  });
+  await page.locator('[data-testid="ss-trigger"]').click();
+  await page.locator('[data-testid="ss-panel"] .session-row', { hasText: 'Other chat' }).click();
+  await expect(page.locator('.ss-error')).toBeVisible();
+  const seen = await page.evaluate(() => {
+    const fade = document.querySelector('[data-testid="chat-fade"]') as HTMLElement;
+    const error = document.querySelector('.ss-error') as HTMLElement;
+    const f = fade.getBoundingClientRect();
+    const e = error.getBoundingClientRect();
+    fade.style.pointerEvents = 'auto';
+    const onTop = document.elementFromPoint(e.left + e.width / 2, e.top + 2) === error;
+    fade.style.pointerEvents = '';
+    return { onTop, overlap: f.bottom - e.top };
+  });
+  expect(seen.overlap, 'the two share some room').toBeGreaterThanOrEqual(10);
+  expect(seen.onTop, 'the error is on top').toBe(true);
+});
