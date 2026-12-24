@@ -715,10 +715,18 @@
     }
   }
 
-  function cabinetCardDragEnd() {
+  // #1256: every way a drag ends (a drop anywhere, Escape, outside the window)
+  // fires `dragend` on the source. The listener sits on the source itself, so it
+  // is still heard when the card was removed mid-drag and can no longer bubble.
+  function watchDragEnd(event: DragEvent) {
+    event.target?.addEventListener('dragend', endDrag, { once: true });
+  }
+
+  function endDrag() {
+    draggedTask = null;
+    dragOverColumn = null;
     cabinetDragSourceId = null;
     cabinetDropIndicatorIndex = null;
-    draggedTask = null;
   }
 
   function handleDragOver(event: DragEvent, status: TaskStatus) {
@@ -765,8 +773,11 @@
     dragOverColumn = status;
   }
 
-  function handleDragLeave(event: DragEvent) {
+  function handleDragLeave(event: DragEvent, status: TaskStatus) {
     event.preventDefault();
+    // Moving between the column's own children is not leaving it.
+    if (event.currentTarget instanceof HTMLElement && event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    if (dragOverColumn === status) dragOverColumn = null;
   }
 
   async function handleCreateNewTask() {
@@ -884,18 +895,18 @@
     {:else if error}
       <div class="error">{error}</div>
     {:else}
-    <div class="kanban-columns" tabindex="-1" bind:this={kanbanColumnsEl}>
+    <div class="kanban-columns" tabindex="-1" bind:this={kanbanColumnsEl} ondragstart={watchDragEnd}>
       {#each columns as column}
         <div
           class="kanban-column"
           data-status={column.status}
           class:collapsed={collapsedColumns.has(column.status)}
-          class:drag-target={dragOverColumn === column.status && (draggedTask?.status !== column.status || column.status === 'cabinet')}
+          class:drag-target={dragOverColumn === column.status && draggedTask !== null && (draggedTask.status !== column.status || column.status === 'cabinet')}
           role="region"
           aria-label={column.title}
           ondragover={(e) => handleDragOver(e, column.status)}
           ondragenter={(e) => handleDragEnter(e, column.status)}
-          ondragleave={handleDragLeave}
+          ondragleave={(e) => handleDragLeave(e, column.status)}
           ondrop={(e) => handleDrop(e, column.status)}
         >
           <div 
@@ -935,7 +946,7 @@
                        Card's ondragstart) — only drop handling moved to the
                        container above. No per-card ondragover/ondrop/ondragleave
                        here anymore. -->
-                  <div class="cabinet-drag-wrap" data-cabinet-id={task.id} ondragend={cabinetCardDragEnd}>
+                  <div class="cabinet-drag-wrap" data-cabinet-id={task.id}>
                     <Card
                       data={normalizeTask(task, $canvasState.context.projectName || '', folderNameMap, cardSummaryFor(task))}
                       onDragStart={(id) => handleCardDragStart(id, column.status)}
@@ -1179,7 +1190,7 @@
   }
 
   /* #2334 (container-level relocation): .cabinet-drag-wrap is now just the drag
-     SOURCE wrapper (card-sized, for ondragend) — no drop-target styling here
+     SOURCE wrapper (card-sized, for drop-index measuring) — no drop-target styling here
      anymore. The insertion-point indicator is .cabinet-drop-indicator below,
      rendered by .column-content at the coordinate-resolved slot, not by a
      per-card border. */

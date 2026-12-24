@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A board column no longer keeps its teal outline after you drag a card, and dragging a file or text over the board no longer outlines a column. (#1256)
+
 ## [1.0.107] - 2026-12-24
 
 - A slow link no longer replaces what you clicked after it. (#1237)
