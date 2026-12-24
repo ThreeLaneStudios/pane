@@ -87,10 +87,14 @@ export function groupSessions(
   });
 }
 
-/** What the switcher lists in `place` (#1215): that project's sessions and then Home's; on Home, only Home's. */
-export function groupsForPlace(groups: SessionGroup[], place: string): SessionGroup[] {
+/**
+ * What the switcher lists in `place` (#1215): that project's sessions and then Home's. On Home, Home's,
+ * then those of `beside`, the project whose item is on the Desk (#1255). A project's list ignores `beside`.
+ */
+export function groupsForPlace(groups: SessionGroup[], place: string, beside: string | null = null): SessionGroup[] {
   const at = (id: string) => groups.filter((g) => g.projectId === id);
-  return place === HOME_PROJECT_ID ? at(HOME_PROJECT_ID) : [...at(place), ...at(HOME_PROJECT_ID)];
+  if (place !== HOME_PROJECT_ID) return [...at(place), ...at(HOME_PROJECT_ID)];
+  return [...at(HOME_PROJECT_ID), ...(beside && beside !== HOME_PROJECT_ID ? at(beside) : [])];
 }
 
 /**
@@ -135,6 +139,10 @@ export const sessionGroupsFailed: Readable<boolean> = { subscribe: failed.subscr
 
 let current: Promise<boolean> | null = null;
 
+/** True from the first good read on (#1255): until then an empty group says nothing about its sessions. */
+const loaded = writable(false);
+export const sessionGroupsLoaded: Readable<boolean> = { subscribe: loaded.subscribe };
+
 /** One fetch loop. Resolves true when the last fetch of the loop succeeded. */
 async function runFetch(): Promise<boolean> {
   if (inFlight && current) {
@@ -149,6 +157,7 @@ async function runFetch(): Promise<boolean> {
         dirty = false;
         try {
           rawItems.set(await listAllSessions());
+          loaded.set(true);
           failed.set(false);
           ok = true;
         } catch (err: any) {
@@ -243,5 +252,6 @@ export function resetSessionGroups(): void {
   subscribers = 0;
   epoch += 1;
   failed.set(false);
+  loaded.set(false);
   rawItems.set([]);
 }
