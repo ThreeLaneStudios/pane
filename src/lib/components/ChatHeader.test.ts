@@ -237,11 +237,24 @@ describe('messages fade out under the header (#1253)', () => {
 
   it('#1253 the fade has no typed colour or size', () => {
     const css = fadeCss();
-    expect(css, 'it paints from the chat\'s ground, as tall as its token').toContain('linear-gradient(var(--chat-ground), transparent)');
-    expect(css).toContain('height: var(--chat-fade-h)');
+    expect(css, 'it paints from the header\'s own ground').toContain('linear-gradient(var(--desk-frame-bg), transparent)');
     expect(typedIn(css)).toEqual([]);
     for (const bad of ['.chat-fade { height: 16px; }', '.chat-fade { background: #0a0a0f; }']) {
       expect(typedIn(css + bad), `injection proof: ${bad}`).toHaveLength(1);
     }
+  });
+
+  it('#1253 the fade grows with the scroll, up to its token, and is nothing at the top', async () => {
+    const { container } = render(ChatPanel, props({ messages: [briefRow] }));
+    const area = container.querySelector('.messages-area') as HTMLElement;
+    const fade = screen.getByTestId('chat-fade');
+    expect(fade.style.height).toBe('min(0px, var(--chat-fade-h))');
+    let top = 30;
+    Object.defineProperty(area, 'scrollTop', { configurable: true, get: () => top, set: (v) => { top = v; } });
+    await fireEvent.scroll(area);
+    expect(fade.style.height).toBe('min(30px, var(--chat-fade-h))');
+    top = 0;
+    await fireEvent.scroll(area);
+    expect(fade.style.height).toBe('min(0px, var(--chat-fade-h))');
   });
 });

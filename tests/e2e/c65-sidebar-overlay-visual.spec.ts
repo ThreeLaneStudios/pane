@@ -8029,16 +8029,64 @@ const fade1253 = (page: Pg) => page.evaluate(() => {
   const s = getComputedStyle(fade);
   const area = document.querySelector('.messages-area') as HTMLElement;
   const f = box('[data-testid="chat-fade"]');
-  // What the fade lies over, one pixel row under its top. It takes no pointer, so it is asked with one.
+  const first = box('.messages-area [data-message-id]');
+  // What is painted on top. The fade takes no pointer, so it is asked with one.
   fade.style.pointerEvents = 'auto';
-  const onTop = [0.25, 0.5, 0.75].map((x) => document.elementFromPoint(f.left + (f.right - f.left) * x, f.top + 1) === fade);
+  const across = [0.25, 0.5, 0.75].map((x) => f.left + (f.right - f.left) * x);
+  const onTop = [f.top + 1, f.top + f.height / 2, f.bottom - 1].every((y) => across.every((x) => document.elementFromPoint(x, y) === fade));
+  const coversFirst = document.elementFromPoint((first.left + first.right) / 2, Math.max(first.top, f.top) + 1) === fade;
   fade.style.pointerEvents = '';
   return {
-    fade: f, band: box('[data-testid="chat-band"]'), first: box('.messages-area [data-message-id]'), onTop,
+    fade: f, band: box('[data-testid="chat-band"]'), first, onTop, coversFirst,
     token: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--chat-fade-h')),
+    line: parseFloat(getComputedStyle(document.querySelector('.messages-area .message-content')!).fontSize) * 1.5,
+    ground: getComputedStyle(document.querySelector('[data-testid="chat-band"]')!).backgroundColor,
     image: s.backgroundImage, pointer: s.pointerEvents, scrolled: area.scrollTop, overflow: area.scrollHeight - area.clientHeight,
   };
 });
+
+/**
+ * How far the first line of one message stands out from what is behind it, as painted, with the line's middle
+ * `below` px under the header's line: with the fade, and with the fade taken away.
+ */
+async function seen1253(page: Pg, below: number) {
+  const clip = await page.evaluate((below) => {
+    const area = document.querySelector('.messages-area') as HTMLElement;
+    const line = () => {
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelectorAll('.messages-area .message-content')[8]);
+      return range.getClientRects()[0];
+    };
+    const under = document.querySelector('[data-testid="chat-band"]')!.getBoundingClientRect().bottom;
+    area.scrollTop += line().top + line().height / 2 - (under + below);
+    const r = line();
+    return { x: Math.floor(r.left), y: Math.round(r.top + r.height / 2) - 4, width: Math.ceil(r.width), height: 8 };
+  }, below);
+  await expect.poll(async () => (await fade1253(page))!.fade.height).toBeCloseTo((await fade1253(page))!.token, 0);
+  const contrast = async (hidden: boolean) => {
+    await page.locator('[data-testid="chat-fade"]').evaluate((el, hide) => { (el as HTMLElement).style.visibility = hide ? 'hidden' : ''; }, hidden);
+    const png = (await page.screenshot({ clip })).toString('base64');
+    return page.evaluate(async (data) => {
+      const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = [image.width, image.height];
+      const context = canvas.getContext('2d')!;
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, image.width, image.height).data;
+      let low = 255;
+      let high = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const light = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+        low = Math.min(low, light);
+        high = Math.max(high, light);
+      }
+      return high - low;
+    }, png);
+  };
+  const [with_, without] = [await contrast(false), await contrast(true)];
+  await contrast(false);
+  return { with: with_, without, left: with_ / without };
+}
 
 /** From now on every session loaded has enough messages to scroll. */
 async function longChats1253(page: Pg) {
@@ -8053,23 +8101,35 @@ async function longChats1253(page: Pg) {
 }
 
 async function checkFade1253(page: Pg) {
-  await page.locator('.messages-area').evaluate((el) => { el.scrollTop = 0; });
+  const area = page.locator('.messages-area');
+  const scrollTo = async (top: number) => {
+    await area.evaluate((el, to) => { el.scrollTop = to; }, top);
+    await expect.poll(async () => (await fade1253(page))!.scrolled).toBe(top);
+  };
+  await scrollTo(0);
+  await expect.poll(async () => (await fade1253(page))!.fade.height, { message: 'at the top of a conversation there is no fade' }).toBe(0);
   const rest = (await fade1253(page))!;
-  expect(rest, 'the fade is there').not.toBeNull();
-  const note = JSON.stringify(rest);
-  expect(rest.overflow, 'the conversation scrolls').toBeGreaterThan(100);
-  expect(Math.abs(rest.fade.top - rest.band.bottom), `right under the grey line: ${note}`).toBeLessThanOrEqual(EPS925);
-  expect(Math.abs(rest.fade.left - rest.band.left), `the header's left: ${note}`).toBeLessThanOrEqual(EPS925);
-  expect(Math.abs(rest.fade.right - rest.band.right), `the header's right: ${note}`).toBeLessThanOrEqual(EPS925);
-  expect(rest.token).toBeGreaterThan(0);
-  expect(rest.fade.height, note).toBeCloseTo(rest.token, 0);
-  expect(rest.image).toContain('linear-gradient');
-  expect(rest.pointer).toBe('none');
-  expect(rest.first.top, `at the top of a conversation nothing is faded: ${note}`).toBeGreaterThanOrEqual(rest.fade.bottom - EPS925);
-  await page.locator('.messages-area').evaluate((el) => { el.scrollTop = 24; });
-  const under = (await fade1253(page))!;
-  expect(under.first.top, 'a message is scrolled under it').toBeLessThan(under.fade.bottom - 4);
-  expect(under.onTop, `the fade is above the message: ${JSON.stringify(under)}`).toEqual([true, true, true]);
+  expect(rest.overflow, 'the conversation scrolls').toBeGreaterThan(200);
+  expect(rest.coversFirst, `the first message is not covered: ${JSON.stringify(rest)}`).toBe(false);
+
+  await scrollTo(150);
+  await expect.poll(async () => (await fade1253(page))!.fade.height).toBeCloseTo(rest.token, 0);
+  const full = (await fade1253(page))!;
+  const note = JSON.stringify(full);
+  expect(full.fade.height, `tall enough to read as a fade, two lines of text: ${note}`).toBeGreaterThanOrEqual(2 * full.line);
+  expect(Math.abs(full.fade.top - full.band.bottom), `right under the grey line: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(Math.abs(full.fade.left - full.band.left), `the header's left: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(Math.abs(full.fade.right - full.band.right), `the header's right: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(full.image, 'from the header\'s own ground to nothing').toBe(`linear-gradient(${full.ground}, rgba(0, 0, 0, 0))`);
+  expect(full.pointer).toBe('none');
+  expect(full.onTop, `the fade is painted above the messages, all the way down: ${note}`).toBe(true);
+
+  // As painted: a line at the grey line has all but gone, and a line low in the band is still nearly whole.
+  const high = await seen1253(page, 9);
+  expect(high.without, `the line can be seen without the fade: ${JSON.stringify(high)}`).toBeGreaterThan(40);
+  expect(high.left, `just under the header: ${JSON.stringify(high)}`).toBeLessThan(0.4);
+  const low = await seen1253(page, rest.token - 6);
+  expect(low.left, `near the foot of the fade: ${JSON.stringify(low)}`).toBeGreaterThan(0.7);
 }
 
 test('#1253 messages fade out under the header\'s line: Home with no Desk', async ({ page }) => {
@@ -8097,6 +8157,13 @@ for (const side of SIDES) {
 
 test('#1253 an error under the header is painted over the fade', async ({ page }) => {
   await startPlaces1215(page, 'left');
+  await clickInMenu1215(page, 'Website Redesign');
+  await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+  await longChats1253(page);
+  await page.keyboard.press('ControlOrMeta+1');
+  await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
+  await page.locator('.messages-area').evaluate((el) => { el.scrollTop = 150; });
+  await expect.poll(() => page.locator('[data-testid="chat-fade"]').evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(0);
   await page.evaluate(() => {
     const w = window as any;
     const inner = w.__TAURI_INTERNALS__.invoke;
@@ -8266,5 +8333,37 @@ for (const side of SIDES) {
     await page.keyboard.press('Escape');
     await expect(outlined, 'a drag cancelled with Escape').toHaveCount(0);
     await page.mouse.up();
+  });
+}
+
+/**
+ * #1255: the maintainer, Dec 24, "keep the note". A session made from the Desk project's own row leaves the
+ * item where it is. Real engine.
+ */
+for (const side of SIDES) {
+  test(`#1255 a session made from the New session row keeps the note on the Desk (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await page.keyboard.press('ControlOrMeta+Shift+f');
+    await page.locator('.quick-switcher-modal .search-input').fill('Garden');
+    await page.locator('.quick-switcher-modal .result-item', { hasText: 'Garden plan' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
+    await settleDeskMotion(page);
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd === 'get_agents') return [{ id: 'agent-0', name: 'Agent 1', slug: 'agent-0', role: 'main', is_default: true, is_active: true, runtime_type: 'mock', runtime_ref: null, workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '' }];
+        if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+        if (cmd === 'create_session' || cmd === 'create_session_with_crew') return { id: 'made', project_id: 'proj_2', title: 'Fresh start', origin: 'user', agent_id: 'agent-0', crew_agent_ids: null, created_at: '', last_active_at: '', hidden_at: null, is_active: true };
+        const answer = await inner(cmd, args);
+        return cmd === 'list_all_sessions' ? answer.filter((s: any) => s.project_id !== 'proj_2' || s.origin !== 'user') : answer;
+      };
+    });
+    await page.locator('[data-testid="ss-trigger"]').click();
+    await page.locator('[data-testid="ss-new-beside"]').click();
+    await page.locator('[data-testid="ns-start-btn"]').click();
+    await expect.poll(async () => [(await parts1215(page)).place, (await parts1215(page)).session]).toEqual(['Personal Journal', 'Fresh start']);
+    await expect.poll(async () => [(await parts1215(page)).desk, (await parts1215(page)).board]).toEqual(['Personal Journal', false]);
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
   });
 }

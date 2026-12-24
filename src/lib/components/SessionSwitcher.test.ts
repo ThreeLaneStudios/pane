@@ -372,6 +372,19 @@ describe('the Jobs group (#1254)', () => {
     expect(jobsHead().getAttribute('aria-expanded')).toBe('true');
   });
 
+  it('#1254 a click on the group\'s head during a search changes nothing after it', async () => {
+    seed();
+    await mount();
+    await openPanel();
+    await openJobs();
+    const box = screen.getByRole('searchbox');
+    await fireEvent.input(box, { target: { value: 'digest' } });
+    await fireEvent.click(jobsHead());
+    expect(jobsHead().getAttribute('aria-expanded')).toBe('true');
+    await fireEvent.input(box, { target: { value: '' } });
+    expect(jobsHead().getAttribute('aria-expanded'), 'still open, as it was left').toBe('true');
+  });
+
   it('#1254 no Active job draws no group', async () => {
     seed();
     jobRows(['Jd', 'done']);
@@ -498,6 +511,63 @@ describe('a Home chat beside a project (#1255)', () => {
     await openPanel();
     await fireEvent.click(screen.getByTestId('ss-new-here'));
     await waitFor(() => expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Home'));
+  });
+
+  describe('a session made there', () => {
+    beforeEach(() => {
+      vi.mocked(api.createSessionWithCrew).mockImplementation(async (projectId: string) => item({ id: 'made', project_id: projectId }) as unknown as Session);
+    });
+    async function seedBesideNote() {
+      seed();
+      items = items.filter((s) => s.project_id !== 'p2');
+      desk('note_editor', 'p2');
+      await mount();
+      return get(canvasState);
+    }
+    const start = async () => {
+      await fireEvent.click(screen.getByTestId('ns-start-btn'));
+      await waitFor(() => expect(openSessionInChat).toHaveBeenCalled());
+    };
+    const choose = async (name: RegExp) => {
+      await fireEvent.click(screen.getByRole('combobox'));
+      await fireEvent.click(screen.getByRole('option', { name }));
+    };
+
+    it('#1255 from the row, the note stays on the Desk', async () => {
+      const before = await seedBesideNote();
+      await openPanel();
+      await fireEvent.click(await screen.findByTestId('ss-new-beside'));
+      await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+      await start();
+      expect(vi.mocked(api.createSessionWithCrew).mock.calls[0][0]).toBe('p2');
+      expect(get(canvasState)).toBe(before);
+    });
+
+    it('#1255 from the row, another project chosen in the window moves you there', async () => {
+      await seedBesideNote();
+      await openPanel();
+      await fireEvent.click(await screen.findByTestId('ss-new-beside'));
+      await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+      await choose(/Pane Marketing/);
+      await start();
+      await waitFor(() => expect(get(canvasState).view).toBe('kanban'));
+      expect(get(canvasState).context.projectId).toBe('p1');
+    });
+
+    it('#1255 from the band\'s button the same project moves you to its board, even after the row was used', async () => {
+      await seedBesideNote();
+      await openPanel();
+      await fireEvent.click(await screen.findByTestId('ss-new-beside'));
+      await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+      await fireEvent.keyDown(screen.getByTestId('ns-name'), { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('ns-sheet')).toBeNull());
+      await fireEvent.click(screen.getByTestId('ss-new-line'));
+      await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+      await choose(/Pane App/);
+      await start();
+      await waitFor(() => expect(get(canvasState).view).toBe('kanban'));
+      expect(get(canvasState).context.projectId).toBe('p2');
+    });
   });
 
   it('#1255 hidden sessions are past sessions, a job\'s is not, and a search shows no row', async () => {
