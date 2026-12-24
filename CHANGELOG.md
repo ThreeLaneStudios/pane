@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Messages now fade out cleanly under the chat header. (#1253)
+- Job sessions sit in one Jobs group in the session list, closed until you open it, with only your active jobs. (#1254)
+- A Home chat beside a project can now pick that project's sessions, or start one there if it has none. (#1255)
+
 ## [1.0.107] - 2026-12-24
 
 - A slow link no longer replaces what you clicked after it. (#1237)
