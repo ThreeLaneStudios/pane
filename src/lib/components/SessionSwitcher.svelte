@@ -618,7 +618,7 @@
     left: 0;
     right: 0;
     top: calc(100% + var(--chat-band-drop));
-    z-index: 1;
+    z-index: 2;
     margin: 0;
     padding: var(--due-row-pad-y) var(--chat-band-pad-x);
     border-radius: var(--radius-md);

@@ -1208,6 +1208,13 @@
     </div>
   {/if}
 
+  {#if showSessionSwitcher}
+    <!-- #1253: takes no room of its own. The messages pass under the fade as they scroll up to the band. -->
+    <div class="chat-fade-anchor">
+      <div class="chat-fade" data-testid="chat-fade" aria-hidden="true"></div>
+    </div>
+  {/if}
+
   <div class="messages-area" bind:this={messagesContainer} onscroll={handleScroll} use:keepReadingPlace>
     {#if messages.length === 0}
       <div class="empty-state">
@@ -1679,7 +1686,7 @@
     width: 100%;
     min-width: 0;
     height: 100%;
-    background: #0a0a0f;
+    background: var(--chat-ground);
     display: flex;
     overflow: hidden;
     flex-direction: column;
@@ -1706,10 +1713,27 @@
     color: #888888;
   }
 
+  .chat-fade-anchor {
+    position: relative;
+    flex: none;
+    height: 0;
+    z-index: 1;
+  }
+
+  .chat-fade {
+    position: absolute;
+    top: 0;
+    left: var(--desk-frame-gap);
+    right: var(--desk-frame-gap);
+    height: var(--chat-fade-h);
+    background: linear-gradient(var(--chat-ground), transparent);
+    pointer-events: none;
+  }
+
   .messages-area {
     flex: 1;
     overflow-y: auto;
-    padding: 16px var(--chat-pad-x);
+    padding: var(--chat-fade-h) var(--chat-pad-x) 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
