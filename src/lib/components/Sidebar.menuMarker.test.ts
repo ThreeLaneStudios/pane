@@ -5,6 +5,7 @@
  * Its icon is three lines when the menu is not pinned and a left chevron when
  * pinned open. The current page keeps the left bar, teal icon, and teal label;
  * the band behind the row goes (top rows, project rows, folder rows).
+ * #1244: project rows lose the bar; the caret marks the open one.
  *
  * jsdom has no layout and #3190 bans width and position assertions, so this
  * checks classes, attributes, and CSS text only.
@@ -115,7 +116,7 @@ describe('#809 - the current-page band is gone, the bar and teal stay', () => {
     }
   );
 
-  it.each(['.nav-item.active::before', '.project-item.active::before'])(
+  it.each(['.nav-item.active::before'])(
     '%s keeps the teal bar',
     (selector) => {
       const body = ruleBody(selector);
@@ -123,6 +124,11 @@ describe('#809 - the current-page band is gone, the bar and teal stay', () => {
       expect(body).toMatch(/background:\s*#00E4E4/);
     }
   );
+
+  // #1244 (Matt, Dec 24): a project row is marked by its caret, not the bar.
+  it('#1244 a project row draws no bar', () => {
+    expect(sidebarSource).not.toMatch(/\.project-item[^{,]*::before/);
+  });
 
   it('nav-item keeps the teal icon and teal label for the current page', () => {
     expect(ruleBody('.nav-item.active svg')).toMatch(/stroke:\s*#00E4E4/);

@@ -134,6 +134,15 @@
   --desk-bloom-glow-off: 0 0 0 rgba(0, 228, 228, 0);              /* the glow at the start and the end */
   --desk-bloom-glow-peak: 0 0 28px rgba(0, 228, 228, 0.5);        /* the glow at the bloom's peak */
   --accent-deep: #00C8C8;                         /* the filled accent button's hover */
+  /* #1244: the left menu's mark for the open project: a ring on its category's dot in the closed
+     menu, and a caret on its row in the open one. */
+  --menu-ring-gap: 2px;                           /* the menu's ground between the dot and the ring */
+  --menu-ring-width: 1.5px;
+  --menu-ring-color: var(--accent);
+  --menu-ring-gap-color: var(--bg);
+  --menu-caret-color: var(--accent);
+  --menu-caret-size: 8px;
+  --menu-caret-axis: 21px;                        /* the dots' and the page icons' centre line */
   /* #925 (spec home-views §42.11): the chat and the Desk side by side. One set of numbers, read by the
      one layout rule (src/lib/utils/chatLayout.ts) through getComputedStyle. The two minimums are the
      measured needs of the real boxes, and the real-engine test "#925 the minimum widths ..." in

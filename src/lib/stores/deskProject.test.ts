@@ -3,7 +3,7 @@
  * project is on the Desk", used by Cmd+N and by DeskNote.
  */
 import { describe, it, expect } from 'vitest';
-import { deskProjectId } from './deskProject';
+import { deskProjectId, namedProjectId } from './deskProject';
 import type { CanvasState } from './canvas';
 
 const state = (view: string, projectId?: string): CanvasState =>
@@ -30,6 +30,25 @@ describe('deskProjectId', () => {
     '%s names no project',
     (view) => {
       expect(deskProjectId(state(view, 'ctx-a'), note('note-b'))).toBeUndefined();
+    },
+  );
+});
+
+describe('#1244 namedProjectId: the one project the band and the left menu name', () => {
+  it('settings names the context\'s project, not a stale open note\'s', () => {
+    expect(namedProjectId(state('project_config', 'ctx-a'), note('note-b'))).toBe('ctx-a');
+  });
+  it('the settings page of a project not made yet names none', () => {
+    expect(namedProjectId(state('project_config'), null)).toBeUndefined();
+  });
+  it('a note names its own project, and the board the context\'s', () => {
+    expect(namedProjectId(state('note_editor', 'ctx-a'), note('note-b'))).toBe('note-b');
+    expect(namedProjectId(state('kanban', 'ctx-a'), note('note-b'))).toBe('ctx-a');
+  });
+  it.each(['project_list', 'all_tasks', 'trash', 'home', 'jobs', 'settings', 'search_results', 'due_today'])(
+    '%s names no project',
+    (view) => {
+      expect(namedProjectId(state(view, 'ctx-a'), note('note-b'))).toBeUndefined();
     },
   );
 });

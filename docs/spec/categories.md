@@ -115,12 +115,12 @@ Grouping activates when at least one favorited project has a category assigned.
 - Per-category collapse state stored in localStorage: key = `sidebar-cat-collapsed:{category}`.
 - Uncategorized group key: `sidebar-cat-collapsed:` (empty string).
 - Collapsed groups show header only; projects hidden.
+- **The category that lists the open project is always shown open (#1244).** A stored fold is kept, not rewritten: opening or leaving a project writes no key, and the group folds again once the project is left. While it is held open a press on its header does nothing and writes nothing (`aria-expanded="true"`, `aria-disabled="true"`, default cursor).
 
 ### 4.4 Project rows in grouped mode
 
 - `margin-left: 6px` indent relative to flat-list rows (`ps-cat__projects`).
-- Category dot always visible in grouped context (opacity 1).
-- Dot color = category color; `var(--fg-4)` for uncategorized rows.
+- **Only the open project's row is marked (#1244):** a small caret in `--menu-caret-color` on the dots' axis, left of the name, and `aria-current="page"` on its name. There is no bar at the edge, and no name moves. The open project is the one the Desk's band names (`namedProjectId`, `src/lib/stores/deskProject.ts`): a board's, a note's own, or the settings page's. Home and the other pages have none, and a project that is not a favourite is not listed, so nothing is marked. The flat list (§4.5) draws the same caret.
 
 ### 4.5 Flat fallback
 
@@ -136,8 +136,9 @@ When the menu is closed (`.sidebar` without `.expanded`) and grouping is active,
 - Dot order: named groups (alpha), then uncategorized.
 - Dot: 9×9px circle; color = category color (uncategorized → grey/`var(--fg-4)`).
 - Container button: 38×30px, border-radius 8px.
-- Under each dot, one small arrow per project in that group, in the category color, unless the group is folded.
-- Pressing any dot or arrow opens the menu (`openMenuFromKeyboard()`, which sets `$sidebarMenuOpen`) and puts the focus on its first project. It does not open that project, and it does not write `$sidebarCollapsed`.
+- Dots only (#1244): no project has a button or a mark in the closed menu, so the buttons sit one after another.
+- The dot of the category that lists the open project (§4.4), Uncategorized included, has a ring: a gap in the menu's ground, then an accent ring (`--menu-ring-*` in `src/app.css`), and its button has `aria-current="true"`. With no open project, an open project that is not a favourite, or no favourites, there is no ring.
+- Pressing any dot opens the menu (`openMenuFromKeyboard()`, which sets `$sidebarMenuOpen`) and puts the focus on its first project. It does not open that project, and it does not write `$sidebarCollapsed`.
 - When the menu is open, the project list shows in place of the rail. The two never show together.
 - A rail longer than the window scrolls.
 

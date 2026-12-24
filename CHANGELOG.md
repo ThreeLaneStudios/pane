@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The closed left menu shows only your categories, close together, with a ring on the one you are in. (#1244)
+- In the open menu a small arrow marks the open project, and its category always shows open. (#1244)
 - Messages now fade out cleanly under the chat header. (#1253)
 - Job sessions sit in one Jobs group in the session list, closed until you open it, with only your active jobs. (#1254)
 - A Home chat beside a project can now pick that project's sessions, or start one there if it has none, and what is on screen stays. (#1255)
