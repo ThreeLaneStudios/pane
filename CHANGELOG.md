@@ -10,6 +10,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - The closed left menu shows only your categories, close together, with a ring on the one you are in. (#1244)
 - In the open menu a small arrow marks the open project, and its category always shows open. (#1244)
+- A board column no longer keeps its teal outline after you drag a card, and dragging a file or text over the board no longer outlines a column. (#1256)
 
 ## [1.0.107] - 2026-12-24
 
