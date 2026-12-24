@@ -38,6 +38,10 @@ import { setupHomeView } from './home-fixtures';
  * the closed rail's own dots and arrows with themselves at three widths, which
  * is the ruling itself ("the rail looks the same at every width").
  *
+ * Note, Dec 24, 2026 (#1244, Kitteh's scope for the left menu): the "#1244" tests after the "#1225"
+ * ones measure the sidebar too: the closed rail's dots and ring, and the open list's caret. They are
+ * the maintainer's rulings, and jsdom cannot see any of them.
+ *
  * WebKit specifically, not Chromium — Tauri on macOS is WKWebView,
  * same reasoning as this directory's other WebKit-only specs.
  *
@@ -7034,12 +7038,12 @@ test.describe('#1217 a job bell', () => {
 });
 
 /**
- * #1225 (Part of #799): the closed left menu is one rail at every width: a dot for each group and an
- * arrow for each project. See the note at the top of this file on why these sidebar tests measure.
+ * #1225 (Part of #799): the closed left menu is one rail at every width: a dot for each group (the
+ * arrow for each project left with #1244). See the note at the top of this file on why these sidebar tests measure.
  */
 const RAIL_WIDTHS_1225 = [800, 1000, 1400];
 
-/** The rail's showing dots and arrows, in order, with their boxes; and whether the project list shows. */
+/** The rail's showing dots (and any arrow, so one would be seen), in order, with their boxes; and whether the project list shows. */
 const readRail1225 = (page: Pg) => page.evaluate(() => {
   const box = (el: Element) => { const b = el.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map((n) => Math.round(n * 10) / 10); };
   return {
@@ -7049,7 +7053,7 @@ const readRail1225 = (page: Pg) => page.evaluate(() => {
   };
 });
 
-test('#1225 the closed rail has the same dots and arrows, in the same places, at 800, 1000, and 1400', async ({ page }) => {
+test('#1225 the closed rail has the same dots, in the same places, at 800, 1000, and 1400', async ({ page }) => {
   await page.setViewportSize({ width: RAIL_WIDTHS_1225[0], height: 900 });
   await setupHomeView(page, { projects: MOCK_PROJECTS });
   await page.mouse.move(700, 850);
@@ -7062,34 +7066,37 @@ test('#1225 the closed rail has the same dots and arrows, in the same places, at
     console.log(`#1225 rail at ${width}: ${JSON.stringify(seen[width])}`);
   }
   for (const width of RAIL_WIDTHS_1225) {
-    expect(seen[width].marks.map((m) => `${m.kind} ${m.name}`), `at ${width}`).toEqual(['dot Personal', 'arrow Personal Journal', 'dot Work', 'arrow Website Redesign']);
+    expect(seen[width].marks.map((m) => `${m.kind} ${m.name}`), `at ${width}`).toEqual(['dot Personal', 'dot Work']);
     expect(seen[width], `the rail at ${width} is the rail at ${RAIL_WIDTHS_1225[0]}`).toEqual(seen[RAIL_WIDTHS_1225[0]]);
     expect(seen[width].listShows, `the project list is not under it at ${width}`).toBe(false);
   }
 });
 
 for (const width of RAIL_WIDTHS_1225) {
-  test(`#1225 from the keyboard a rail arrow opens the menu on its first project, and Escape goes back to the arrow (${width}px)`, async ({ page }) => {
+  test(`#1225 from the keyboard a rail dot opens the menu on its first project, and Escape goes back to the dot (${width}px)`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await setupHomeView(page, { projects: MOCK_PROJECTS });
     await page.mouse.move(700, 850);
-    const arrow = page.locator('.ps-rail button[aria-label="Website Redesign"]');
-    await arrow.focus();
-    await expect(arrow).toBeFocused();
+    const dot = page.locator('.ps-rail button[aria-label="Work"]');
+    await dot.focus();
+    await expect(dot).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(page.locator('.projects-section .project-name-link').first()).toBeFocused();
     await expect(page.locator('.ps-rail'), 'the rail gives way to the list').toBeHidden();
     await page.keyboard.press('Escape');
     await expect(page.locator('.projects-section')).toBeHidden();
-    await expect(arrow).toBeFocused();
+    await expect(dot).toBeFocused();
   });
 
   test(`#1225 a long rail scrolls, and Notifications and Settings stay in the window (${width}px)`, async ({ page }) => {
-    const many = Array.from({ length: 40 }, (_, i) => ({ ...MOCK_PROJECTS[0], id: `proj_${i}`, name: `Project ${String(i).padStart(2, '0')}` }));
+    // #1244: one button per category and none per project, so a long rail takes many categories.
+    const many = Array.from({ length: 40 }, (_, i) => ({ ...MOCK_PROJECTS[0], id: `proj_${i}`, name: `Project ${String(i).padStart(2, '0')}`, category: `Category ${String(i).padStart(2, '0')}` }));
     await page.setViewportSize({ width, height: 700 });
     await setupHomeView(page, { projects: many });
     await page.mouse.move(700, 650);
-    await expect(page.locator('.ps-rail button')).toHaveCount(41);
+    await expect(page.locator('.ps-rail button')).toHaveCount(40);
+    const over = await page.locator('.ps-rail').evaluate((el) => el.scrollHeight - el.clientHeight);
+    expect(over, 'the rail is longer than its room').toBeGreaterThan(100);
     for (const title of ['Notifications', 'Settings']) {
       const b = (await page.locator(`.nav-item[title="${title}"]`).boundingBox())!;
       expect(b.y + b.height, `${title} is in the window: ${JSON.stringify(b)}`).toBeLessThanOrEqual(700);
@@ -7099,9 +7106,91 @@ for (const width of RAIL_WIDTHS_1225) {
     const b = (await last.boundingBox())!;
     const dock = (await page.locator('.player-dock').boundingBox())!;
     expect(b.height, 'a rail button keeps its height').toBeCloseTo(30, 0);
-    expect(b.y + b.height, `the last arrow can be reached: ${JSON.stringify(b)}, dock ${JSON.stringify(dock)}`).toBeLessThanOrEqual(dock.y + EPS925);
+    expect(b.y + b.height, `the last dot can be reached: ${JSON.stringify(b)}, dock ${JSON.stringify(dock)}`).toBeLessThanOrEqual(dock.y + EPS925);
   });
 }
+
+/**
+ * #1244 (Part of #799): the closed left menu is the category dots alone, packed together, with a ring
+ * on the open project's category; in the open menu only the open project has a caret, and no teal bar.
+ */
+const RING_AT_1244 = 1400;
+
+/** Open a project by its name in the left menu, then move away so the menu closes. */
+async function openProject1244(page: Pg, name: string) {
+  await page.hover('.sidebar');
+  await page.locator('.sidebar .project-name-link', { hasText: name }).click();
+  await page.mouse.move(700, 850);
+  await expect(page.locator('.sidebar')).not.toHaveClass(/expanded/);
+}
+
+test('#1244 the closed rail\'s dots are one button apart, with nothing between them', async ({ page }) => {
+  await page.setViewportSize({ width: RING_AT_1244, height: 900 });
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await page.mouse.move(700, 850);
+  await expect(page.locator('.ps-rail .ps-rail__dot')).toHaveCount(2);
+  const b = await page.locator('.ps-rail .ps-rail__dot').evaluateAll((els) => els.map((el) => {
+    const r = el.closest('button')!.getBoundingClientRect();
+    const d = el.getBoundingClientRect();
+    return { top: r.top, bottom: r.bottom, dot: d.top + d.height / 2 };
+  }));
+  expect(b[1].dot - b[0].dot, JSON.stringify(b)).toBeCloseTo(30, 1);
+  expect(b[1].top, 'no gap between the buttons').toBeCloseTo(b[0].bottom, 1);
+});
+
+test('#1244 the dot of the open project\'s category has a ring from the tokens, and the other has none', async ({ page }) => {
+  await page.setViewportSize({ width: RING_AT_1244, height: 900 });
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await openProject1244(page, 'Website Redesign');
+  const shadow = (label: string) => page.locator(`.ps-rail button[aria-label="${label}"] .ps-rail__dot`)
+    .evaluate((el) => getComputedStyle(el).boxShadow);
+  const expected = await page.evaluate(() => {
+    const el = document.body.appendChild(document.createElement('div'));
+    el.style.boxShadow = '0 0 0 var(--menu-ring-gap) var(--menu-ring-gap-color), 0 0 0 calc(var(--menu-ring-gap) + var(--menu-ring-width)) var(--menu-ring-color)';
+    const value = getComputedStyle(el).boxShadow;
+    el.remove();
+    return value;
+  });
+  expect(expected, 'the tokens resolve').not.toBe('none');
+  expect(await shadow('Work')).toBe(expected);
+  expect(await shadow('Personal')).toBe('none');
+  await expect(page.locator('.ps-rail button[aria-current="true"]')).toHaveAttribute('aria-label', 'Work');
+});
+
+test('#1244 the open row has a caret on the dots\' axis, left of its name, and no bar; its held-open header takes no press', async ({ page }) => {
+  await page.setViewportSize({ width: RING_AT_1244, height: 900 });
+  await setupHomeView(page, { projects: MOCK_PROJECTS });
+  await openProject1244(page, 'Website Redesign');
+  await page.hover('.sidebar');
+  await expect(page.locator('.project-caret')).toHaveCount(1);
+  const m = await page.evaluate(() => {
+    const box = (el: Element) => el.getBoundingClientRect();
+    const mid = (el: Element) => box(el).left + box(el).width / 2;
+    const row = document.querySelector('.project-caret')!.closest('.project-item')!;
+    const caret = box(document.querySelector('.project-caret')!);
+    const r = box(row);
+    return {
+      inside: caret.left >= r.left && caret.right <= r.right && caret.top >= r.top && caret.bottom <= r.bottom,
+      room: box(row.querySelector('.project-label')!).left - caret.right,
+      caretMid: caret.left + caret.width / 2,
+      dotMid: mid(document.querySelector('.ps-cat__dot')!),
+      iconMid: mid(document.querySelector('.nav-item[title="Home"] svg')!),
+      bar: getComputedStyle(row, '::before').content,
+      name: row.querySelector('.project-label')!.textContent!.trim(),
+    };
+  });
+  const note = JSON.stringify(m);
+  expect(m.name, note).toBe('Website Redesign');
+  expect(m.inside, note).toBe(true);
+  // Set by the row's padding, not by any text's width: about 10px.
+  expect(m.room, note).toBeGreaterThanOrEqual(9.5);
+  expect(m.caretMid, note).toBeCloseTo(m.dotMid, 0);
+  expect(m.caretMid, note).toBeCloseTo(m.iconMid, 0);
+  expect(m.bar, note).toBe('none');
+  const held = page.locator('.ps-cat[aria-label="Work"]');
+  await expect(held).toHaveAttribute('aria-disabled', 'true');
+  expect(await held.evaluate((el) => getComputedStyle(el).cursor)).toBe('default');
+});
 
 /**
  * #1215, #1223, #1224 (part of #799): the frame around the chat. Real engine, both sides where the side
