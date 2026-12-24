@@ -4,6 +4,7 @@
   import type { NoteMeta, Project, TaskStatus, TaskPriority } from '$lib/types';
   import * as api from '$lib/api';
   import * as noteService from '$lib/services/noteService';
+  import { claimDesk } from '$lib/services/deskClaim';
   import { activeNote } from '$lib/stores/app';
   import { get } from 'svelte/store';
   import Editor from './Editor.svelte';
@@ -291,6 +292,7 @@
   }
 
   async function handleCardClick(note: NoteMeta) {
+    const isNewest = claimDesk(); // #1237
     selectedNote = note;
     showEditor = true;
     // Load note content WITHOUT triggering canvas navigation
@@ -306,6 +308,7 @@
       } catch (e2) {
         console.warn('[AllTasksView] getNoteTaskFields failed, using stale meta:', e2);
       }
+      if (!isNewest()) return;
       logAnSet('AllTasksView.handleNoteOpen', noteContent);
       $activeNote = noteContent;
     } catch (e) {
@@ -316,6 +319,7 @@
   // handleCloseEditor's body stays UNTOUCHED (audit §5.1 blast radius — must keep writing
   // only $activeNote = null so CanvasRenderer's #2385 reload-guard reasoning still holds).
   function handleCloseEditor() {
+    claimDesk(); // #1237: a card or link still loading must not reopen it
     showEditor = false;
     selectedNote = null;
     logAnSet('AllTasksView.handleCloseEditor', null);

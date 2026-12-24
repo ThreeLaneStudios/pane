@@ -19,6 +19,7 @@
  * the inert-on-miss contract.
  */
 
+import { claimDesk } from '$lib/services/deskClaim';
 import type { NoteMeta } from '$lib/types';
 
 export interface WikiLinkNavOptions {
@@ -64,6 +65,8 @@ export async function navigateWikiLink(
 ): Promise<void> {
   const { searchFn, selectNoteFn, getNoteRawFn } = opts;
 
+  // #1237: the click is the claim, not the answer to the search.
+  const isNewest = claimDesk();
   const results = await searchFn(title);
   let exactMatch = results.find((note) => note.title === title);
 
@@ -100,6 +103,10 @@ export async function navigateWikiLink(
   // selectNoteFn's own canvasState.update() call as a context override, so
   // there is exactly ONE canvasState write for this whole click — view AND
   // context land together, atomically, with no race.
+  if (!isNewest()) {
+    console.log('[navigateWikiLink] Overtaken while looking up:', exactMatch.id);
+    return;
+  }
   await selectNoteFn(exactMatch, {
     projectId: exactMatch.project_id || undefined,
     folderId: exactMatch.folder_id || undefined,

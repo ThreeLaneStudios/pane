@@ -18,6 +18,7 @@ import { showDeskNotice } from '$lib/stores/deskNotice';
 import { whenEditorSaved } from '$lib/stores/editorSave';
 import { navigateTo, type NavigateDestination, type NavigateOptions } from '$lib/services/navigation';
 import { goToJobSessionBackTarget, shouldShowJobSessionBackButton } from '$lib/services/jobSessionBack';
+import { claimDesk } from '$lib/services/deskClaim';
 import { cancelPendingSelection } from '$lib/services/noteService';
 import { moveUnderWay } from '$lib/services/openPlace';
 import { projectGone } from '$lib/services/openSession';
@@ -164,17 +165,15 @@ export function startDeskHistory(): () => void {
 
 // ── Going back ───────────────────────────────────────────────────────────────
 
-let presses = 0;
-
 /** Back. The latest press, or a click made while it checks, wins. */
 export async function goBackOnDesk(): Promise<void> {
-  const press = ++presses;
+  const isNewest = claimDesk();
   const before = moves;
   for (let step = get(steps).at(-1); step; step = get(steps).at(-1)) {
     const now = await check(step);
     // A note opens on what was saved, so a save still going on is waited for.
     if (step.noteId) await whenEditorSaved();
-    if (press !== presses || before !== moves) {
+    if (!isNewest() || before !== moves) {
       console.log('[DESK-BACK] Overtaken while checking:', step.key);
       return;
     }
