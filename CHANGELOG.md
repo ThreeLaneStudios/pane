@@ -36,6 +36,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A job that tried to use a tool labelled Deletes now says "Blocked", with a link to the tool's label in Settings. You can change the job, run it again, or dismiss it. (#1219)
 - The "Background jobs may act here" switch now says that background jobs can never use tools labelled Deletes. (#1219)
 - internal: `run_job_now` refuses helper and wake-up jobs. (#1204)
+- A reply that finishes after you leave its session is now used for memory. (#1238)
+- Removed the approval window for changes to Soul and Rules system docs, and a delete confirmation window that never appeared. (#1238)
 
 ## [1.0.106] - 2026-12-22
 

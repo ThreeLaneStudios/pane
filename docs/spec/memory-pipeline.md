@@ -151,6 +151,8 @@ System notes (`is_system = 1` or `note_type` set) MUST have their `file_path` po
 
 After each AI response, the backend runs an asynchronous extraction pass:
 
+**Every finished reply is queued, on screen or not (BUILT, #1238).** The frontend queues the pass when the reply ends, under the session the message was sent in and the message IDs saved for it, also when the user has moved to another session or to Settings (`src/lib/services/replyEnd.ts`). The trigger rule below is unchanged. A reply that ends in an error is not queued. A reply still being written when Pane quits is lost, and so is its pass.
+
 1. Check the trigger. Extraction runs if **either**:
    - The user message is ≥ 5 words, OR
    - The AI used a structural tool in its response (`create_note`, `create_folder`, `create_project`, `edit_note`, `set_status`, `move_note`, `delete_note`, `delete_folder`).
@@ -595,6 +597,8 @@ The AI has specific tools for memory operations. All AI-facing tools are intenti
 | `edit_note` | Replace full note content | **Blocked on system notes** (note_type set). Content loss guard rejects >50% reduction on any note. |
 | `create_note` | Create new notes | No restriction |
 | `search_notes` | Find notes by **content** (full-text over `notes_fts`), returning note IDs + content snippets — see §5.7.3 | No restriction |
+
+**No system doc has an approval step (BUILT, #1238; Matt, Dec 23).** An `edit_note` on a Soul or Rules row is applied like one on Identity, User, or Tools: the content-loss guard applies (it is off during onboarding), and the old text is kept as an `ai_edit` version. Versions once saved as `pending_ai_edit` stay in history and are never applied. A Pane agent's own `SOUL.md` and `AGENTS.md` are files with no row, so `edit_note` does not reach them (#1247). The wording below is brought in line with the code in #1247.
 
 **System notes** (Memory, Soul, Rules, Identity, User, Tools) are **append-only** via AI tools. The AI cannot rewrite them through `edit_note`. Memory notes and daily logs are further restricted: `append_to_note` is also blocked on them. Only the memory pipeline (§5.5) can write to these files.
 

@@ -3195,7 +3195,7 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
     // Resolve note_id (title → UUID)
     let note_id = resolve_note_id(&conn, note_id_raw)?;
 
-    // Phase 3: Check if this is a protected note type (soul/rules)
+    // A set note_type marks a system doc, Soul and Rules included (#1238).
     let note_type: Option<String> = conn
         .query_row(
             "SELECT note_type FROM notes WHERE id = ?1",
@@ -3205,31 +3205,12 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
         .ok()
         .flatten();
 
-    let is_protected = matches!(note_type.as_deref(), Some("soul") | Some("rules"));
-
-    // Check if onboarding is in progress — skip protection during onboarding
+    // Check if onboarding is in progress — the content-loss guard is off during it
     let onboarding_active = {
         let val = crate::database::get_ai_setting(&conn, "onboarding_completed")
             .unwrap_or_else(|| "false".to_string());
         val != "true"
     };
-
-    // If protected and content is being changed, save as pending and emit event
-    if is_protected && !onboarding_active {
-        if let Some(content) = params["content"].as_str() {
-            // Save proposed edit as pending version
-            if let Err(e) =
-                crate::versions::save_version(&conn, &note_id, content, "pending_ai_edit")
-            {
-                eprintln!(
-                    "[MEMORY-ERROR] Failed to save pending_ai_edit version for note {}: {}",
-                    note_id, e
-                );
-            }
-            let nt = note_type.as_deref().unwrap_or("unknown");
-            return Ok(format!("PROTECTED_EDIT:{}:{}:The AI wants to edit your {} note. Please review and approve in the app.", note_id, nt, nt));
-        }
-    }
 
     // Content-loss guard for ALL system notes (any note with note_type set)
     // Prevents AI from accidentally rewriting/summarizing system notes
@@ -18771,7 +18752,7 @@ mod workshop_sentinel_scope_tests {
              );",
         )
         .unwrap();
-        // onboarding_completed = true so the protected/system-note guards in
+        // onboarding_completed = true so the system-note guard in
         // execute_edit_note (which are gated on onboarding being finished)
         // behave like a normal post-onboarding session for these tests.
         conn.execute(
@@ -18934,8 +18915,8 @@ mod workshop_sentinel_scope_tests {
     }
 
     /// Create-agent context: onboarding_completed=true, workshop note has no
-    /// note_type → is_protected=false → edit goes through direct write path,
-    /// not pending-approval diversion. Proves AgentCreateOverlay mid-workshop
+    /// note_type → edit goes through the direct write path, with nothing left
+    /// waiting for approval. Proves AgentCreateOverlay mid-workshop
     /// edits work when the main onboarding is already finished.
     #[test]
     fn test_execute_edit_note_create_agent_context_no_approval_diversion() {
@@ -18980,6 +18961,73 @@ mod workshop_sentinel_scope_tests {
             .unwrap();
         assert_eq!(pending_count, 0,
             "no pending_ai_edit version should exist — edit must be direct, not approval-gated");
+    }
+
+    /// A Soul or Rules doc row, DB-only, with `body` as its text.
+    fn tagged_doc(conn: &rusqlite::Connection, id: &str, note_type: &str, body: &str) {
+        conn.execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, note_type, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, '', 'cabinet', ?2, datetime('now'))",
+            rusqlite::params![id, note_type, body, WORKSHOP_SCOPE_ID],
+        )
+        .unwrap();
+    }
+
+    fn body_and_versions(db: &DbState, id: &str) -> (String, Vec<(String, String)>) {
+        let conn = db.0.lock().unwrap();
+        let body = conn
+            .query_row("SELECT body FROM notes WHERE id = ?1", [id], |row| row.get(0))
+            .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT source, content FROM note_versions WHERE note_id = ?1")
+            .unwrap();
+        let versions = stmt
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        (body, versions)
+    }
+
+    /// #1238: Soul and Rules docs are edited like every other system doc. No approval step.
+    #[test]
+    fn test_1238_soul_and_rules_edit_directly() {
+        for note_type in ["soul", "rules"] {
+            let conn = setup_db();
+            tagged_doc(&conn, "doc-1", note_type, "the old text");
+            let db = DbState::new(conn);
+            let params = serde_json::json!({ "note_id": "doc-1", "content": "the new text" });
+
+            let result = execute_edit_note(&params, &db).expect("edit_note must succeed");
+
+            assert_eq!(result, "Note updated successfully.", "{note_type}");
+            let (body, versions) = body_and_versions(&db, "doc-1");
+            assert_eq!(body, "the new text", "{note_type}");
+            assert_eq!(
+                versions,
+                vec![("ai_edit".to_string(), "the old text".to_string())],
+                "{note_type}: the old text is kept, and nothing waits for approval"
+            );
+        }
+    }
+
+    /// #1238: with the approval branch gone, the content-loss guard covers Soul and Rules too.
+    #[test]
+    fn test_1238_soul_edit_removing_over_half_is_rejected() {
+        for note_type in ["soul", "rules"] {
+            let conn = setup_db();
+            let old = "a line worth keeping. ".repeat(10);
+            tagged_doc(&conn, "doc-1", note_type, &old);
+            let db = DbState::new(conn);
+            let params = serde_json::json!({ "note_id": "doc-1", "content": "short" });
+
+            let result = execute_edit_note(&params, &db).expect("a rejection is a tool result");
+
+            assert!(result.starts_with("Edit rejected:"), "{note_type}: got {result}");
+            let (body, versions) = body_and_versions(&db, "doc-1");
+            assert_eq!(body, old, "{note_type}: nothing was written");
+            assert!(versions.is_empty(), "{note_type}: got {versions:?}");
+        }
     }
 
     /// Test 2 (required by #2302): a sentinel-scope note (file_path = "")

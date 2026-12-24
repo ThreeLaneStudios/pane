@@ -25,6 +25,7 @@
   import { navigateTo } from '$lib/services/navigation';
   import { moveUnderWay, openedByAgent, openPlace, placeError } from '$lib/services/openPlace';
   import { rememberOpenSession, isJobSessionOrigin } from '$lib/services/openSession';
+  import { runReplyEnd } from '$lib/services/replyEnd';
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
@@ -123,6 +124,8 @@
     projectName: string;
     deskProjectId: string | null;
     content: string;
+    /** The id the message was saved under; the memory step reads it when the reply ends. */
+    userMessageId?: string;
     view: string;
     desk: { noteId?: string; noteTitle?: string; taskId?: string; searchQuery?: string; folderName?: string };
   }
@@ -717,32 +720,6 @@
   let pendingSynthesis = $state<{ noteId: string; oldContent: string; newContent: string; oldLength: number; newLength: number } | null>(null);
   let showSynthesisReview = $state(false);
 
-  // Phase 3: Protected edit review state
-  let pendingProtectedEdit = $state<{ noteId: string; noteType: string; proposedContent: string } | null>(null);
-  let showProtectedEditReview = $state(false);
-
-  // Phase 4: Delete confirmation state
-  let pendingDelete = $state<{ noteId: string; noteTitle: string } | null>(null);
-  let showDeleteConfirm = $state(false);
-
-  async function extractAndSaveMemory(threadId: string, assistantMessageId?: string, userMessageId?: string) {
-    try {
-      const status: any = await invoke('ai_status');
-      if (!status.configured) return;
-
-      // Queue extraction job for background worker (§27.7 — async extraction pipeline)
-      await invoke('ai_enqueue_extraction', {
-        threadId,
-        messageId: assistantMessageId || '',
-        userMessageId: userMessageId || null,
-      });
-
-      // No toast here — user doesn't wait for extraction to complete
-    } catch (e) {
-      console.error('[MEMORY] Failed to enqueue extraction (non-blocking):', e);
-    }
-  }
-
   onMount(() => {
     // Memory settings initialization (if needed)
   });
@@ -781,8 +758,8 @@
 
     // Re-register callbacks so stream updates go to THIS component
     // #1215: the message it answers is the session's last user row. The memory rule counts its words when the reply ends.
-    const asked = allMessages.filter((m) => m.thread_id === threadId && m.role === 'user').at(-1)?.content ?? '';
-    const newCallbacks = createStreamCallbacks({ ...turnFor(threadId, asked), deskProjectId: null }, placeholderId);
+    const asked = allMessages.filter((m) => m.thread_id === threadId && m.role === 'user').at(-1);
+    const newCallbacks = createStreamCallbacks({ ...turnFor(threadId, asked?.content ?? ''), userMessageId: asked?.id, deskProjectId: null }, placeholderId);
     streamManager.reattachCallbacks(threadId, newCallbacks);
   }
 
@@ -963,7 +940,7 @@
 
         // 2. If display text is empty, try tool results
         if (!displayText.trim()) {
-          const mutationPrefixes = ['CONFIRM_DELETE', 'PROTECTED_EDIT', 'REFUSED', 'Note updated',
+          const mutationPrefixes = ['REFUSED', 'Note updated',
             'Created ', 'Deleted ', 'Status set', 'Priority set', 'Starred', 'Unstarred',
             '# Memory', 'Learned from', 'No memory stored', 'No memory found', '[INTERNAL]'];
           const toolText = toolResults
@@ -978,7 +955,6 @@
         if (!displayText.trim() && toolResults?.length) {
           const displayResults = toolResults
             .map((r: string) => r.replace(/^[\u2705\u274C]\s*/, ''))
-            .filter((r: string) => !r.includes('CONFIRM_DELETE') && !r.includes('PROTECTED_EDIT'))
             .join('. ');
           if (displayResults) displayText = displayResults;
         }
@@ -1005,7 +981,7 @@
               const { content } = lastUserMsg;
               // The Desk as it is now while the session is still open, else as it was at the send.
               const again = threadIdForStream === $activeChatThreadId ? turnFor(threadIdForStream, content) : { ...turn, content };
-              await handleSendMessage(content, lastUserMsg.attachment_ids, again);
+              await handleSendMessage(content, lastUserMsg.attachment_ids, { ...again, userMessageId: lastUserMsg.id });
             }
             return; // Don't continue with the rest of onDone
           } else {
@@ -1108,87 +1084,12 @@
           console.log('[CHAT-NAV] Ignoring navigate - user navigated away (current:', $activeChatThreadId, 'captured:', navCtx?.threadId, ')');
         }
         
-        // Memory extraction and other UI updates only if still on same thread
-        if ($activeChatThreadId === threadIdForStream) {
-
-          // Handle memory extraction
-          const memEnabled = localStorage.getItem('pane_memory_enabled') !== 'false';
-          if (memEnabled) {
-            const compactionMarkers = [
-              '## Conversation Summary', 'Conversation Summary', '### Key Decisions',
-              '### Current Status', '### Content Added', '**Folders created:**',
-              '**Notes created:**', '### Action Items', 'Previous conversation summary:',
-              '[COMPACTION]', '## Session Summary', '**Summary of Conversation**'
-            ];
-            const countMarkers = (text: string) => compactionMarkers.filter(m => text.includes(m)).length;
-            const isCompactionSummary = countMarkers(turn.content) >= 2 || countMarkers(displayText) >= 2;
-            const wordCount = turn.content.split(/\s+/).filter(Boolean).length;
-
-            if (isCompactionSummary) {
-              console.log('[MEMORY] Skipped extraction: compaction summary message detected');
-            } else {
-              const structuralTools = ['create_note', 'create_folder', 'create_project', 'edit_note', 'set_status', 'move_note', 'delete_note', 'delete_folder'];
-              const aiUsedStructuralTool = toolCalls.some((tc: any) => structuralTools.includes(tc.name));
-              const userMessageLongEnough = turn.content && wordCount >= 5;
-              const shouldExtract = aiUsedStructuralTool || userMessageLongEnough;
-
-              if (!shouldExtract) {
-                console.log(`[MEMORY] Skipped extraction: no structural tools and message too short (${wordCount} words)`);
-              } else {
-                if (aiUsedStructuralTool) {
-                  console.log(`[MEMORY] Triggering extraction: AI used structural tool(s): ${toolCalls.filter((tc: any) => structuralTools.includes(tc.name)).map((tc: any) => tc.name).join(', ')}`);
-                } else {
-                  console.log(`[MEMORY] Triggering extraction for: "${turn.content.slice(0, 50)}" word count: ${wordCount}`);
-                }
-                try {
-                  const lastUserMsg = allMessages.filter(m => m.thread_id === threadIdForStream).at(-2);
-                  const lastUserMessageId = lastUserMsg?.id || undefined;
-                  await extractAndSaveMemory(threadIdForStream, msgId, lastUserMessageId);
-                } catch (e) {
-                  console.error('[MEMORY] Extraction failed (non-blocking):', e);
-                }
-              }
-            }
-          }
-
-          // Handle star/unstar and protected edit / delete confirm from tool results
-          if (toolResults?.length) {
-            for (const r of toolResults) {
-              // Phase 3: Handle protected edit requests
-              if (typeof r === 'string' && r.includes('PROTECTED_EDIT:')) {
-                const peIdx = r.indexOf('PROTECTED_EDIT:');
-                const parts = r.substring(peIdx).split(':');
-                const peNoteId = parts[1];
-                const peNoteType = parts[2];
-                try {
-                  const versions: any[] = await invoke('get_note_versions', { noteId: peNoteId });
-                  const pending = versions.find((v: any) => v.source === 'pending_ai_edit');
-                  if (pending) {
-                    const fullVersion: any = await invoke('get_note_version', { versionId: pending.id });
-                    pendingProtectedEdit = { noteId: peNoteId, noteType: peNoteType, proposedContent: fullVersion.content };
-                    showProtectedEditReview = true;
-                  }
-                } catch (e) { console.error('[PROTECTED] Failed to load pending edit:', e); }
-              }
-              // Phase 4: Handle delete confirmation requests
-              if (typeof r === 'string' && r.includes('CONFIRM_DELETE:')) {
-                const cdIdx = r.indexOf('CONFIRM_DELETE:');
-                const parts = r.substring(cdIdx).split(':');
-                const delNoteId = parts[1];
-                const delTitle = parts[2];
-                pendingDelete = { noteId: delNoteId, noteTitle: delTitle };
-                showDeleteConfirm = true;
-              }
-              if (typeof r === 'string' && (r.includes('Starred') || r.includes('Unstarred'))) {
-                // is_favorite is now DB-backed; execute_star_project updated the DB.
-                // Refresh the $projects store so sidebar re-derives pinnedProjects.
-                try {
-                  $projects = await api.listProjects();
-                } catch {}
-              }
-            }
-          }
-        }
+        // #1238: these belong to the reply, on screen or not.
+        await runReplyEnd({
+          threadId: threadIdForStream, asked: turn.content, reply: displayText,
+          assistantMessageId: msgId, userMessageId: turn.userMessageId,
+          toolCalls, toolResults: toolResults ?? [],
+        });
 
         // 7. Clean up streaming state
         // §22C.12.4 — success: return to Idle
@@ -1471,6 +1372,7 @@
         try {
           const savedUserMsgId = await api.sendChatMessage(threadId, turn.projectId || 'workspace', content, undefined, attachmentIds, deskProjectId);
           // Update local message with actual DB ID (fixes #618 — extraction needs real ID)
+          turn.userMessageId = savedUserMsgId;
           allMessages = allMessages.map(m => 
             m.id === userMessage.id ? { ...m, id: savedUserMsgId } : m
           );
@@ -1748,54 +1650,6 @@
 </div>
 {/if}
 
-<!-- Phase 3: Protected Edit Review Dialog -->
-{#if showProtectedEditReview && pendingProtectedEdit}
-<div class="modal-overlay" role="dialog" aria-modal="true">
-  <div class="modal-panel">
-    <h3 class="modal-title">Protected Note Edit</h3>
-    <p class="modal-desc">The AI wants to edit your {pendingProtectedEdit.noteType} note. Review the proposed changes.</p>
-    <div class="modal-diff">
-      <div class="diff-col">
-        <span class="diff-label">Proposed Content</span>
-        <pre class="diff-content">{pendingProtectedEdit.proposedContent.slice(0, 800)}{pendingProtectedEdit.proposedContent.length > 800 ? '...' : ''}</pre>
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button class="modal-btn modal-btn-danger" onclick={() => { showProtectedEditReview = false; pendingProtectedEdit = null; }}>Reject</button>
-      <button class="modal-btn modal-btn-primary" onclick={async () => {
-        if (pendingProtectedEdit) {
-          await invoke('update_note', { request: { note_id: pendingProtectedEdit.noteId, content: pendingProtectedEdit.proposedContent } });
-        }
-        showProtectedEditReview = false;
-        pendingProtectedEdit = null;
-      }}>Accept Edit</button>
-    </div>
-  </div>
-</div>
-{/if}
-
-<!-- Phase 4: Delete Confirmation Dialog -->
-{#if showDeleteConfirm && pendingDelete}
-<div class="modal-overlay" role="dialog" aria-modal="true">
-  <div class="modal-panel">
-    <h3 class="modal-title">Confirm Delete</h3>
-    <p class="modal-desc">Are you sure you want to delete "{pendingDelete!.noteTitle}"? This action will move the note to trash.</p>
-    <div class="modal-actions">
-      <button class="modal-btn modal-btn-secondary" onclick={() => { showDeleteConfirm = false; pendingDelete = null; allMessages = [...allMessages, { id: `msg-cancel-${Date.now()}`, thread_id: $activeChatThreadId || 'temp', role: 'assistant', content: 'Delete cancelled.', created_at: new Date().toISOString() }]; }}>Cancel</button>
-      <button class="modal-btn modal-btn-danger" onclick={async () => {
-        if (pendingDelete) {
-          const noteTitle = pendingDelete.noteTitle;
-          await invoke('force_delete_note', { noteId: pendingDelete.noteId });
-          allMessages = [...allMessages, { id: `msg-deleted-${Date.now()}`, thread_id: $activeChatThreadId || 'temp', role: 'assistant', content: `Deleted "${noteTitle}".`, created_at: new Date().toISOString() }];
-        }
-        showDeleteConfirm = false;
-        pendingDelete = null;
-      }}>Delete</button>
-    </div>
-  </div>
-</div>
-{/if}
-
 <style>
   .chat-sidebar[hidden] {
     display: none;
@@ -1827,7 +1681,7 @@
     overflow: hidden;
   }
 
-  /* Modal styles for protection dialogs */
+  /* Modal styles for the synthesis review dialog */
   .modal-overlay {
     position: fixed;
     top: 0; left: 0; right: 0; bottom: 0;
@@ -1919,10 +1773,6 @@
   .modal-btn-secondary {
     background: rgba(255, 255, 255, 0.1);
     color: #888;
-  }
-  .modal-btn-danger {
-    background: rgba(255, 68, 68, 0.2);
-    color: #FF4444;
   }
   .synthesis-content {
     max-height: 400px;
