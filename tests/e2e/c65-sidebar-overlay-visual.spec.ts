@@ -8018,3 +8018,79 @@ test('#1222 board, note, Back: the same folder tab and scroll', async ({ page })
   await expectBoardAt(page, before, 'Back trip');
   expect(await tab()).toBe(tabBefore);
 });
+
+/**
+ * #1253 (part of #799): messages fade out under the chat header's grey line. Real engine.
+ */
+const fade1253 = (page: Pg) => page.evaluate(() => {
+  const box = (sel: string) => { const r = document.querySelector(sel)!.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height }; };
+  const fade = document.querySelector('[data-testid="chat-fade"]') as HTMLElement | null;
+  if (!fade) return null;
+  const s = getComputedStyle(fade);
+  const area = document.querySelector('.messages-area') as HTMLElement;
+  const f = box('[data-testid="chat-fade"]');
+  // What the fade lies over, one pixel row under its top. It takes no pointer, so it is asked with one.
+  fade.style.pointerEvents = 'auto';
+  const onTop = [0.25, 0.5, 0.75].map((x) => document.elementFromPoint(f.left + (f.right - f.left) * x, f.top + 1) === fade);
+  fade.style.pointerEvents = '';
+  return {
+    fade: f, band: box('[data-testid="chat-band"]'), first: box('.messages-area [data-message-id]'), onTop,
+    token: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--chat-fade-h')),
+    image: s.backgroundImage, pointer: s.pointerEvents, scrolled: area.scrollTop, overflow: area.scrollHeight - area.clientHeight,
+  };
+});
+
+/** From now on every session loaded has enough messages to scroll. */
+async function longChats1253(page: Pg) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd !== 'load_chat_messages') return inner(cmd, args);
+      return Array.from({ length: 30 }, (_, i) => ({ id: `${args.sessionId}_${i}`, thread_id: args.sessionId, role: i % 2 ? 'assistant' : 'user', content: `Line ${i} of a long conversation about the launch plan.`, created_at: '2026-12-01T10:00:00Z' }));
+    };
+  });
+}
+
+async function checkFade1253(page: Pg) {
+  await page.locator('.messages-area').evaluate((el) => { el.scrollTop = 0; });
+  const rest = (await fade1253(page))!;
+  expect(rest, 'the fade is there').not.toBeNull();
+  const note = JSON.stringify(rest);
+  expect(rest.overflow, 'the conversation scrolls').toBeGreaterThan(100);
+  expect(Math.abs(rest.fade.top - rest.band.bottom), `right under the grey line: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(Math.abs(rest.fade.left - rest.band.left), `the header's left: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(Math.abs(rest.fade.right - rest.band.right), `the header's right: ${note}`).toBeLessThanOrEqual(EPS925);
+  expect(rest.token).toBeGreaterThan(0);
+  expect(rest.fade.height, note).toBeCloseTo(rest.token, 0);
+  expect(rest.image).toContain('linear-gradient');
+  expect(rest.pointer).toBe('none');
+  expect(rest.first.top, `at the top of a conversation nothing is faded: ${note}`).toBeGreaterThanOrEqual(rest.fade.bottom - EPS925);
+  await page.locator('.messages-area').evaluate((el) => { el.scrollTop = 24; });
+  const under = (await fade1253(page))!;
+  expect(under.first.top, 'a message is scrolled under it').toBeLessThan(under.fade.bottom - 4);
+  expect(under.onTop, `the fade is above the message: ${JSON.stringify(under)}`).toEqual([true, true, true]);
+}
+
+test('#1253 messages fade out under the header\'s line: Home with no Desk', async ({ page }) => {
+  await startPlaces1215(page, 'left');
+  await clickInMenu1215(page, 'Website Redesign');
+  await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+  await longChats1253(page);
+  await page.keyboard.press('ControlOrMeta+1');
+  await expect.poll(async () => [(await parts1215(page)).place, (await parts1215(page)).desk, (await parts1215(page)).board]).toEqual(['Home', null, false]);
+  await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
+  await checkFade1253(page);
+});
+
+for (const side of SIDES) {
+  test(`#1253 messages fade out under the header's line: the Desk open (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await longChats1253(page);
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
+    await expect.poll(async () => (await parts1215(page)).board).toBe(true);
+    await settleDeskMotion(page);
+    await checkFade1253(page);
+  });
+}

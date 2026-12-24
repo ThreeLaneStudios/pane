@@ -216,3 +216,32 @@ describe('the band\'s look is the app\'s tokens', () => {
     expect(switcher).not.toMatch(/\.color \?\?/);
   });
 });
+
+describe('messages fade out under the header (#1253)', () => {
+  const panel = () => readFileSync(resolve(__dirname, 'ChatPanel.svelte'), 'utf8');
+  /** The fade's own rules. */
+  const fadeCss = () => (panel().match(/\.chat-fade(?:-anchor)? \{[^}]*\}/g) ?? []).join('\n');
+  const typedIn = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, '')
+    .match(/#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(|\b\d*\.?\d+(?:px|rem|em|vh|vw)\b/g) ?? [];
+
+  it('#1253 the fade sits before the messages, and only with the header', () => {
+    const { container, unmount } = render(ChatPanel, props({ connectionError: 'No connection' }));
+    const fade = screen.getByTestId('chat-fade');
+    expect(fade.getAttribute('aria-hidden')).toBe('true');
+    const area = container.querySelector('.messages-area')!;
+    expect(area.previousElementSibling!.contains(fade), 'right before the messages, under the banners').toBe(true);
+    unmount();
+    render(ChatPanel, props({ showSessionSwitcher: false }));
+    expect(screen.queryByTestId('chat-fade')).toBeNull();
+  });
+
+  it('#1253 the fade has no typed colour or size', () => {
+    const css = fadeCss();
+    expect(css, 'it paints from the chat\'s ground, as tall as its token').toContain('linear-gradient(var(--chat-ground), transparent)');
+    expect(css).toContain('height: var(--chat-fade-h)');
+    expect(typedIn(css)).toEqual([]);
+    for (const bad of ['.chat-fade { height: 16px; }', '.chat-fade { background: #0a0a0f; }']) {
+      expect(typedIn(css + bad), `injection proof: ${bad}`).toHaveLength(1);
+    }
+  });
+});
