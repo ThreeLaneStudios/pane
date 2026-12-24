@@ -428,7 +428,8 @@ describe('a Home chat beside a project (#1255)', () => {
 
   it.each([['all_tasks'], ['home'], ['trash']])('#1255 with no project on the Desk, only Home (%s)', async (view) => {
     seed();
-    desk(view);
+    // A page that spans projects may still carry the last one in its context. It is not "beside".
+    desk(view, 'p2');
     await mount();
     await openPanel();
     expect(names()).toEqual(['Home']);
@@ -533,9 +534,10 @@ describe('a Home chat beside a project (#1255)', () => {
     err.mockRestore();
   });
 
-  it('#1255 a Desk project that is not in the list adds nothing', async () => {
+  it.each([['deleted'], ['sys']])('#1255 a Desk project that is not offered for a session adds nothing (%s)', async (id) => {
     seed();
-    desk('kanban', 'deleted');
+    projects.update((all) => [...all, { ...proj('sys', 'Built in'), is_system: true } as Project]);
+    desk('kanban', id);
     await mount();
     await openPanel();
     await tick(); await tick();

@@ -8207,6 +8207,9 @@ for (const side of SIDES) {
       const w = window as any;
       const inner = w.__TAURI_INTERNALS__.invoke;
       w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        // A connected agent, so the New session window has one to offer.
+        if (cmd === 'get_agents') return [{ id: 'agent-0', name: 'Agent 1', slug: 'agent-0', role: 'main', is_default: true, is_active: true, runtime_type: 'mock', runtime_ref: null, workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '' }];
+        if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
         const answer = await inner(cmd, args);
         return cmd === 'list_all_sessions' ? answer.filter((s: any) => s.project_id !== 'proj_1') : answer;
       };
@@ -8217,7 +8220,7 @@ for (const side of SIDES) {
     const fit = await row.evaluate((el) => {
       const b = el.getBoundingClientRect();
       const list = el.closest('[data-testid="ss-panel"]')!.getBoundingClientRect();
-      return { inside: b.left >= list.left && b.right <= list.right && b.bottom <= list.bottom, spare: el.clientWidth - el.scrollWidth, hit: el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)) };
+      return { inside: b.left >= list.left && b.right <= list.right && b.bottom <= list.bottom, hit: el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)) };
     });
     expect([fit.inside, fit.hit], JSON.stringify(fit)).toEqual([true, true]);
     await row.click();
