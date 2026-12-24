@@ -9,7 +9,9 @@
    * The band draws the place, so nothing here repeats it. Open, it is a list of
    * the current place's sessions and then Home's (on Home, only Home's; #1215),
    * with search, a Hidden list per group, each row's "..." menu (Rename and
-   * Hide, or Unhide in a Hidden list), and "New session in <place>" last. No
+   * Hide, or Unhide in a Hidden list), and "New session in <place>" last. The
+   * sessions of the Jobs page's Active jobs are one group, "Jobs", under them,
+   * closed until opened (#1254). No
    * move between groups, no delete. The current place is the open session's
    * own, never the page on the Desk.
    *
@@ -19,7 +21,7 @@
    *
    * Picking a row sends `switch_session`, clears `jobSessionBackTarget`, then
    * hands the session to `openSessionInChat` (#904): one open path. A job's
-   * session (tagged Job, with no menu) is a visit, so it sets the back target
+   * session (in the Jobs group, with no menu) is a visit, so it sets the back target
    * instead. New session opens the New session window on the current place; the
    * window stays open if the chat moves, and the list and crew box close. What it
    * returns (the chosen group and the optional Name) goes through
@@ -41,8 +43,11 @@
     HOME_PROJECT_ID,
     groupsForPlace,
     placeOf,
+    splitJobSessions,
     type SessionGroup,
   } from '$lib/stores/sessionGroups';
+  import { jobs, refreshJobs, type JobsState } from '$lib/stores/jobs';
+  import { partitionScheduledJobs } from '$lib/scheduledPanel';
   import { openSessionRecord } from '$lib/stores/openSessionRecord';
   import { sessionStore, getSessionDisplayTitle } from '$lib/stores/sessionStore';
   import { projects, jobSessionBackTarget } from '$lib/stores/app';
@@ -70,6 +75,8 @@
   let groupList = $state<SessionGroup[]>([]);
   let expandedByUser = $state<Record<string, boolean>>({});
   let hiddenOpen = $state<Record<string, boolean>>({});
+  let jobsOpenByUser = $state(false);
+  let jobsState = $state<JobsState | null>(null);
   let agents = $state<Agent[]>([]);
   let errorMsg = $state<string | null>(null);
   let busy = false;
@@ -141,6 +148,11 @@
     if (!open) return;
     return sessionGroups.subscribe((g) => { groupList = g; });
   });
+  // #1254: the same store as the menu's count and the Jobs page.
+  $effect(() => {
+    if (!open) return;
+    return untrack(() => jobs.subscribe((s) => { jobsState = s; }));
+  });
 
   // #1215: the chat moved. The list and the crew box were the old session's; the New session window stays.
   $effect(() => {
@@ -183,18 +195,24 @@
   // ─── Derived rows ────────────────────────────────────────────────────────
 
   const searching = $derived(query.trim() !== '');
+  const activeJobIds = $derived(new Set(partitionScheduledJobs(jobsState?.rows ?? []).active.map((r) => r.session_id)));
+  const split = $derived(splitJobSessions(groupsForPlace(groupList, openGroupId), activeJobIds, openId));
+  const titleMatches = (s: SessionListItem) => matchesSearchQuery(getSessionDisplayTitle(s), query);
   const shownGroups = $derived(
-    groupsForPlace(groupList, openGroupId)
-      .map((g) => {
-        const visible = g.visible.filter((s) => matchesSearchQuery(getSessionDisplayTitle(s), query));
-        const hidden = g.hidden.filter((s) => matchesSearchQuery(getSessionDisplayTitle(s), query));
-        return { projectId: g.projectId, visible, hidden, lastVisible: g.visible.filter((s) => !isJobSessionOrigin(s.origin)).length === 1 };
-      })
+    split.groups
+      .map((g) => ({
+        projectId: g.projectId,
+        visible: g.visible.filter(titleMatches),
+        hidden: g.hidden.filter(titleMatches),
+        lastVisible: g.visible.length === 1,
+      }))
       .filter((g) => {
         if (searching) return g.visible.length > 0 || g.hidden.length > 0;
         return g.projectId === HOME_PROJECT_ID || g.visible.length > 0 || g.hidden.length > 0;
       }),
   );
+  const shownJobs = $derived(split.jobs.filter(titleMatches));
+  const jobsExpanded = $derived(searching || jobsOpenByUser);
 
   function isExpanded(projectId: string): boolean {
     if (searching) return true;
@@ -362,7 +380,10 @@
 
   const OPEN_ROW_HIDE_REASON = 'This session is open. Switch to another session to hide it.';
 
-  function retry() { void refreshSessionGroups(); }
+  function retry() {
+    void refreshSessionGroups();
+    void refreshJobs();
+  }
 </script>
 
 {#snippet crewGlyph()}
@@ -427,7 +448,7 @@
         placeholder="Search sessions…"
       />
 
-      {#if $sessionGroupsFailed}
+      {#if $sessionGroupsFailed || jobsState?.loadFailed}
         <div class="ss-failed" data-testid="ss-failed" role="status">
           <span>Could not refresh the session list.</span>
           <button type="button" class="ss-retry" data-ss-nav onclick={retry}>Try again</button>
@@ -460,14 +481,13 @@
                     session={asRow(item)}
                     allAgents={agents}
                     compact={true}
-                    isJob={isJobSessionOrigin(item.origin)}
                     isLastVisible={item.id === openId || g.lastVisible}
                     hideDisabledReason={item.id === openId ? OPEN_ROW_HIDE_REASON : undefined}
                     onSwitch={(s) => pick(s.id)}
                     onHide={hideRow}
                     onRename={renameRow}
                   />
-                  {#if item.id === openId && !isJobSessionOrigin(item.origin)}
+                  {#if item.id === openId}
                     <p class="ss-open-note" data-testid="ss-open-note">Open now. Switch to another session to hide it.</p>
                   {/if}
                 </div>
@@ -502,7 +522,33 @@
           </div>
         {/each}
 
-        {#if searching && shownGroups.length === 0}
+        {#if shownJobs.length > 0}
+          <div role="group" aria-label="Jobs" class="ss-section">
+            <button
+              type="button"
+              class="ss-group-head"
+              data-ss-nav
+              aria-expanded={jobsExpanded}
+              aria-label={`Jobs, ${shownJobs.length} ${shownJobs.length === 1 ? 'session' : 'sessions'}`}
+              onclick={() => { jobsOpenByUser = !jobsExpanded; }}
+            >
+              <span class="ss-dot" aria-hidden="true"></span>
+              <span class="ss-group-name">Jobs</span>
+              <span class="ss-count">{shownJobs.length}</span>
+              <span class="ss-spacer"></span>
+              <svg class="ss-group-chev" class:ss-group-chev--open={jobsExpanded} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+            </button>
+            {#if jobsExpanded}
+              {#each shownJobs as item (item.id)}
+                <div class="ss-row" role="presentation">
+                  <SessionRow session={asRow(item)} allAgents={agents} compact={true} isJob={true} onSwitch={(s) => pick(s.id)} />
+                </div>
+              {/each}
+            {/if}
+          </div>
+        {/if}
+
+        {#if searching && shownGroups.length === 0 && shownJobs.length === 0}
           <p class="ss-empty">No sessions match "{query}"</p>
         {/if}
       </div>

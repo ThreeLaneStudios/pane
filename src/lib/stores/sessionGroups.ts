@@ -93,6 +93,23 @@ export function groupsForPlace(groups: SessionGroup[], place: string): SessionGr
   return place === HOME_PROJECT_ID ? at(HOME_PROJECT_ID) : [...at(place), ...at(HOME_PROJECT_ID)];
 }
 
+/**
+ * #1254: jobs' sessions leave their places' groups for one list of their own. `activeIds` are the session
+ * ids of the Jobs page's Active tab (`partitionScheduledJobs`), so a job that is done is in neither. The
+ * list is newest first, the open one first.
+ */
+export function splitJobSessions(
+  groups: SessionGroup[],
+  activeIds: ReadonlySet<string>,
+  openSessionId: string | null,
+): { groups: SessionGroup[]; jobs: SessionListItem[] } {
+  const jobs = groups.flatMap((g) => g.visible).filter((s) => isJobSessionOrigin(s.origin) && activeIds.has(s.id));
+  return {
+    groups: groups.map((g) => ({ ...g, visible: g.visible.filter((s) => !isJobSessionOrigin(s.origin)) })),
+    jobs: sortRows(jobs, openSessionId),
+  };
+}
+
 // ─── Store ───────────────────────────────────────────────────────────────────
 
 const rawItems = writable<SessionListItem[]>([]);
