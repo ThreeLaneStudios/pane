@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.108] - 2026-12-24
+
 - The closed left menu shows only your categories, close together, with a ring on the one you are in. (#1244)
 - In the open menu a small arrow marks the open project, and its category always shows open. (#1244)
 - Messages now fade out cleanly under the chat header. (#1253)
