@@ -29,6 +29,7 @@ vi.mock('$lib/api', async (orig) => ({
   createSession: vi.fn(),
   createSessionWithCrew: vi.fn(),
   updateSessionCrew: vi.fn(),
+  listScheduledJobs: vi.fn(async () => []),
 }));
 vi.mock('$lib/services/openInChat', () => ({
   openSessionInChat: vi.fn(async (s: Session) => { calls.push(`open:${s.id}`); }),
@@ -40,6 +41,7 @@ import { projects, activeChatThreadId, jobSessionBackTarget, activeSessionOrigin
 import { openSessionRecord } from '$lib/stores/openSessionRecord';
 import { sessionStore } from '$lib/stores/sessionStore';
 import { resetSessionGroups, sessionGroupsFailed } from '$lib/stores/sessionGroups';
+import type { ScheduledJobRow } from '$lib/scheduledPanel';
 import SessionSwitcher from './SessionSwitcher.svelte';
 
 beforeAll(() => {
@@ -73,6 +75,20 @@ const proj = (id: string, name: string) => ({ id, name, sort_order: 0, created_a
 
 let items: SessionListItem[] = [];
 
+/** The Jobs page's rows for these sessions. */
+function jobRows(...list: [session_id: string, status: string, waiting?: boolean][]): void {
+  vi.mocked(api.listScheduledJobs).mockResolvedValue(
+    list.map(([session_id, status, waiting]) => ({ id: `job_${session_id}`, session_id, status, waiting_on_you: !!waiting }) as ScheduledJobRow),
+  );
+}
+const jobsGroup = () => screen.queryByRole('group', { name: 'Jobs' });
+const jobsHead = () => within(jobsGroup()!).getByRole('button', { name: /^Jobs, / });
+/** The Jobs group starts closed. */
+async function openJobs() {
+  await waitFor(() => expect(jobsGroup()).not.toBeNull());
+  await fireEvent.click(jobsHead());
+}
+
 function openIt(s: SessionListItem | Session, origin: string | null = null) {
   activeChatThreadId.set(s.id);
   activeSessionOrigin.set((origin ?? s.origin) as any);
@@ -103,6 +119,7 @@ beforeEach(() => {
   openSessionRecord.set(null);
   projects.set([proj('p1', 'Pane Marketing'), proj('p2', 'Pane App')]);
   items = [];
+  vi.mocked(api.listScheduledJobs).mockResolvedValue([]);
   vi.mocked(api.listAllSessions).mockImplementation(async () => [...items]);
   vi.mocked(api.getAgents).mockResolvedValue([agent(), agent({ id: 'ag2', name: 'Quill Second', is_default: false })]);
   vi.mocked(api.listRuntimeConnections).mockResolvedValue([
@@ -199,8 +216,10 @@ describe('the open list', () => {
     const chat = item({ id: 'c', title: 'Only chat', project_id: 'p1' });
     items = [chat, item({ id: 'J', title: 'Weekly report', project_id: 'p1', origin: 'schedule' })];
     openIt(item({ id: 'h', title: 'Elsewhere', project_id: 'p1', hidden_at: '2026-12-02T00:00:00Z' }));
+    jobRows(['J', 'pending']);
     await mount();
     await openPanel();
+    await openJobs();
     const row = screen.getByText('Weekly report').closest('.session-row') as HTMLElement;
     expect(within(row).getByTestId('session-row-job').textContent).toBe('Job');
     expect(within(row).queryByLabelText('Session options')).toBeNull();
@@ -271,6 +290,111 @@ describe('the open list', () => {
     await openPanel();
     const row = within(screen.getByTestId('ss-panel')).getByText('Alpha').closest('.session-row') as HTMLElement;
     expect(within(row).getByTestId('session-row-crew-cluster').textContent).toContain('QS');
+  });
+});
+
+describe('the Jobs group (#1254)', () => {
+  const job = (id: string, title: string, o: Partial<SessionListItem> = {}) => item({ id, title, origin: 'schedule', ...o });
+  function seed() {
+    const open = item({ id: 'o', title: 'Open chat', project_id: 'p1' });
+    items = [
+      open,
+      item({ id: 'h', title: 'Home chat' }),
+      job('Jp', 'Pending report', { project_id: 'p1' }),
+      job('Js', 'Paused digest'),
+      job('Jd', 'Finished sweep', { project_id: 'p1' }),
+      job('Jw', 'Waiting on you', { origin: 'spawn' }),
+    ];
+    openIt(open);
+    jobRows(['Jp', 'pending'], ['Js', 'paused'], ['Jd', 'done'], ['Jw', 'done', true]);
+    return open;
+  }
+
+  it('#1254 the Jobs group holds only Active jobs, is last, and starts closed', async () => {
+    seed();
+    await mount();
+    await openPanel();
+    await waitFor(() => expect(jobsGroup()).not.toBeNull());
+    const panel = screen.getByTestId('ss-panel');
+    expect(screen.getAllByRole('group').map((g) => g.getAttribute('aria-label'))).toEqual(['Pane Marketing', 'Home', 'Jobs']);
+    expect(jobsHead().getAttribute('aria-expanded')).toBe('false');
+    expect(jobsHead().getAttribute('aria-label')).toBe('Jobs, 3 sessions');
+    expect(jobsHead().getAttribute('title'), 'the pane-driver finds "Jobs" by title').toBeNull();
+    for (const t of ['Pending report', 'Paused digest', 'Waiting on you', 'Finished sweep']) expect(within(panel).queryByText(t)).toBeNull();
+    for (const name of ['Pane Marketing', 'Home']) {
+      expect(within(panel).getByRole('group', { name }).querySelector('.ss-count')!.textContent, `${name} counts its chats only`).toBe('1');
+    }
+    await fireEvent.click(jobsHead());
+    const rows = Array.from(jobsGroup()!.querySelectorAll('.session-row'));
+    expect(rows, 'only the Jobs page\'s Active ones').toHaveLength(3);
+    expect(rows.every((r) => !!r.querySelector('[data-testid="session-row-job"]'))).toBe(true);
+    expect(within(panel).queryByText('Finished sweep')).toBeNull();
+  });
+
+  it('#1254 search opens the Jobs group, and a search with no job drops it', async () => {
+    seed();
+    await mount();
+    await openPanel();
+    await waitFor(() => expect(jobsGroup()).not.toBeNull());
+    const box = screen.getByRole('searchbox');
+    await fireEvent.input(box, { target: { value: 'digest' } });
+    expect(jobsHead().getAttribute('aria-expanded')).toBe('true');
+    expect(within(jobsGroup()!).getByText('Paused digest')).toBeTruthy();
+    expect(within(jobsGroup()!).queryByText('Pending report')).toBeNull();
+    expect(screen.queryByText(/No sessions match/), 'a job is a match').toBeNull();
+    await fireEvent.input(box, { target: { value: 'Home chat' } });
+    expect(jobsGroup()).toBeNull();
+    await fireEvent.input(box, { target: { value: 'zzz' } });
+    expect(screen.getByText(/No sessions match/)).toBeTruthy();
+    await fireEvent.input(box, { target: { value: '' } });
+    expect(jobsHead().getAttribute('aria-expanded'), 'closed again').toBe('false');
+  });
+
+  it('#1254 an open job session leaves the group closed', async () => {
+    seed();
+    openIt(items[2]); // the pending job of the project
+    await mount();
+    await openPanel();
+    await waitFor(() => expect(jobsGroup()).not.toBeNull());
+    expect(jobsHead().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('#1254 the group stays as you left it while the chat stays on screen', async () => {
+    seed();
+    await mount();
+    await openPanel();
+    await openJobs();
+    await fireEvent.click(screen.getByTestId('ss-trigger'));
+    await openPanel();
+    await waitFor(() => expect(jobsGroup()).not.toBeNull());
+    expect(jobsHead().getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('#1254 no Active job draws no group', async () => {
+    seed();
+    jobRows(['Jd', 'done']);
+    await mount();
+    await openPanel();
+    await waitFor(() => expect(api.listScheduledJobs).toHaveBeenCalled());
+    await tick(); await tick();
+    expect(jobsGroup()).toBeNull();
+    expect(screen.queryByText('Finished sweep')).toBeNull();
+  });
+
+  it('#1254 a failed jobs read says so', async () => {
+    seed();
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(api.listScheduledJobs).mockRejectedValue(new Error('db locked'));
+    await mount();
+    await openPanel();
+    const failed = await screen.findByTestId('ss-failed');
+    expect(failed.textContent).toMatch(/could not refresh the session list/i);
+    expect(failed.textContent).not.toContain('db locked');
+    jobRows(['Js', 'paused']);
+    await fireEvent.click(within(failed).getByRole('button', { name: /Try again/ }));
+    await waitFor(() => expect(screen.queryByTestId('ss-failed')).toBeNull());
+    await waitFor(() => expect(jobsGroup()).not.toBeNull());
+    err.mockRestore();
   });
 });
 
@@ -518,8 +642,10 @@ describe('switching', () => {
     const open = item({ id: 'o', title: 'Open' });
     items = [open, item({ id: 'J', title: 'A job', origin: 'schedule' })];
     openIt(open);
+    jobRows(['J', 'pending']);
     await mount();
     await openPanel();
+    await openJobs();
     await fireEvent.click(within(screen.getByTestId('ss-panel')).getByText('A job'));
     await waitFor(() => expect(calls).toEqual(['switch:J', 'open:J']));
     expect(get(jobSessionBackTarget)).toBe('o');

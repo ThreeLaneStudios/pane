@@ -8123,3 +8123,39 @@ test('#1253 an error under the header is painted over the fade', async ({ page }
   expect(seen.overlap, 'the two share some room').toBeGreaterThanOrEqual(10);
   expect(seen.onTop, 'the error is on top').toBe(true);
 });
+
+/**
+ * #1254 (part of #799): jobs' sessions sit in one Jobs group, closed until opened. Real engine.
+ */
+for (const side of SIDES) {
+  test(`#1254 the Jobs group is closed, then opens, in a 280 chat (chat ${side})`, async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
+    await startPlaces1215(page, side);
+    await clickInMenu1215(page, 'Personal Journal');
+    await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Journal']);
+    await settleDeskMotion(page);
+    await expect.poll(async () => (await shell925(page)).chat!.width).toBeCloseTo(280, 0);
+    await page.locator('[data-testid="ss-trigger"]').click();
+    const panel = page.locator('[data-testid="ss-panel"]');
+    const head = panel.getByRole('button', { name: 'Jobs, 1 session' });
+    await expect(head).toHaveAttribute('aria-expanded', 'false');
+    await expect(panel.getByText('Weekly digest')).toHaveCount(0);
+    await head.click();
+    await expect(head).toHaveAttribute('aria-expanded', 'true');
+    await expect(panel.getByText('Weekly digest')).toBeVisible();
+    const boxes = await panel.evaluate((el) => {
+      const r = (e: Element) => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; };
+      const group = el.querySelector('[role="group"][aria-label="Jobs"]')!;
+      return {
+        list: r(el), head: r(group.querySelector('.ss-group-head')!), row: r(group.querySelector('.session-row')!),
+        before: Array.from(el.querySelectorAll('[role="group"]')).filter((g) => g !== group).map((g) => r(g).bottom), jobsTop: r(group).top,
+      };
+    });
+    const note = JSON.stringify(boxes);
+    expect(boxes.row.left, note).toBeGreaterThanOrEqual(boxes.list.left);
+    expect(boxes.row.right, note).toBeLessThanOrEqual(boxes.list.right);
+    expect(boxes.row.bottom, note).toBeLessThanOrEqual(boxes.list.bottom);
+    expect(boxes.row.top, `under its head: ${note}`).toBeGreaterThanOrEqual(boxes.head.bottom - EPS925);
+    expect(Math.max(...boxes.before), `the last group, and nothing overlaps it: ${note}`).toBeLessThanOrEqual(boxes.jobsTop + EPS925);
+  });
+}
