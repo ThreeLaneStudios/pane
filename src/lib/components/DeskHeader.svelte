@@ -41,7 +41,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { projects, activeNote } from '$lib/stores/app';
   import { canvasState } from '$lib/stores/canvas';
-  import { deskProjectId } from '$lib/stores/deskProject';
+  import { deskProjectId, namedProjectId as projectNamedOn } from '$lib/stores/deskProject';
   import { deskActions, type DeskActions } from '$lib/stores/deskActions';
   import * as api from '$lib/api';
   import type { CategoryWithColor } from '$lib/types';
@@ -60,7 +60,7 @@
   let view = $derived($canvasState.view);
   let projectId = $derived(deskProjectId($canvasState, $activeNote));
   // The project the band names. The settings page names its project too, but draws none of the project buttons.
-  let namedProjectId = $derived(view === 'project_config' ? $canvasState.context.projectId : projectId);
+  let namedProjectId = $derived(projectNamedOn($canvasState, $activeNote));
   // Board is a note's way out, and the settings page's (it reads "Board" or "All Projects", as the page says).
   let showBoard = $derived(view === 'note_editor' || view === 'project_config');
   let project = $derived(namedProjectId ? $projects.find((p) => p.id === namedProjectId) : undefined);

@@ -3,6 +3,7 @@
   import { projects, activeProject, activeFolder, activeTag, sidebarCollapsed, sidebarMenuOpen, activeNotebook, activeNote, activeTaskId } from '$lib/stores/app';
   import { get } from 'svelte/store';
   import { canvasState } from '$lib/stores/canvas';
+  import { namedProjectId } from '$lib/stores/deskProject';
   // probe: instrument all $activeNote write sites — investigating #2214 delete-close latch
   const DEBUG = typeof localStorage !== 'undefined' && localStorage.getItem('pane-debug') === '1';
   function logAnSet(caller: string, newVal: unknown): void {
@@ -488,7 +489,15 @@
     pinnedProjects.some(p => p.project.category != null && p.project.category !== '')
   );
 
-  
+  // #1244: the open project, as the Desk's band names it. Its category gets the rail's ring and is
+  // held open (the stored fold is kept, and applies again once the project is left), and its row gets
+  // the caret. A project that is not a favourite is in no group and no row, so nothing is marked.
+  let openProjectId = $derived(namedProjectId($canvasState, $activeNote));
+
+  function listsOpenProject(group: CategoryGroup): boolean {
+    return group.projects.some(({ project }) => project.id === openProjectId);
+  }
+
   function handleProjectRightClick(e: MouseEvent, project: Project) {
     e.preventDefault();
     e.stopPropagation();
@@ -573,6 +582,10 @@
   width band. See `.sidebar-rail-spacer` below for the full rationale.
 -->
 <svelte:window onkeydown={handleToggleShortcut} />
+<!-- #1244: the open project's mark in the list, on the dots' axis, left of the name. -->
+{#snippet openCaret()}
+  <svg class="project-caret" viewBox="0 0 8 8" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true"><path d="M2 1L6 4L2 7Z"/></svg>
+{/snippet}
 <div class="sidebar-rail-spacer" aria-hidden="true"></div>
 <aside 
   class="sidebar" 
@@ -719,7 +732,8 @@
     </button>
   </div>
 
-  <!-- C2 (#2141): Collapsed rail — one dot per category group, carets for expanded groups.
+  <!-- C2 (#2141): Collapsed rail: one dot per category group, and no project buttons (#1244). The
+       dot of the category that lists the open project has a ring.
        #3190 (C65 final): dropped the `$sidebarCollapsed` clause from this
        guard. CSS cannot mount/unmount a template block, so hiding `.ps-rail`
        on hover/expanded (below, alongside revealing `.projects-section`) has
@@ -730,34 +744,20 @@
   {#if groupingActive && categoryGroups.length > 0}
     <div class="ps-rail">
       {#each categoryGroups as group}
-        {@const catCollapsed = isCatCollapsed(group.name)}
+        {@const holdsOpen = listsOpenProject(group)}
         <button
           class="ps-rail__dotbtn"
           onclick={openMenuFromKeyboard}
           title={group.isUncategorized ? 'Uncategorized' : group.name}
           aria-label={group.isUncategorized ? 'Uncategorized projects' : group.name}
+          aria-current={holdsOpen ? 'true' : undefined}
         >
           <span
             class="ps-rail__dot"
+            class:ps-rail__dot--open={holdsOpen}
             style:background={group.color ?? 'var(--fg-4, #555)'}
           ></span>
         </button>
-        {#if !catCollapsed}
-          {#each group.projects as { project, color } (project.id)}
-            <button
-              class="ps-rail__dotbtn"
-              onclick={openMenuFromKeyboard}
-              title={project.name}
-              aria-label={project.name}
-            >
-              <svg viewBox="0 0 8 8" width="8" height="8" fill="currentColor"
-                shape-rendering="crispEdges"
-                style:color={color ?? 'var(--fg-4, #555)'}
-                aria-hidden="true"
-              ><path d="M2 1L6 4L2 7Z"/></svg>
-            </button>
-          {/each}
-        {/if}
       {/each}
     </div>
   {/if}
@@ -771,13 +771,15 @@
 
       <!-- Grouped view -->
       {#each categoryGroups as group}
-        {@const collapsed = isCatCollapsed(group.name)}
+        {@const held = listsOpenProject(group)}
+        {@const collapsed = !held && isCatCollapsed(group.name)}
         <!-- Category header -->
         <button
           class="ps-cat"
           class:ps-cat--uncat={group.isUncategorized}
-          onclick={() => toggleCatCollapsed(group.name)}
+          onclick={() => { if (!held) toggleCatCollapsed(group.name); }}
           aria-expanded={!collapsed}
+          aria-disabled={held ? 'true' : undefined}
           aria-label={group.isUncategorized ? 'Uncategorized' : group.name}
         >
           <span
@@ -796,10 +798,11 @@
               <div class="project-container">
                 <div
                   class="project-item"
-                  class:active={$canvasState.context.projectId === project.id}
+                  class:active={openProjectId === project.id}
                   oncontextmenu={(e) => handleProjectRightClick(e, project)}
                 >
-                  <button class="project-name-link" onclick={() => selectProject(project)}>
+                  {#if openProjectId === project.id}{@render openCaret()}{/if}
+                  <button class="project-name-link" aria-current={openProjectId === project.id ? 'page' : undefined} onclick={() => selectProject(project)}>
                     <span class="project-label">{project.name}</span>
                   </button>
                 </div>
@@ -816,10 +819,11 @@
         <div class="project-container">
           <div
             class="project-item"
-            class:active={$canvasState.context.projectId === project.id}
+            class:active={openProjectId === project.id}
             oncontextmenu={(e) => handleProjectRightClick(e, project)}
           >
-            <button class="project-name-link" onclick={() => selectProject(project)}>
+            {#if openProjectId === project.id}{@render openCaret()}{/if}
+            <button class="project-name-link" aria-current={openProjectId === project.id ? 'page' : undefined} onclick={() => selectProject(project)}>
               {#if color}
                 <span class="category-dot" style:background={color}></span>
               {/if}
@@ -1074,7 +1078,7 @@
 
   /* #1225: the menu shows one of two things at every width: the project list
      when `.expanded` (pinned, hovered, or with a menu or the notification box
-     open), else the rail's dots and arrows. Never both (#2875). `.collapsed`
+     open), else the rail's dots. Never both (#2875). `.collapsed`
      is the window's width band and does not decide this. */
   .sidebar:not(.expanded) .projects-section {
     display: none;
@@ -1216,8 +1220,12 @@
     flex-shrink: 0;
   }
 
-  /* Rail caret rows reuse .ps-rail__dotbtn for aligned flex centering (#2141) */
-  /* .ps-rail__caretrow removed — carets now use .ps-rail__dotbtn (<button>) for flex-centering on the 21px axis */
+  /* #1244: a gap in the menu's own ground, then the ring, so it reads on any category colour. */
+  .ps-rail__dot--open {
+    box-shadow:
+      0 0 0 var(--menu-ring-gap) var(--menu-ring-gap-color),
+      0 0 0 calc(var(--menu-ring-gap) + var(--menu-ring-width)) var(--menu-ring-color);
+  }
 
   /* ── C1 (#2141): Category group headers ─────────────────────────── */
   .ps-cat {
@@ -1261,6 +1269,11 @@
     white-space: nowrap;
     opacity: 0;
     transition: opacity 0.15s ease, color 0.15s ease;
+  }
+
+  /* #1244: held open for the open project, so its header takes no press. */
+  .ps-cat[aria-disabled='true'] {
+    cursor: default;
   }
 
   .ps-cat--uncat .ps-cat__label {
@@ -1331,17 +1344,15 @@
     background: rgba(255,255,255,0.06);
   }
 
-  /* #809: current page is the bar plus teal, no band behind the row. */
-
-  .project-item.active::before {
-    content: '';
+  /* #1244: the open project's row is marked by the caret alone. */
+  .project-caret {
     position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 3px;
-    background: #00E4E4;
-    border-radius: 0 2px 2px 0;
+    left: calc(var(--menu-caret-axis) - var(--menu-caret-size) / 2);
+    top: calc(50% - var(--menu-caret-size) / 2);
+    width: var(--menu-caret-size);
+    height: var(--menu-caret-size);
+    color: var(--menu-caret-color);
+    pointer-events: none;
   }
   
   .project-name-link {
