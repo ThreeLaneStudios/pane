@@ -8159,3 +8159,68 @@ for (const side of SIDES) {
     expect(Math.max(...boxes.before), `the last group, and nothing overlaps it: ${note}`).toBeLessThanOrEqual(boxes.jobsTop + EPS925);
   });
 }
+
+/**
+ * #1255 (part of #799): a Home chat beside a project can pick that project's sessions. Real engine.
+ */
+const groups1255 = (page: Pg) => page.locator('[data-testid="ss-panel"] [role="group"]').evaluateAll((all) => all.map((g) => g.getAttribute('aria-label')));
+
+/** The Home chat stays, and the Desk shows the project's board. */
+async function boardBesideHome1255(page: Pg, projectId: string) {
+  await page.evaluate(async (id) => {
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/services/navigation.ts')).navigateTo({ view: 'kanban', projectId: id });
+  }, projectId);
+  await expect.poll(async () => (await parts1215(page)).board).toBe(true);
+  await settleDeskMotion(page);
+}
+
+for (const side of SIDES) {
+  test(`#1255 a Home chat beside a board picks the project's session (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await boardBesideHome1255(page, 'proj_2');
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: true });
+    await page.locator('[data-testid="ss-trigger"]').click();
+    await expect.poll(() => groups1255(page)).toEqual(['Home', 'Personal Journal', 'Jobs']);
+    await page.locator('[data-testid="ss-panel"] .session-row', { hasText: 'Evening notes' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: true });
+  });
+
+  test(`#1255 a Home chat beside a note picks the project's session, and the note stays (chat ${side})`, async ({ page }) => {
+    await startPlaces1215(page, side);
+    await page.keyboard.press('ControlOrMeta+Shift+f');
+    await page.locator('.quick-switcher-modal .search-input').fill('Garden');
+    await page.locator('.quick-switcher-modal .result-item', { hasText: 'Garden plan' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
+    await settleDeskMotion(page);
+    await page.locator('[data-testid="ss-trigger"]').click();
+    await page.locator('[data-testid="ss-panel"] .session-row', { hasText: 'Evening notes' }).click();
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: false });
+    await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  });
+
+  test(`#1255 a project with no sessions gets its New session row, inside the list, in a 280 chat (chat ${side})`, async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('pane-chat-width', '280'));
+    await startPlaces1215(page, side);
+    await boardBesideHome1255(page, 'proj_1');
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        const answer = await inner(cmd, args);
+        return cmd === 'list_all_sessions' ? answer.filter((s: any) => s.project_id !== 'proj_1') : answer;
+      };
+    });
+    await page.locator('[data-testid="ss-trigger"]').click();
+    const row = page.locator('[data-testid="ss-new-beside"]');
+    await expect(row).toHaveText('New session in Website Redesign');
+    const fit = await row.evaluate((el) => {
+      const b = el.getBoundingClientRect();
+      const list = el.closest('[data-testid="ss-panel"]')!.getBoundingClientRect();
+      return { inside: b.left >= list.left && b.right <= list.right && b.bottom <= list.bottom, spare: el.clientWidth - el.scrollWidth, hit: el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)) };
+    });
+    expect([fit.inside, fit.hit], JSON.stringify(fit)).toEqual([true, true]);
+    await row.click();
+    await expect(page.locator('[data-testid="ns-sheet"]').getByRole('combobox')).toHaveValue('Website Redesign');
+  });
+}

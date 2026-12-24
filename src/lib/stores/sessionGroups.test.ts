@@ -145,6 +145,16 @@ describe('groupSessions', () => {
     expect(['workspace', '__recovered__', null, undefined, '', 'p1'].map(placeOf)).toEqual(['workspace', 'workspace', 'workspace', 'workspace', 'workspace', 'p1']);
   });
 
+  it('#1255 groupsForPlace: on Home, a project beside it comes after Home; a project\'s own list does not change', () => {
+    const all = groupSessions([], [proj('p1'), proj('p2')], null);
+    const at = (place: string, beside: string | null) => groupsForPlace(all, place, beside).map((g) => g.projectId);
+    expect(at('workspace', 'p2')).toEqual(['workspace', 'p2']);
+    expect(at('workspace', null)).toEqual(['workspace']);
+    expect(at('workspace', 'workspace')).toEqual(['workspace']);
+    expect(at('workspace', 'gone'), 'an unknown project adds nothing').toEqual(['workspace']);
+    expect(at('p1', 'p2')).toEqual(['p1', 'workspace']);
+  });
+
   it('#1254 splitting keeps the Jobs page\'s partition', () => {
     const job = (id: string, o: Partial<SessionListItem> = {}) => item({ id, project_id: 'p1', origin: 'schedule', ...o });
     const all = groupSessions([

@@ -39,6 +39,7 @@ import * as api from '$lib/api';
 import { openSessionInChat } from '$lib/services/openInChat';
 import { projects, activeChatThreadId, jobSessionBackTarget, activeSessionOrigin, activeSessionProjectId } from '$lib/stores/app';
 import { openSessionRecord } from '$lib/stores/openSessionRecord';
+import { canvasState } from '$lib/stores/canvas';
 import { sessionStore } from '$lib/stores/sessionStore';
 import { resetSessionGroups, sessionGroupsFailed } from '$lib/stores/sessionGroups';
 import type { ScheduledJobRow } from '$lib/scheduledPanel';
@@ -120,6 +121,7 @@ beforeEach(() => {
   projects.set([proj('p1', 'Pane Marketing'), proj('p2', 'Pane App')]);
   items = [];
   vi.mocked(api.listScheduledJobs).mockResolvedValue([]);
+  canvasState.set({ view: 'home', data: {}, context: {} });
   vi.mocked(api.listAllSessions).mockImplementation(async () => [...items]);
   vi.mocked(api.getAgents).mockResolvedValue([agent(), agent({ id: 'ag2', name: 'Quill Second', is_default: false })]);
   vi.mocked(api.listRuntimeConnections).mockResolvedValue([
@@ -395,6 +397,150 @@ describe('the Jobs group (#1254)', () => {
     await waitFor(() => expect(screen.queryByTestId('ss-failed')).toBeNull());
     await waitFor(() => expect(jobsGroup()).not.toBeNull());
     err.mockRestore();
+  });
+});
+
+describe('a Home chat beside a project (#1255)', () => {
+  const desk = (view: string, projectId?: string) =>
+    canvasState.set({ view, data: {}, context: projectId ? { projectId, noteId: 'n1' } : {} } as any);
+  const names = () => screen.getAllByRole('group').map((g) => g.getAttribute('aria-label'));
+  function seed() {
+    items = [
+      item({ id: 'h', title: 'Home chat' }),
+      item({ id: 'a', title: 'In app', project_id: 'p2' }),
+      item({ id: 'b', title: 'In marketing', project_id: 'p1' }),
+    ];
+    openIt(items[0]);
+  }
+  const newBeside = () => screen.queryByTestId('ss-new-beside');
+
+  it.each([['kanban'], ['note_editor'], ['project_config']])('#1255 a Home chat beside a project lists Home, then that project (%s)', async (view) => {
+    seed();
+    desk(view, 'p2');
+    await mount();
+    await openPanel();
+    expect(names()).toEqual(['Home', 'Pane App']);
+    expect(within(screen.getByRole('group', { name: 'Pane App' })).getByText('In app'), 'open by default').toBeTruthy();
+    expect(screen.queryByText('In marketing')).toBeNull();
+    expect(newBeside(), 'it has sessions, so no row').toBeNull();
+    expect(screen.getByTestId('ss-new-here').textContent, 'New session stays on the chat\'s place').toBe('New session in Home');
+  });
+
+  it.each([['all_tasks'], ['home'], ['trash']])('#1255 with no project on the Desk, only Home (%s)', async (view) => {
+    seed();
+    desk(view);
+    await mount();
+    await openPanel();
+    expect(names()).toEqual(['Home']);
+    expect(newBeside()).toBeNull();
+  });
+
+  it('#1255 a project chat beside another project\'s item is unchanged', async () => {
+    seed();
+    openIt(items[2]);
+    desk('kanban', 'p2');
+    await mount();
+    await openPanel();
+    expect(names()).toEqual(['Pane Marketing', 'Home']);
+    expect(screen.queryByText('In app')).toBeNull();
+    expect(newBeside()).toBeNull();
+  });
+
+  it('#1255 the list follows the Desk while it is open', async () => {
+    seed();
+    await mount();
+    await openPanel();
+    expect(names()).toEqual(['Home']);
+    desk('kanban', 'p1');
+    await waitFor(() => expect(names()).toEqual(['Home', 'Pane Marketing']));
+  });
+
+  it('#1255 picking the project\'s session switches to it and leaves the Desk', async () => {
+    seed();
+    desk('note_editor', 'p2');
+    const before = get(canvasState);
+    await mount();
+    await openPanel();
+    await fireEvent.click(within(screen.getByTestId('ss-panel')).getByText('In app'));
+    await waitFor(() => expect(calls).toEqual(['switch:a', 'open:a']));
+    expect(api.switchSession).toHaveBeenCalledWith('a');
+    expect(get(canvasState)).toBe(before);
+  });
+
+  it('#1255 a project with no past sessions gets a "New session in <project>" row, which opens the window on it', async () => {
+    seed();
+    items = items.filter((s) => s.project_id !== 'p2');
+    // A greeting-only session is not a past session.
+    items.push(item({ id: 'g', project_id: 'p2', has_messages: false }));
+    desk('kanban', 'p2');
+    await mount();
+    await openPanel();
+    const row = await screen.findByTestId('ss-new-beside');
+    expect(row.textContent?.trim()).toBe('New session in Pane App');
+    expect(names()).toEqual(['Home']);
+    expect(screen.getByTestId('ss-new-here').textContent).toBe('New session in Home');
+    await fireEvent.click(row);
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Pane App'));
+    expect(screen.queryByTestId('ss-panel')).toBeNull();
+  });
+
+  it('#1255 the list\'s last row still opens the window on Home, after the project\'s row was used', async () => {
+    seed();
+    items = items.filter((s) => s.project_id !== 'p2');
+    desk('kanban', 'p2');
+    await mount();
+    await openPanel();
+    await fireEvent.click(await screen.findByTestId('ss-new-beside'));
+    await waitFor(() => expect(screen.getByTestId('ns-sheet')).toBeTruthy());
+    await fireEvent.keyDown(screen.getByTestId('ns-name'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('ns-sheet')).toBeNull());
+    await openPanel();
+    await fireEvent.click(screen.getByTestId('ss-new-here'));
+    await waitFor(() => expect((screen.getByRole('combobox') as HTMLInputElement).value).toBe('Home'));
+  });
+
+  it('#1255 hidden sessions are past sessions, a job\'s is not, and a search shows no row', async () => {
+    seed();
+    items = items.filter((s) => s.project_id !== 'p2');
+    items.push(item({ id: 'x', title: 'Tucked', project_id: 'p2', hidden_at: '2026-12-02T00:00:00Z' }));
+    desk('kanban', 'p2');
+    const { unmount } = await mount();
+    await openPanel();
+    await waitFor(() => expect(names()).toEqual(['Home', 'Pane App']));
+    expect(newBeside(), 'it has a hidden session').toBeNull();
+    unmount();
+    resetSessionGroups();
+    items = items.filter((s) => s.id !== 'x');
+    items.push(item({ id: 'J', title: 'App job', project_id: 'p2', origin: 'schedule' }));
+    jobRows(['J', 'pending']);
+    await mount();
+    await openPanel();
+    await waitFor(() => expect(jobsGroup()).not.toBeNull());
+    expect(newBeside(), 'a job\'s session is not one of them').not.toBeNull();
+    await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'Home' } });
+    expect(newBeside()).toBeNull();
+  });
+
+  it('#1255 no row before the session list has been read, or when it could not be', async () => {
+    seed();
+    desk('kanban', 'p2');
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(api.listAllSessions).mockRejectedValue(new Error('no'));
+    await mount();
+    await openPanel();
+    await screen.findByTestId('ss-failed');
+    expect(newBeside()).toBeNull();
+    err.mockRestore();
+  });
+
+  it('#1255 a Desk project that is not in the list adds nothing', async () => {
+    seed();
+    desk('kanban', 'deleted');
+    await mount();
+    await openPanel();
+    await tick(); await tick();
+    expect(names()).toEqual(['Home']);
+    expect(newBeside()).toBeNull();
   });
 });
 
