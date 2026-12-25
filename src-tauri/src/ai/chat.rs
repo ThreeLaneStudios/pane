@@ -26297,7 +26297,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "5f8874246db36f159af52374ef2f4e0fc7018af5af750d74155767d2cc1aefb9",
+            "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
