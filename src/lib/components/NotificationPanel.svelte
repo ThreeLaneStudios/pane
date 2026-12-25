@@ -6,6 +6,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { sidebarCollapsed, activeChatThreadId } from '$lib/stores/app';
   import { navigateTo } from '$lib/services/navigation';
+  import { claimDesk } from '$lib/services/deskClaim';
   import { requestSubtaskHighlight, clearSubtaskHighlight } from '$lib/stores/pendingSubtaskHighlight';
   import { recordJobSessionEntry } from '$lib/services/jobSessionBack';
   import { openSessionInChat } from '$lib/services/openInChat';
@@ -101,8 +102,10 @@
       } else if (notif.target_kind === 'subtask') {
         // §31.2.2 subtask routing: resolve parent note, navigate there,
         // then highlight the specific subtask row (cyan ring + fading flash).
+        const isNewest = claimDesk(); // #1250: at the click
         try {
           const parentNoteId = await invoke<string | null>('get_subtask_parent_note_id', { id: notif.target_id });
+          if (!isNewest()) return;
           if (parentNoteId) {
             panelOpen = false;
             // #919: ask for the highlight first; the note's checklist flashes the

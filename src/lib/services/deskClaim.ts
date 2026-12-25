@@ -33,3 +33,13 @@ export function claimDesk(): () => boolean {
   const mine = ++newest;
   return () => mine === newest;
 }
+
+/**
+ * A check that takes no claim (#1250), for what is not a click, such as a finished reply: it cancels
+ * nothing, and it is true until something newer than this moment has happened to the Desk.
+ */
+export function deskUntouched(): () => boolean {
+  watchDesk();
+  const mine = newest;
+  return () => mine === newest;
+}
