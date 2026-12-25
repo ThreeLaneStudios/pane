@@ -2066,6 +2066,11 @@ fn complete_db_dependent_startup(
                 });
             }
 
+            // §41.6 Refresh (#1264): read each connected service's tools once per
+            // launch, in the background. `ConnectionRuntimeState` and
+            // `OAuthRefreshState` are managed above.
+            tauri::async_runtime::spawn(ai::mcp_connections::refresh_tools_at_launch(app.clone()));
+
             println!("✓ Pane v{} initialized", env!("CARGO_PKG_VERSION"));
             println!("✓ Database: ~/Pane/.pane/pane.db");
             println!("✓ Projects: ~/Pane/Projects/");

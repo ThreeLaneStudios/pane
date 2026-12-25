@@ -728,14 +728,33 @@ pub fn emit_or_update_connection_needs_reauth_notification<R: tauri::Runtime>(
     }
 }
 
-/// Not built yet: the red step of #1264.
+/// §41.6 (#1264): one notice when the read at launch put stricter labels back
+/// on a connection. `read_tools_at_launch` is the only caller, once per
+/// connection per launch, so there is no key to dedupe on: a put-back at a
+/// later launch is news of its own. It names the connection and a count,
+/// never a tool. In-app only.
 pub fn emit_connection_label_put_back_notification<R: tauri::Runtime>(
-    _app: &AppHandle<R>,
-    _db: &DbState,
-    _connection_id: &str,
-    _connection_name: &str,
-    _tool_count: usize,
+    app: &AppHandle<R>,
+    db: &DbState,
+    connection_id: &str,
+    connection_name: &str,
+    tool_count: usize,
 ) {
+    eprintln!("[notifications] connection_label_put_back: connection={} tools={}", connection_id, tool_count);
+    let tools = if tool_count == 1 { "1 tool".to_string() } else { format!("{} tools", tool_count) };
+    process_notification(
+        app,
+        db,
+        NOTIF_TYPE_CONNECTION_LABEL_PUT_BACK,
+        &format!("{}: Pane put a stricter label back", connection_name),
+        &format!("{} changed. Check Settings, Connections.", tools),
+        "system",
+        Some("connection"),
+        Some(connection_id),
+        None,
+        None,
+        false,
+    );
 }
 
 #[cfg(test)]

@@ -2821,34 +2821,182 @@ fn launch_read_log_line(connection_id: &str, class: &'static str) -> String {
     format!("[CONNECTIONS] refresh_tools_at_launch: {}, class={}", connection_id, class)
 }
 
-/// Not built yet: the red step of #1264.
+/// §41.6 Refresh (#1264): reads each switched-on, connected service's tools
+/// once, when Pane opens. Spawned by `complete_db_dependent_startup`, so
+/// start-up never waits for it. Unlike Test, a failure changes nothing.
 pub async fn refresh_tools_at_launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
-    let _ = app;
+    use tauri::Manager;
+    eprintln!("[CONNECTIONS] refresh_tools_at_launch: reading each connected service's tools once");
+    let db = app.state::<DbState>();
+    let runtime = app.state::<ConnectionRuntimeState>();
+    let oauth_refresh = app.state::<mcp_oauth::OAuthRefreshState>();
+    refresh_tools_at_launch_via(&app, db.inner(), runtime.inner(), oauth_refresh.inner(), None, |addr: String, bearer: Option<String>| async move {
+        mcp_transport::discover_with_rmcp(&addr, bearer.as_deref()).await
+    })
+    .await;
 }
 
-/// Not built yet: the red step of #1264.
+/// Test seam for `refresh_tools_at_launch`, same shape as
+/// `connection_test_via`. One service at a time, and never a second try.
 async fn refresh_tools_at_launch_via<R, D, DFut>(
-    _app: &tauri::AppHandle<R>,
-    _db: &DbState,
-    _runtime: &ConnectionRuntimeState,
-    _oauth_refresh: &mcp_oauth::OAuthRefreshState,
-    _token_client: Option<reqwest::Client>,
-    _discover: D,
+    app: &tauri::AppHandle<R>,
+    db: &DbState,
+    runtime: &ConnectionRuntimeState,
+    oauth_refresh: &mcp_oauth::OAuthRefreshState,
+    token_client: Option<reqwest::Client>,
+    mut discover: D,
 ) where
     R: tauri::Runtime,
     D: FnMut(String, Option<String>) -> DFut,
     DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, ConnectError>>,
 {
+    let Ok(ids) = connections_to_read_at_launch(db) else {
+        eprintln!("[CONNECTIONS] refresh_tools_at_launch: could not list the connections, class=db_read, no service is contacted");
+        return;
+    };
+    for id in ids {
+        // The mark comes before the request, so nothing can ask twice.
+        let first_this_launch = runtime.refreshed_this_launch.lock().is_ok_and(|mut done| done.insert(id.clone()));
+        let class = if first_this_launch {
+            read_tools_at_launch(app, db, runtime, oauth_refresh, token_client.clone(), &id, &mut discover).await.err().unwrap_or("read")
+        } else {
+            "not_first_this_launch"
+        };
+        eprintln!("{}", launch_read_log_line(&id, class));
+    }
 }
 
-/// Not built yet: the red step of #1264.
-fn finish_launch_sign_in_page_check<R: tauri::Runtime>(
-    _app: &tauri::AppHandle<R>,
-    _db: &DbState,
-    _connection_id: &str,
-    _name: &str,
-    _pages_changed: Result<bool, String>,
-) {
+fn connections_to_read_at_launch(db: &DbState) -> Result<Vec<String>, ()> {
+    let conn = db.0.lock().map_err(|_| ())?;
+    let mut stmt = conn.prepare("SELECT id FROM connections WHERE enabled = 1 AND status = 'connected' ORDER BY created_at, id").map_err(|_| ())?;
+    let ids = stmt.query_map([], |r| r.get(0)).and_then(|rows| rows.collect::<Result<Vec<String>, _>>());
+    ids.map_err(|_| ())
+}
+
+/// Reads one connection. `Err` is a fixed class for the log, and means
+/// nothing was written, except by a refused sign-in renewal, which stores its
+/// reason and raises its notice in `mcp_oauth::apply_refresh_failure`.
+async fn read_tools_at_launch<R, D, DFut>(
+    app: &tauri::AppHandle<R>,
+    db: &DbState,
+    runtime: &ConnectionRuntimeState,
+    oauth_refresh: &mcp_oauth::OAuthRefreshState,
+    token_client: Option<reqwest::Client>,
+    connection_id: &str,
+    discover: &mut D,
+) -> Result<(), &'static str>
+where
+    R: tauri::Runtime,
+    D: FnMut(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, ConnectError>>,
+{
+    let (url, name, auth_type, key) = {
+        let conn = db.0.lock().map_err(|_| "db_lock")?;
+        // Asked again at its turn: earlier services can take a while, and the
+        // user may have switched this one off since.
+        let (url, name, auth_type): (String, String, String) = conn
+            .query_row(
+                "SELECT url, name, auth_type FROM connections WHERE id = ?1 AND enabled = 1 AND status = 'connected'",
+                params![connection_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| "db_read")?
+            .ok_or("no_longer_connected")?;
+        // A sign-in connection's token is read by `run_with_one_renewal`.
+        let key = if auth_type == "oauth" {
+            None
+        } else {
+            crate::secrets::value_for_connection(&conn, connection_id).map_err(|_| "saved_key_unreadable")?
+        };
+        if auth_type == "api_key" && key.is_none() {
+            return Err("no_saved_key");
+        }
+        (url, name, auth_type, key)
+    };
+
+    let (discovered, bearer) = if auth_type == "oauth" {
+        match mcp_oauth::run_with_one_renewal(app, db, oauth_refresh, connection_id, &name, token_client, |bearer| discover(url.clone(), bearer)).await {
+            mcp_oauth::RenewalOutcome::Finished { result, bearer } => (result, bearer),
+            mcp_oauth::RenewalOutcome::RenewalRefused => return Err("renewal_refused"),
+            mcp_oauth::RenewalOutcome::SignInUnreadable => return Err("saved_sign_in_unreadable"),
+        }
+    } else {
+        (discover(url.clone(), key.clone()).await, key)
+    };
+    let discovery = discovered.map_err(|e| e.log_class())?;
+
+    let (name, put_back) = store_launch_read(db, runtime, connection_id, &url, &discovery.tools, bearer.as_deref())?;
+    if put_back > 0 {
+        crate::notifications::emit_connection_label_put_back_notification(app, db, connection_id, &name, put_back);
+    }
+    let pages_changed = mcp_oauth::recheck_endpoints_at_test(db, oauth_refresh, connection_id, &name, &url).await;
+    finish_launch_sign_in_page_check(app, db, connection_id, &name, pages_changed);
+    Ok(())
+}
+
+/// Stores a launch read through Test's own tool writer, unless the connection
+/// was switched off, disconnected, or given a new address while the service
+/// was answering. `ToolsOnly`: a launch read never sets the status. Returns
+/// the connection's current name and how many labels Pane put back.
+fn store_launch_read(
+    db: &DbState,
+    runtime: &ConnectionRuntimeState,
+    connection_id: &str,
+    url: &str,
+    tools: &[mcp_transport::DiscoveredTool],
+    bearer: Option<&str>,
+) -> Result<(String, usize), &'static str> {
+    let conn = db.0.lock().map_err(|_| "db_lock")?;
+    let name: String = conn
+        .query_row(
+            "SELECT name FROM connections WHERE id = ?1 AND enabled = 1 AND status = 'connected' AND url = ?2",
+            params![connection_id, url],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| "db_read")?
+        .ok_or("changed_while_waiting")?;
+    let labelled_by_user = tools_labelled_by_user(&conn, connection_id).map_err(|_| "db_read")?;
+    let changed = store_discovered_tools(&conn, connection_id, tools, false, bearer, AlsoCommit::ToolsOnly).map_err(|_| "local_save_failed")?;
+    // The tools are stored from here on, so a failure is logged and the read
+    // still counts.
+    if accumulate_changed_tools(runtime, connection_id, changed).is_err() {
+        eprintln!("{}", launch_read_log_line(connection_id, "changed_flag_not_kept"));
+    }
+    let put_back = match tools_labelled_by_user(&conn, connection_id) {
+        Ok(still) => labelled_by_user.difference(&still).count(),
+        Err(_) => {
+            eprintln!("{}", launch_read_log_line(connection_id, "put_back_not_counted"));
+            0
+        }
+    };
+    Ok((name, put_back))
+}
+
+/// The service's names of a connection's tools whose label the user chose.
+fn tools_labelled_by_user(conn: &Connection, connection_id: &str) -> Result<HashSet<String>, rusqlite::Error> {
+    conn.prepare("SELECT remote_name FROM connection_tools WHERE connection_id = ?1 AND label_source = 'user'")?
+        .query_map(params![connection_id], |r| r.get(0))?
+        .collect()
+}
+
+/// The sign-in page check has ended the sign-in when it returns `true`, but it
+/// raises no notice, because Test shows the result on screen. At launch nobody
+/// is looking, so the one failure writer stores the same reason and raises the
+/// "sign in again" notice (Matt's ruling 2, #1264).
+fn finish_launch_sign_in_page_check<R: tauri::Runtime>(app: &tauri::AppHandle<R>, db: &DbState, connection_id: &str, name: &str, pages_changed: Result<bool, String>) {
+    match pages_changed {
+        Ok(false) => {}
+        Ok(true) => {
+            let failure = mcp_oauth::RefreshFailure {
+                reason: mcp_oauth::RefreshFailureReason::EndpointsChanged,
+                detail: "found by the check at launch".to_string(),
+            };
+            mcp_oauth::apply_refresh_failure(app, db, connection_id, name, &failure);
+        }
+        Err(_) => eprintln!("{}", launch_read_log_line(connection_id, "sign_in_page_check_failed")),
+    }
 }
 
 /// Test seam for `connection_rebind_key` below, as `connection_test_via`.

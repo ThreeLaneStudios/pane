@@ -2106,7 +2106,8 @@ async fn exchange_refresh_token(
         .await
         .map_err(|e| match refresh_transport_not_reached(&e) {
             Some(class) => RefreshExchangeError::NotReached(class),
-            None => RefreshExchangeError::Rejected(format!("the refresh request failed: {}", e)),
+            // The detail is logged, and the error's own text carries the address.
+            None => RefreshExchangeError::Rejected(format!("the refresh request failed: {}", e.without_url())),
         })?;
 
     let status = response.status();
@@ -2124,7 +2125,11 @@ async fn exchange_refresh_token(
         Err(e) if e.is_timeout() => return Err(RefreshExchangeError::NotReached("transport_timeout")),
         Err(_) => String::new(),
     };
-    serde_json::from_str(&text).map_err(|e| RefreshExchangeError::Rejected(format!("couldn't parse the refresh response: {}", e)))
+    // The parse error's own text can quote what the service sent, which here may
+    // be a token, so only its class and place are kept.
+    serde_json::from_str(&text).map_err(|e| {
+        RefreshExchangeError::Rejected(format!("couldn't parse the refresh response: class={:?}, line={}, column={}", e.classify(), e.line(), e.column()))
+    })
 }
 
 /// Piece 5's whole mechanism, shared by the production entry point
