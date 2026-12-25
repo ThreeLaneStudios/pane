@@ -10,8 +10,10 @@
    * button names the place ("Open <project>", or "Go to Home") and opens the item asked for.
    */
   import { onDestroy, onMount, untrack } from 'svelte';
+  import { get } from 'svelte/store';
   import * as api from '$lib/api';
-  import { projects } from '$lib/stores/app';
+  import { activeChatThreadId, projects } from '$lib/stores/app';
+  import { claimDesk } from '$lib/services/deskClaim';
   import { canvasState } from '$lib/stores/canvas';
   import { today } from '$lib/stores/today';
   import { ENTITY_CATEGORY, ENTITY_NOTE, ENTITY_PROJECT, ENTITY_SHEET, subscribeDataChanged } from '$lib/refreshEvent';
@@ -114,6 +116,9 @@
     button.focus();
     if (showing || gone) return;
     const click = nextChipClick();
+    // #1250 (§42.2): the chip has its own waits, so it counts from its own click.
+    const isNewest = claimDesk();
+    const session = get(activeChatThreadId);
     if (noteId) {
       await checkNote(noteId, true);
       if (noteGone) return;
@@ -130,7 +135,7 @@
         console.warn('[HISTORY-CHIP] Could not check the project:', projectId, e);
       }
     }
-    if (!isLatestChipClick(click)) return;
+    if (!isLatestChipClick(click) || !isNewest() || get(activeChatThreadId) !== session) return;
     console.log('[HISTORY-CHIP] Open:', target.view);
     onOpen(chipNavigation(target, $projects, note));
   }

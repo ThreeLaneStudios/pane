@@ -57,8 +57,13 @@ export interface ScheduledJobRow {
    *  and due and the Concurrent jobs limit is reached. Optional so older
    *  fixtures type-check; absent reads as false. */
   queued?: boolean;
-  /** #939, #1216: a finished job that still needs the user: it needs an OK
-   *  or was blocked. `list_scheduled_jobs` sets it; the row is listed under Active.
+  /** #1219: why the job's last run did not do its work, as one of the codes
+   *  in `FAILURE_LINES`. Null once the user dismisses it, runs it again, or
+   *  edits it, or a later run does its work. The page reads this, never the
+   *  stored text in `last_error`. Absent reads as null. */
+  failure?: string | null;
+  /** #939, #1216, #1219: a finished job that still needs the user: it needs an
+   *  OK, was blocked, or failed. `list_scheduled_jobs` sets it; the row is listed under Active.
    *  Optional so older fixtures type-check; absent reads as false. */
   waiting_on_you?: boolean;
 }
@@ -101,7 +106,7 @@ export function partitionScheduledJobs(
   rows: ScheduledJobRow[]
 ): { active: ScheduledJobRow[]; done: ScheduledJobRow[] } {
   // #939 (spec runtime.md 36.3.8): the one exception to "driven by status".
-  // A finished job that needs an OK or was blocked is listed under Active until
+  // A finished job that needs an OK, was blocked, or failed is listed under Active until
   // the user deals with it (#1216, #1219). The backend decides it
   // (`waiting_on_you`), never this function by guessing.
   const waiting = (r: ScheduledJobRow) => isDoneStatus(r.status) && r.waiting_on_you === true;
@@ -113,18 +118,13 @@ export function partitionScheduledJobs(
 /**
  * Row visual state — maps 1:1 to the design sheet's left-border/status-pill
  * classes (`sched.css`: `.sc.k-run` teal, `.sc.k-miss` amber, `.sc.k-fail`
- * red, `.sc.k-pause` dimmed, no stripe for a healthy "Active" row — the
+ * amber since #1219, `.sc.k-pause` dimmed, no stripe for a healthy "Active" row — the
  * fifth row state the Notes section calls out explicitly: "a healthy,
  * waiting schedule... the neutral pill with a green dot").
  *
- * The design sheet's Active tab (1a) shows a row with a RED "Failed"
- * badge ("Weekly review") that still has a future `next_run_at` — this is
- * NOT `agent_jobs.status = 'failed'` (that status is terminal, Done-tab
- * only, per §36.3.8's own partition). It's §36.3.4 Ruling 3's per-firing
- * failure signal on a recurring/heartbeat job that is STILL `'pending'`
- * (self-heals at the next scheduled firing — only the 3rd consecutive
- * failure flips `status` to the terminal `'failed'`): `last_error`
- * non-NULL while `status` is still an Active one. "Missed" is the
+ * "Failed" on the Active tab (#1219, Matt, Dec 25: amber) is a job whose last
+ * run did not do its work (`failure`): one that finished and waits for the
+ * user, or a repeating one that is still scheduled. "Missed" is the
  * analogous non-terminal signal (`missed_count > 0`). `paused` overrides
  * both (Notes: "Paused rows dim instead" of showing a color stripe).
  */
@@ -135,33 +135,57 @@ export type RowVisualState = 'running' | 'missed' | 'failed' | 'paused' | 'needs
 export function rowJobState(row: ScheduledJobRow): Exclude<RowVisualState, 'needs_ok' | 'blocked'> {
   if (row.status === 'running') return 'running';
   if (row.status === 'paused') return 'paused';
-  if (isActiveStatus(row.status) && row.last_error) return 'failed';
+  if (isActiveStatus(row.status) && row.failure) return 'failed';
   if (isActiveStatus(row.status) && row.missed_count > 0) return 'missed';
   if (isDoneStatus(row.status)) return 'done';
   return 'active';
 }
 
 /** #1200, #1219 (spec 41.9): what the pill says: Needs your OK, then Blocked,
- *  then the job's own state, on either tab. The pill, the row's buttons, the
+ *  then Failed for a finished job that waits on the user, then the job's own
+ *  state, on either tab. The pill, the row's buttons, the
  *  sort, Queued, Starting, and the menu's count read this. */
 export function rowVisualState(row: ScheduledJobRow): RowVisualState {
   if (row.needs_ok) return 'needs_ok';
-  return row.blocked ? 'blocked' : rowJobState(row);
+  if (row.blocked) return 'blocked';
+  return row.waiting_on_you && row.failure ? 'failed' : rowJobState(row);
 }
 
-/** The pill is amber and waits on the user, whatever the job itself is doing. */
+/** The pill is amber and the row counts in the menu's amber number (#1219). */
 export function waitsOnUser(state: RowVisualState): boolean {
+  return hasOpenRequest(state) || state === 'failed';
+}
+
+/** The row waits for an answer about a tool. It comes before Queued and
+ *  Starting; a failure does not, as the job is already on its way again. */
+export function hasOpenRequest(state: RowVisualState): boolean {
   return state === 'needs_ok' || state === 'blocked';
+}
+
+/** #1219: the line under a failed row, one per code (Matt, Dec 25). */
+const FAILURE_LINES: Record<string, string> = {
+  failed: 'The run failed. Open the session to see why.',
+  not_done: 'The agent said it could not do this. Open the session to see why.',
+  timed_out: 'The run stopped because nothing happened for too long.',
+  limit: 'The run reached its limit of tool calls before it finished.',
+  empty: 'The run ended without doing anything.',
+  interrupted: 'The run was cut off before it finished.',
+  could_not_run: 'Pane could not run this job.',
+};
+
+export function failureLine(code: string): string {
+  return FAILURE_LINES[code] ?? FAILURE_LINES.could_not_run;
 }
 
 /** §36.3.8/Notes: "Row sort is one flat list: failed and missed first,
  *  then by next run, paused last." #927: a row showing "Needs your OK" comes
- *  before all of them, then one showing "Blocked" (#1219). */
+ *  before all of them, then one showing "Blocked", then "Failed" (#1219). */
 function activeSortRank(row: ScheduledJobRow): number {
   const state = rowVisualState(row);
-  if (state === 'needs_ok') return -2;
-  if (state === 'blocked') return -1;
-  if (state === 'failed' || state === 'missed') return 0;
+  if (state === 'needs_ok') return -3;
+  if (state === 'blocked') return -2;
+  if (state === 'failed') return -1;
+  if (state === 'missed') return 0;
   if (state === 'paused') return 2;
   return 1;
 }
@@ -221,7 +245,7 @@ export function isDueToStart(row: ScheduledJobRow, now: Date = new Date()): bool
  *  guesses the limit. A running row is never queued, and neither is a row
  *  that needs the user's OK or is blocked. */
 export function isQueued(row: ScheduledJobRow): boolean {
-  return row.queued === true && row.status === 'pending' && !waitsOnUser(rowVisualState(row));
+  return row.queued === true && row.status === 'pending' && !hasOpenRequest(rowVisualState(row));
 }
 
 /** Zero-padded 24-hour `HH:MM` — Matt's explicit override of the design
@@ -464,7 +488,7 @@ export function formatLastRun(row: ScheduledJobRow, now: Date = new Date()): str
   if (row.status === 'running') return 'Running now';
   if (!row.started_at && !row.finished_at) return 'Not run yet';
   const when = formatScheduleDateTime(row.finished_at ?? row.started_at, now);
-  if (row.status === 'failed' || row.last_error) return `${when} · failed`;
+  if (row.status === 'failed' || row.failure) return `${when} · failed`;
   if (row.missed_count > 0) return `${when} · ${row.missed_count} missed`;
   return when;
 }

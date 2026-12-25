@@ -6579,6 +6579,93 @@ for (const side of SIDES) {
     await expect(page.locator('[data-job-id="blocked"] .st')).toHaveText('Completed');
     await expect(page.locator('[data-job-id="blocked"] button')).toHaveCount(1);
   });
+
+  test(`#1219 a failed one-time job: in Active in the warning colour, Dismiss moves it to Done, the count drops (chat ${side})`, async ({ page }) => {
+    const plain = { ...JOB_ROWS_927[1], status: 'pending' };
+    const rows = [
+      { ...plain, id: 'soon', title: 'Morning brief' },
+      { ...plain, id: 'missed', title: 'Follow-ups', missed_count: 2 },
+      { ...plain, id: 'again', title: 'Weekly review', failure: 'timed_out' },
+      { ...plain, id: 'failed', title: 'Water the plants', status: 'failed', kind: 'once', cron: null, run_at: '2026-12-22T14:12', next_run_at: '2026-12-22 19:12:00', failure: 'not_done', waiting_on_you: true },
+    ];
+    await startJobs927(page, side, { width: 1440, height: 900 }, rows);
+    // Dismiss clears the mark, so the next read of the list no longer says the job waits.
+    await page.evaluate((all) => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__dismissed = [];
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd === 'consent_dismiss_blocked') { w.__dismissed.push(args.jobId); return null; }
+        if (cmd === 'list_scheduled_jobs') return all.map((r: any) => (w.__dismissed.includes(r.id) ? { ...r, failure: null, waiting_on_you: false } : r));
+        return inner(cmd, args);
+      };
+    }, rows as any);
+    const badge = page.locator('[data-testid="jobs-badge"]');
+    await expect(badge).toHaveText('4');
+    await expect(badge).toHaveAttribute('aria-label', '4 active, 0 need your OK, 2 failed');
+    await openJobs927(page, 4);
+
+    const read = (id: string) => page.evaluate((id) => {
+      const row = document.querySelector(`[data-job-id="${id}"]`) as HTMLElement;
+      const token = (name: string, prop: 'color' | 'backgroundColor') => {
+        const t = document.createElement('i');
+        t.style[prop] = `var(${name})`;
+        document.body.appendChild(t);
+        const c = getComputedStyle(t)[prop];
+        t.remove();
+        return c;
+      };
+      const box = (el: Element) => { const b = el.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+      const pill = row.querySelector('.st') as HTMLElement;
+      const note = row.querySelector('[data-testid="failure-note"]');
+      return {
+        words: (pill.textContent ?? '').replace(/\s+/g, ' ').trim(), pill: getComputedStyle(pill).color,
+        warning: token('--status-warning', 'color'), danger: token('--status-danger', 'color'), edge: getComputedStyle(row).borderLeftColor,
+        count: getComputedStyle(document.querySelector('[data-testid="jobs-badge"]')!).backgroundColor, amber: token('--status-warning', 'backgroundColor'),
+        note: note?.textContent?.trim() ?? null, row: box(row),
+        boxes: [...Array.from(row.querySelectorAll('.sc-acts button, .sc-acts .lnk')), ...(note ? [note] : [])].map(box),
+        buttons: Array.from(row.querySelectorAll('button')).map((b) => b.getAttribute('title') ?? b.textContent!.trim()),
+      };
+    }, id);
+    const check = async (where: string) => {
+      const order = await page.locator('[data-testid="scheduled-row"]').evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.jobId));
+      expect(order.slice(0, 2).sort(), `failed jobs come before missed and the rest, ${where}`).toEqual(['again', 'failed']);
+      expect(order.slice(2), where).toEqual(['missed', 'soon']);
+      for (const [id, line, buttons] of [
+        ['failed', 'The agent said it could not do this. Open the session to see why.', ['Run now', 'Edit', 'Dismiss', 'Delete (removes job and session)']],
+        ['again', 'The run stopped because nothing happened for too long.', ['Run now', 'Edit', 'Pause', 'Dismiss', 'Delete']],
+      ] as const) {
+        const r = await read(id);
+        const note = `${id}, ${where}: ${JSON.stringify(r)}`;
+        expect(r.words, note).toBe('Failed');
+        expect(r.pill, `the pill is the warning colour: ${note}`).toBe(r.warning);
+        expect(r.edge, `no red edge: ${note}`).not.toBe(r.danger);
+        expect(r.count, `the menu's count is amber: ${note}`).toBe(r.amber);
+        expect(r.note, note).toBe(line);
+        expect(r.buttons, note).toEqual(buttons);
+        for (const [i, c] of r.boxes.entries()) {
+          expect(c.left >= r.row.left - EPS925 && c.right <= r.row.right + EPS925 && c.bottom <= r.row.bottom + EPS925, `control or line ${i} is inside its row: ${note}`).toBe(true);
+          for (const other of r.boxes.slice(i + 1)) expect(intersects(c, other), `controls and line do not overlap: ${note}`).toBe(false);
+        }
+      }
+      const b = await jobsBoxes927(page);
+      expect(b.bodyScrollWidth, `no sideways scroll, ${where}: ${b.bodyScrollWidth} against ${b.bodyClientWidth}`).toBeLessThanOrEqual(b.bodyClientWidth);
+    };
+    await check('1440 wide');
+    const t = await tokens925(page);
+    await setFrameWidth(page, t.deskMin);
+    await check(`the Desk's narrowest (${t.deskMin})`);
+
+    await page.locator('[data-job-id="failed"] [data-testid="dismiss-btn"]').click();
+    await expect(page.locator('[data-job-id="failed"]')).toHaveCount(0);
+    await expect(badge).toHaveText('3');
+    await expect(badge).toHaveAttribute('aria-label', '3 active, 0 need your OK, 1 failed');
+    expect(await page.evaluate(() => (window as any).__dismissed), 'one click, one call, for this job').toEqual(['failed']);
+    await page.getByRole('tab', { name: /Done/ }).click();
+    const done = await read('failed');
+    expect([done.words, done.pill, done.note], JSON.stringify(done)).toEqual(['Failed', done.danger, null]);
+    await expect(page.locator('[data-job-id="failed"] button')).toHaveCount(1);
+  });
 }
 
 /**
