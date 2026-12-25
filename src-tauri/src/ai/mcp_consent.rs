@@ -14,7 +14,8 @@
 //! Build PR 4d adds the request's one bell (rung by `raise_consent_request`)
 //! and `run_rang_consent_bell`, the read the scheduler uses to give a
 //! blocked run that bell instead of "finished". #1219 adds Dismiss
-//! (`consent_dismiss_blocked`), a fifth command, for a blocked job's row.
+//! (`consent_dismiss_blocked`), a fifth command, for a blocked or failed
+//! job's row.
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
@@ -855,7 +856,9 @@ pub fn consent_request_dismiss<R: tauri::Runtime>(
     Ok(())
 }
 
-/// "Dismiss" on a blocked job's row (#1219, §41.9). Frontend-invoked only.
+/// "Dismiss" on a blocked or failed job's row (#1219, §41.9): closes the job's
+/// open blocked requests and clears the mark of its last failure, both or
+/// neither. Frontend-invoked only.
 #[tauri::command]
 pub fn consent_dismiss_blocked<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -865,7 +868,10 @@ pub fn consent_dismiss_blocked<R: tauri::Runtime>(
     eprintln!("[CONSENT] consent_dismiss_blocked: job={}", job_id);
     {
         let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
-        dismiss_blocked_requests(&conn, &job_id)?;
+        let tx = conn.unchecked_transaction().map_err(|_| action_failed("dismiss_begin"))?;
+        dismiss_blocked_requests(&tx, &job_id)?;
+        crate::ai::scheduler::clear_last_failure(&tx, &job_id).map_err(|_| action_failed("dismiss_clear_failure"))?;
+        tx.commit().map_err(|_| action_failed("dismiss_commit"))?;
     }
     emit_consent_changed_for_job(&app, &job_id);
     Ok(())
@@ -2231,6 +2237,52 @@ mod tests {
             });
         }
         assert!(events.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the page and the cards are told");
+    }
+
+    /// Dismiss, through the command the page calls, on a job that failed: its
+    /// mark goes and its status and its strikes stay, so the row reads Failed
+    /// on Done, and a repeating job still stops at its third failure. Another
+    /// job's mark stays. Mutation: clear the strikes too, or drop the job
+    /// filter, and this reddens.
+    #[test]
+    fn dismiss_moves_a_failed_job_to_done_1219() {
+        let conn = setup_db();
+        seed_job(&conn, "once", "once", "failed", "One");
+        seed_job(&conn, "daily", "recurring", "pending", "Two");
+        seed_job(&conn, "other", "once", "failed", "Three");
+        conn.execute("UPDATE agent_jobs SET last_error = 'reason', consecutive_failures = 2, last_failed_at = '2026-01-01 00:00:00'", []).unwrap();
+        let app = app_with(conn);
+        let events = event_counter(&app);
+        let mark = |id: &str| -> (String, Option<String>, i64, Option<String>) {
+            with_conn(&app, |c| {
+                c.query_row("SELECT status, last_error, consecutive_failures, last_failed_at FROM agent_jobs WHERE id = ?1", params![id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .unwrap()
+            })
+        };
+        let since = Some("2026-01-01 00:00:00".to_string());
+        for (id, status) in [("once", "failed"), ("daily", "pending")] {
+            consent_dismiss_blocked(app.handle().clone(), id.to_string(), app.state::<DbState>()).expect("dismiss");
+            assert_eq!(mark(id), (status.to_string(), None, 2, since.clone()), "{}", id);
+        }
+        assert_eq!(mark("other").1.as_deref(), Some("reason"), "another job's mark stays");
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2, "the page is told each time");
+    }
+
+    /// Both writes of a Dismiss or neither: when the mark cannot be cleared,
+    /// the blocked request stays open too, and only the fixed line comes back.
+    #[test]
+    fn a_dismiss_that_fails_halfway_changes_nothing_1219() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "failed", "One");
+        conn.execute("UPDATE agent_jobs SET last_error = 'reason'", []).unwrap();
+        let blocked = delete_request_of(&conn, "run-1", "job-1");
+        conn.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON agent_jobs BEGIN SELECT RAISE(ABORT, 'secret driver text'); END;").unwrap();
+        let app = app_with(conn);
+        let err = consent_dismiss_blocked(app.handle().clone(), "job-1".to_string(), app.state::<DbState>()).expect_err("the write is refused");
+        assert_only(&err, LINE_ACTION_FAILED);
+        with_conn(&app, |c| assert_eq!(state_of(c, &blocked), (None, None), "the request stays open"));
     }
 
     /// A failed Dismiss returns the fixed line, never lock or database text.

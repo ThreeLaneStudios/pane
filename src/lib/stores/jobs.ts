@@ -72,13 +72,14 @@ export async function refreshJobs(): Promise<void> {
   }
 }
 
-/** The menu's numbers: the Active tab's rows, and those among them whose pill says "Needs your OK"
- *  or "Blocked" (#1219). */
-export function jobBadge(rows: ScheduledJobRow[]): { active: number; needsOk: number; blocked: number } {
+/** The menu's numbers: the Active tab's rows, and those among them whose pill says "Needs your OK",
+ *  "Blocked", or "Failed" (#1219). */
+export function jobBadge(rows: ScheduledJobRow[]): { active: number; needsOk: number; blocked: number; failed: number } {
   const states = partitionScheduledJobs(rows).active.map(rowVisualState);
   return {
     active: states.length,
     needsOk: states.filter((s) => s === 'needs_ok').length,
     blocked: states.filter((s) => s === 'blocked').length,
+    failed: states.filter((s) => s === 'failed').length,
   };
 }

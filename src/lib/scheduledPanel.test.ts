@@ -152,25 +152,20 @@ describe('#3050 PR 8 — rowVisualState (the fifth row state: Active)', () => {
   it('running -> "running" (teal left border)', () => {
     expect(rowVisualState(row({ status: 'running' }))).toBe('running');
   });
-  it('a non-terminal recurring/heartbeat firing failure (status still pending, last_error set) -> "failed" (red left border), even with a positive missed_count — Ruling 3\'s self-heals-at-next-firing case, NOT the terminal Done-tab status', () => {
-    expect(rowVisualState(row({ status: 'pending', last_error: 'boom', missed_count: 2 }))).toBe('failed');
+  it('a non-terminal recurring/heartbeat firing failure (status still pending, failure set) -> "failed" (amber left border, #1219), even with a positive missed_count — Ruling 3\'s self-heals-at-next-firing case, NOT the terminal Done-tab status', () => {
+    expect(rowVisualState(row({ status: 'pending', failure: 'failed', missed_count: 2 }))).toBe('failed');
   });
-  it('a TERMINAL status=\'failed\' row (Done tab) is "done", not "failed" — the red stripe is only for a still-Active row', () => {
+  it('a TERMINAL status=\'failed\' row (Done tab) is "done", not "failed"', () => {
     expect(rowVisualState(row({ status: 'failed' }))).toBe('done');
   });
   /** Reed's audit (PR #3116, §3): the test above doesn't actually exercise
-   *  the `isActiveStatus()` guard — the `row()` fixture defaults
-   *  `last_error: null`, so a mutation that drops the guard entirely
-   *  (`if (row.last_error) return 'failed';`) stays green regardless,
-   *  because `last_error` is null either way. The backend's own write site
-   *  (`scheduler.rs`'s 3rd-consecutive-failure path) sets `status='failed'`
-   *  and `last_error` TOGETHER — a real terminal-failed row always has
-   *  `last_error` set — so THIS is the fixture that actually distinguishes
-   *  "terminal Done row with last_error" from "still-Active row with
-   *  last_error": both have `last_error` non-null; only `status` differs,
-   *  and the assertion must still land on 'done', not 'failed'. */
-  it('a TERMINAL status=\'failed\' row that ALSO carries last_error (the real backend write shape) is still "done", not "failed" — pins the isActiveStatus() guard', () => {
-    expect(rowVisualState(row({ status: 'failed', last_error: 'provider error — see the job\'s own transcript/report-back text for detail' }))).toBe('done');
+   *  the `isActiveStatus()` guard, because the fixture has no `failure`.
+   *  #1219: a finished failed row with a `failure` waits in Active and reads
+   *  "failed"; one the backend does not call waiting (a helper job) is on
+   *  Done and stays "done", though its `failure` is still set. */
+  it('a TERMINAL status=\'failed\' row that ALSO carries a failure is "failed" only while it waits on the user (#1219)', () => {
+    expect(rowVisualState(row({ status: 'failed', failure: 'failed', waiting_on_you: true }))).toBe('failed');
+    expect(rowVisualState(row({ status: 'failed', failure: 'failed', waiting_on_you: false }))).toBe('done');
   });
   it('paused -> "paused" (dimmed) even with a positive missed_count', () => {
     expect(rowVisualState(row({ status: 'paused', missed_count: 1 }))).toBe('paused');
@@ -189,14 +184,13 @@ describe('#3050 PR 8 — sortActiveRows (failed+missed first, then next run, pau
     const rows = [
       row({ id: 'paused', status: 'paused' }),
       row({ id: 'healthy', status: 'pending', next_run_at: '2026-11-02 09:00:00' }),
-      row({ id: 'failed', status: 'pending', last_error: 'boom', next_run_at: '2026-11-02 09:00:00' }),
+      row({ id: 'failed', status: 'pending', failure: 'failed', next_run_at: '2026-11-02 09:00:00' }),
       row({ id: 'missed', status: 'pending', missed_count: 3, next_run_at: '2026-10-29 18:00:00' }),
       row({ id: 'running', status: 'running', next_run_at: '2026-10-29 20:00:00' }),
     ];
     const sorted = sortActiveRows(rows).map((r) => r.id);
-    // failed+missed group first (any order between them is fine — not asserted),
-    // then healthy/running by next_run_at, paused always last.
-    expect(sorted.slice(0, 2).sort()).toEqual(['failed', 'missed'].sort());
+    // #1219: failed, then missed, then healthy/running by next_run_at, paused always last.
+    expect(sorted.slice(0, 2)).toEqual(['failed', 'missed']);
     expect(sorted.slice(2, 4)).toEqual(['running', 'healthy']);
     expect(sorted[4]).toBe('paused');
   });
@@ -297,7 +291,7 @@ describe('#3050 PR 8 — 24-hour time formatting (Matt\'s override of the sheet\
 
   it('formatLastRun appends "· failed" for a failed last run', () => {
     expect(
-      formatLastRun(row({ status: 'failed', finished_at: toStoredUtc(localAt(9, 0)), last_error: 'boom' }), now)
+      formatLastRun(row({ status: 'failed', finished_at: toStoredUtc(localAt(9, 0)), failure: 'failed' }), now)
     ).toBe('Today 09:00 · failed');
   });
 

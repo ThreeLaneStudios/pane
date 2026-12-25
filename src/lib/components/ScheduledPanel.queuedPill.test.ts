@@ -130,6 +130,18 @@ describe('ScheduledPanel: Queued pill (#834)', () => {
     expect(pillText(utils.container)).toBe('Queued');
   });
 
+  /// #1219. Mutation: let the amber "Failed" win over the wait, and this reddens.
+  it('a failed repeating job that is due says "Queued", then "Starting…" after Run now, not "Failed"', async () => {
+    listScheduledJobsMock.mockResolvedValue([activeRow({ kind: 'recurring', next_run_at: PAST, queued: true, failure: 'failed' })]);
+    const utils = render(ScheduledPanel, {});
+    await waitFor(() => expect(pillText(utils.container)).toBe('Queued'));
+    expect(utils.container.querySelector('[data-testid="queued-note"]')).toBeTruthy();
+    expect(utils.container.querySelector('[data-testid="failure-note"]')).toBeNull();
+    listScheduledJobsMock.mockResolvedValue([activeRow({ kind: 'recurring', next_run_at: PAST, failure: 'failed' })]);
+    await fireEvent.click(utils.getAllByTitle('Run now')[0]);
+    await waitFor(() => expect(pillText(utils.container)).toBe('Starting…'));
+  });
+
   it('a running row is Running even if the flag is stale', async () => {
     listScheduledJobsMock.mockResolvedValue([activeRow({ next_run_at: PAST, status: 'running', queued: true })]);
     const utils = render(ScheduledPanel, {});
