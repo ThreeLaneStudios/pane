@@ -375,6 +375,15 @@
     return '#c9c9d2';
   }
 
+  const LABEL_WORDS: Record<string, string> = { reads: 'Reads', acts: 'Acts', deletes: 'Deletes' };
+
+  /** #1220: what the service says about this tool, only when Pane knows it
+   *  and it differs from the label in use. */
+  function serviceSays(tool: ConnectionToolRow): string | null {
+    if (!tool.service_label || tool.service_label === tool.label) return null;
+    return LABEL_WORDS[tool.service_label] ?? null;
+  }
+
   function dialogKeydown(onEnter: () => void, onEscape: () => void) {
     return (e: KeyboardEvent) => {
       if (e.key === 'Enter') {
@@ -564,6 +573,7 @@
                   {#if tool.changed}<span class="pill amber-pill">Changed</span>{/if}
                 </div>
                 <div class="tool-desc">{tool.description}</div>
+                {#if serviceSays(tool)}<div class="tool-desc" data-testid="tool-service-label">Service says: {serviceSays(tool)}</div>{/if}
               </div>
               <select
                 aria-label="Label"

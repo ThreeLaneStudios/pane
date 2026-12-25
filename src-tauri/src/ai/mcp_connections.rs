@@ -722,7 +722,7 @@ fn connection_detail_impl(
 
     let mut stmt = conn
         .prepare(
-            "SELECT remote_name, pane_name, description, label, label_source, enabled
+            "SELECT remote_name, pane_name, description, label, label_source, enabled, content_hash
              FROM connection_tools WHERE connection_id = ?1 ORDER BY remote_name COLLATE NOCASE, remote_name",
         )
         .map_err(|e| format!("connection_detail: prepare tools failed: {}", e))?;
@@ -735,7 +735,10 @@ fn connection_detail_impl(
                 description: row.get(2)?,
                 label: row.get(3)?,
                 label_source: row.get(4)?,
-                service_label: None,
+                service_label: row
+                    .get::<_, Option<String>>(6)?
+                    .and_then(|stored| split_content_hash(&stored).1)
+                    .map(|l| l.as_db_str().to_string()),
                 enabled: row.get::<_, i64>(5)? != 0,
                 changed: false,
             })
@@ -2065,12 +2068,14 @@ where
 /// Writes discovered tools: insert new ones at the hinted label
 /// (`label_source = 'service'`), and for EXISTING rows, update
 /// description/input_schema/content_hash in place while applying
-/// tighten-never-loosen to a `service`-sourced label and leaving a
-/// `user`-sourced label untouched entirely (§41.6). `is_first_connect`
-/// skips the "changed" computation (every tool is new — nothing to diff
-/// against). Returns the set of pane_names whose content_hash changed on
-/// this call (the "3 tools changed since you connected" input), for the
-/// caller to fold into `ConnectionRuntimeState`.
+/// tighten-never-loosen to a `service`-sourced label. A `user`-sourced
+/// label is kept, unless it is looser than what the service says now and
+/// the tool changed since (§41.6, #1220, `looser_user_label_expired`).
+/// `is_first_connect` skips the "changed" computation (every tool is new —
+/// nothing to diff against). Returns the set of pane_names whose definition
+/// changed, or whose user label was put back, on this call (the "3 tools
+/// changed since you connected" input), for the caller to fold into
+/// `ConnectionRuntimeState`.
 ///
 /// `bearer_key` — finding 2, PR 2 fix session: the AUTHENTICATED discovery
 /// call that produced `discovered` just sent this exact value to the
@@ -2225,6 +2230,31 @@ fn new_pane_name(conn: &Connection, slug: &str, connection_id: &str, remote_name
     Err(format!("new_pane_name: no free name for a tool of connection {}", connection_id))
 }
 
+/// §41.2 (#1220): `connection_tools.content_hash` holds the definition hash
+/// and what the service said about the tool at the same read, for example
+/// `ab12...:deletes`.
+fn stored_content_hash(definition_hash: &str, service_label: Label) -> String {
+    format!("{}:{}", definition_hash, service_label.as_db_str())
+}
+
+/// The two halves of a stored `content_hash`. A row stored before #1220 has
+/// no `:` and its service label is not known, so it is `None`, never a guess.
+fn split_content_hash(stored: &str) -> (&str, Option<Label>) {
+    match stored.split_once(':') {
+        Some((definition_hash, label)) => (definition_hash, Label::from_db_str(label)),
+        None => (stored, None),
+    }
+}
+
+/// §41.6 (#1220): whether a label the user chose no longer holds. Only a
+/// label looser than what the service says now can expire, and only when the
+/// tool is not the one it was chosen for: its definition changed, or the
+/// service's own label got stricter since the last read.
+fn looser_user_label_expired(user_label: Label, hinted: Label, last_service_label: Option<Label>, definition_changed: bool) -> bool {
+    let hint_tightened = last_service_label.is_some_and(|last| hinted > last);
+    user_label < hinted && (definition_changed || hint_tightened)
+}
+
 fn write_discovered_tools(
     conn: &Connection,
     connection_id: &str,
@@ -2263,17 +2293,29 @@ fn write_discovered_tools(
                         description,
                         tool.input_schema.to_string(),
                         tool.hinted_label.as_db_str(),
-                        tool.content_hash,
+                        stored_content_hash(&tool.content_hash, tool.hinted_label),
                     ],
                 )
                 .map_err(|e| format!("upsert_discovered_tools: insert failed: {}", e))?;
             }
-            Some((old_label, label_source, old_hash, existing_pane_name)) => {
-                let new_label = if label_source == "user" {
-                    old_label
+            Some((old_label, label_source, old_stored_hash, existing_pane_name)) => {
+                let (old_definition, last_service_label) = split_content_hash(&old_stored_hash);
+                let definition_changed = old_definition != tool.content_hash;
+                let current = Label::from_db_str(&old_label).unwrap_or(Label::Acts);
+                let label_put_back = label_source == "user"
+                    && looser_user_label_expired(current, tool.hinted_label, last_service_label, definition_changed);
+                let (new_label, new_label_source) = if label_put_back {
+                    eprintln!(
+                        "[CONNECTIONS] write_discovered_tools: a changed tool of {} goes back from the user's label {} to the service's {}",
+                        connection_id,
+                        old_label,
+                        tool.hinted_label.as_db_str()
+                    );
+                    (tool.hinted_label.as_db_str().to_string(), "service".to_string())
+                } else if label_source == "user" {
+                    (old_label, label_source)
                 } else {
-                    let current = Label::from_db_str(&old_label).unwrap_or(Label::Acts);
-                    mcp_transport::tighten(current, tool.hinted_label).as_db_str().to_string()
+                    (mcp_transport::tighten(current, tool.hinted_label).as_db_str().to_string(), label_source)
                 };
                 // Rule 4: a stored name is stable. Rule 5: a legacy bare
                 // row (stored name equals the service's name) is renamed
@@ -2291,20 +2333,22 @@ fn write_discovered_tools(
                 conn.execute(
                     "UPDATE connection_tools
                      SET description = ?1, input_schema = ?2, content_hash = ?3, label = ?4, pane_name = ?5,
-                         updated_at = datetime('now')
+                         label_source = ?8, updated_at = datetime('now')
                      WHERE connection_id = ?6 AND remote_name = ?7",
                     params![
                         description,
                         tool.input_schema.to_string(),
-                        tool.content_hash,
+                        stored_content_hash(&tool.content_hash, tool.hinted_label),
                         new_label,
                         pane_name,
                         connection_id,
                         tool.remote_name,
+                        new_label_source,
                     ],
                 )
                 .map_err(|e| format!("upsert_discovered_tools: update failed: {}", e))?;
-                if !is_first_connect && old_hash != tool.content_hash {
+                // A label Pane put back is always reported, so the user sees it.
+                if label_put_back || (!is_first_connect && definition_changed) {
                     changed.insert(pane_name);
                 }
             }
