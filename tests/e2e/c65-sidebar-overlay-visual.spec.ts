@@ -787,12 +787,14 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     await openFolderBoard(page, viewport.width, [...BOARD_MANY, BOARD_LONG]);
     let last = await folderTabBoxes(page);
     await expect.poll(async () => { last = await folderTabBoxes(page); return folderTabProblems(last, BOARD_MANY.length + 1); }).toEqual([]);
-    expect(last.tabs.length, 'All cards and at least one folder').toBeGreaterThanOrEqual(2);
+    // #1262: "Columns" takes room in the row, so at the narrow window All cards can be the only tab left.
+    expect(last.tabs.length, 'All cards, and at least one folder above the narrow window').toBeGreaterThanOrEqual(band === 'narrow' ? 1 : 2);
     console.log(`#910 ${viewport.width}: row ${last.row.width.toFixed(1)} wide, ${last.tabs.length} tabs, More ${last.more ? last.more.count : 'none'}`);
   });
 }
 
-for (const width of [1000, 1400]) {
+// #1262: 1100, not 1000: "Columns" takes room in the row, so three folders no longer fit at 1000.
+for (const width of [1100, 1400]) {
   test(`#910 words stay spelled out when they fit (${width}px)`, async ({ page }) => {
     await openFolderBoard(page, width, ['Ads', 'Launch', 'Notes']);
     const b = await folderTabBoxes(page);
@@ -816,7 +818,8 @@ async function setTabRowWidth(page: import('@playwright/test').Page, w: number |
 }
 
 test('#910 stepping the window down: folders go under More from the end, one at a time; the More number equals the hidden number; All cards never goes under More; and when More shows, the next tab would not have fit', async ({ page }) => {
-  await openFolderBoard(page, 1400, BOARD_MANY);
+  // #1262: 1800 wide, so every folder still fits at the first step with "Columns" in the row.
+  await openFolderBoard(page, 1800, BOARD_MANY);
   const start = Math.floor((await folderTabBoxes(page)).row.width);
   const report: string[] = [];
   let previousHidden = 0;
@@ -1542,7 +1545,7 @@ test('#912 the name dialog stays inside the window, in a narrow and in a short w
 });
 
 test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with the first item focused', async ({ page }) => {
-  await openFolderBoard(page, 1000, FEW_FOLDERS);
+  await openFolderBoard(page, 1100, FEW_FOLDERS); // #1262: "Content" is under More at 1000 with "Columns" in the row
   await page.locator('[data-testid="folder-tabs"] [role="tab"]', { hasText: 'Content' }).focus();
   await page.keyboard.press('Shift+F10');
   const menu = page.locator('[role="menu"][aria-label="Folder actions"]');
@@ -1560,7 +1563,8 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // The chat at its minimum at every width, and at its usual (default) width at the wider windows (Matt, Dec 23).
 const TOPMOST_RUNS: Array<{ width: number; chat: 'minimum' | 'usual' }> = [
   { width: 900, chat: 'minimum' }, { width: 1000, chat: 'minimum' }, { width: 1400, chat: 'minimum' },
-  { width: 1000, chat: 'usual' }, { width: 1400, chat: 'usual' },
+  // #1262: 1100, not 1000: "Columns" takes room in the row, and "Art" has to be in it.
+  { width: 1100, chat: 'usual' }, { width: 1400, chat: 'usual' },
 ];
 for (const { width, chat: chatWidth } of TOPMOST_RUNS) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px${chatWidth === 'usual' ? ', the usual chat width' : ''})`, async ({ page }) => {
@@ -2077,7 +2081,7 @@ test('#915 card round trip: leaving by a card click and coming back with Board r
  * and scroll. Measured before leaving and after the board has rendered.
  */
 test('#1123 gear round trip: the back link reads "Board", and the folder tab, the row\'s scrollLeft, and two columns\' different scrollTop come back, measured before leaving and after the board has rendered', async ({ page }) => {
-  await openScrollBoard(page, 900);
+  await openScrollBoard(page, 1100); // #1262: with "Columns" in the row no folder tab shows at 900
   const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
   // A folder tab other than All cards, picked by position (the tab names are the app's, not ours).
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
@@ -2371,7 +2375,7 @@ test('#1139 New Sheet from a note (the band button) creates a sheet in the note\
 });
 
 test('#1139 after a create from a note opened from a folder tab, Board opens All cards, where the new note is', async ({ page }) => {
-  await openScrollBoard(page, 900);
+  await openScrollBoard(page, 1100); // #1262: with "Columns" in the row no folder tab shows at 900
   await recordCreates(page, () => null);
   const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
@@ -8190,7 +8194,7 @@ test('#1222 Back\'s words are cut with an ellipsis before the name is, and never
 });
 
 test('#1222 board, note, Back: the same folder tab and scroll', async ({ page }) => {
-  await openScrollBoard(page, 900);
+  await openScrollBoard(page, 1100); // #1262: with "Columns" in the row no folder tab shows at 900
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
   const tab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
   const tabBefore = await tab();
