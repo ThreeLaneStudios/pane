@@ -27522,6 +27522,8 @@ mod tests_909_agent_navigation {
         pub(super) done_calls: usize,
         /// The `toolCalls` of the last `done` event, as sent (#924).
         pub(super) done_tool_calls: Vec<serde_json::Value>,
+        /// Every `pane-data-changed` payload the turn emitted (#1262).
+        pub(super) data_changed: Vec<serde_json::Value>,
     }
 
     /// The content of every `tool` message in one request body, in order.
@@ -27597,6 +27599,11 @@ mod tests_909_agent_navigation {
                 for_stream.lock().unwrap().push(n.clone());
             }
         });
+        let changed: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let for_changed = changed.clone();
+        app.listen("pane-data-changed", move |event| {
+            for_changed.lock().unwrap().push(serde_json::from_str(event.payload()).expect("valid JSON"));
+        });
         let emits = Arc::new(AtomicU64::new(0));
         let for_emit = emits.clone();
         app.listen("pane-navigate", move |_| {
@@ -27643,6 +27650,7 @@ mod tests_909_agent_navigation {
         let navigates = navigates.lock().unwrap().clone();
         let (done_results, done_tool_calls) = done.lock().unwrap().clone();
         let done_calls = done_tool_calls.len();
+        let data_changed = changed.lock().unwrap().clone();
         Out {
             navigates,
             pane_navigate_emits: emits.load(Ordering::SeqCst),
@@ -27651,6 +27659,7 @@ mod tests_909_agent_navigation {
             done_results,
             done_calls,
             done_tool_calls,
+            data_changed,
         }
     }
 
@@ -27984,6 +27993,228 @@ mod tests_909_agent_navigation {
         // The same call without the stray field still opens the board.
         let plain = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
         assert_eq!(plain.navigates.len(), 1, "{:?}", plain.navigates);
+    }
+
+    // ---- #1262: show_view chooses which board columns show ----
+
+    /// Every board choice in `ai_settings`, as `key=value`, in key order.
+    fn board_keys(db: &DbState) -> Vec<String> {
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key || '=' || value FROM ai_settings WHERE key LIKE 'kanban:%' ORDER BY key")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn set_setting(db: &DbState, key: &str, value: &str) {
+        db.0.lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO ai_settings (key, value) VALUES (?1, ?2)", [key, value])
+            .expect("set setting");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_saves_the_choice_and_expands_them_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        set_setting(&f.db, "kanban:p-1:done:collapsed", "true");
+        set_setting(&f.db, "kanban:p-1:review:collapsed", "true");
+        let out = run(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["done","cabinet","todo","done"]}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(
+            board_keys(&f.db),
+            vec![
+                "kanban:p-1:cabinet:collapsed=false",
+                "kanban:p-1:done:collapsed=false",
+                "kanban:p-1:review:collapsed=true",
+                "kanban:p-1:shown=cabinet,todo,done",
+                "kanban:p-1:todo:collapsed=false",
+            ]
+        );
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[0].starts_with("Showing"), "{:?}", told);
+        assert!(told[0].ends_with("Columns shown: cabinet, todo, done"), "{:?}", told);
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.data_changed.len(), 1, "{:?}", out.data_changed);
+        assert_eq!(out.data_changed[0]["entity_type"], "project");
+        assert_eq!(out.data_changed[0]["reason"], "edited");
+        assert_eq!(out.data_changed[0]["entity_id"], "p-1");
+
+        // A later plain call says what is still hidden; all five says nothing.
+        let plain = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
+        assert!(tool_msgs(&plain.requests[1])[0].ends_with("Columns shown: cabinet, todo, done"), "{}", plain.last_request);
+        let all = run(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["cabinet","todo","in_progress","review","done"]}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert!(!all.last_request.contains("Columns shown:"), "{}", all.last_request);
+        assert!(board_keys(&f.db).contains(&"kanban:p-1:shown=cabinet,todo,in_progress,review,done".to_string()));
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_in_another_project_writes_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let out = run(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Beta","columns":["todo"]}"#)])],
+            Some(serde_json::json!({ "projectId": "p-1" })),
+            &f.db,
+        )
+        .await;
+        assert!(board_keys(&f.db).is_empty(), "{:?}", board_keys(&f.db));
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(out.data_changed.is_empty(), "{:?}", out.data_changed);
+        assert!(tool_msgs(&out.requests[1])[0].contains("The columns were not changed."), "{}", out.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_bad_values_open_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        for args in [
+            r#"{"project_id":"Alpha","columns":"todo"}"#,
+            r#"{"project_id":"Alpha","columns":["todo","blocked"]}"#,
+            r#"{"project_id":"Alpha","columns":[1]}"#,
+            r#"{"view":"settings","columns":["todo"]}"#,
+            r#"{"view":"project_config","project_id":"Alpha","columns":["todo"]}"#,
+            r#"{"view":"blursday","project_id":"Alpha","columns":["todo"]}"#,
+            r#"{"project_id":"Nope","columns":["todo"]}"#,
+            r#"{"project_id":"f-1","columns":["todo"]}"#,
+        ] {
+            let out = run(vec![calls_body(&[("show_view", args)])], None, &f.db).await;
+            assert!(out.navigates.is_empty(), "{}: {:?}", args, out.navigates);
+            assert!(out.data_changed.is_empty(), "{}: {:?}", args, out.data_changed);
+            assert!(board_keys(&f.db).is_empty(), "{}: {:?}", args, board_keys(&f.db));
+            let told = tool_msgs(&out.requests[1]);
+            assert!(told[0].contains("Nothing was opened"), "{}: {:?}", args, told);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_only_the_replys_view_writes_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        for first in [("show_view", r#"{"project_id":"Alpha"}"#), ("navigate_all_tasks", "{}")] {
+            let out = run(
+                vec![calls_body(&[first, ("show_view", r#"{"project_id":"Beta","columns":["todo"]}"#)])],
+                None,
+                &f.db,
+            )
+            .await;
+            assert!(board_keys(&f.db).is_empty(), "{}: {:?}", first.0, board_keys(&f.db));
+            assert!(out.data_changed.is_empty(), "{}: {:?}", first.0, out.data_changed);
+        }
+        let out = run(
+            vec![calls_body(&[("navigate", r#"{"project_id":"Alpha"}"#), ("show_view", r#"{"project_id":"Alpha","columns":["todo"]}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert!(board_keys(&f.db).contains(&"kanban:p-1:shown=todo".to_string()), "{:?}", board_keys(&f.db));
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[1].starts_with("Already opening") && told[1].ends_with("Columns shown: todo"), "{:?}", told);
+        assert_eq!(out.data_changed.len(), 1, "{:?}", out.data_changed);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_a_failed_save_is_told_and_keeps_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        f.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_shown BEFORE INSERT ON ai_settings WHEN NEW.key = 'kanban:p-1:shown'
+                 BEGIN SELECT RAISE(ABORT, 'disk says no'); END;",
+            )
+            .unwrap();
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["todo"]}"#)])], None, &f.db).await;
+        assert!(board_keys(&f.db).is_empty(), "all or nothing: {:?}", board_keys(&f.db));
+        assert!(out.data_changed.is_empty(), "{:?}", out.data_changed);
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[0].contains("The columns could not be saved"), "{:?}", told);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_with_columns_is_refused_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha","columns":["todo"]}"#)])], None, &f.db).await;
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(board_keys(&f.db).is_empty(), "{:?}", board_keys(&f.db));
+        assert!(
+            out.last_request.contains("navigate does not take columns. Use show_view with columns to choose a board's columns."),
+            "{}",
+            out.last_request
+        );
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn context_names_the_shown_columns_only_when_some_are_hidden_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let line = "Board columns shown: cabinet, todo. The others are hidden.";
+        let context_of = |context: serde_json::Value| {
+            let conn = f.db.0.lock().unwrap();
+            build_context_prompt_with_breakdown(&conn, &Some(context), None).0
+        };
+        let home = serde_json::json!({ "deskProjectId": "p-1" });
+        let own = serde_json::json!({ "projectId": "p-1" });
+        for stored in [None, Some(""), Some("junk"), Some("cabinet,todo,in_progress,review,done")] {
+            if let Some(v) = stored {
+                set_setting(&f.db, "kanban:p-1:shown", v);
+            }
+            for c in [&home, &own] {
+                assert!(!context_of(c.clone()).contains("Board columns shown"), "{:?} {}", stored, c);
+            }
+        }
+        set_setting(&f.db, "kanban:p-1:shown", "todo,cabinet,junk");
+        assert!(context_of(home).contains(line), "Home, Desk project");
+        assert!(context_of(own).contains(line), "project session");
+        let other = context_of(serde_json::json!({ "projectId": "p-2", "deskProjectId": "p-1" }));
+        assert!(!other.contains("Board columns shown"), "another project's choice is not named: {}", other);
+    }
+
+    /// Green before the change: nothing was ever written. Kept as pins.
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_without_columns_or_from_a_job_writes_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        for args in [r#"{"project_id":"Alpha","columns":[]}"#, r#"{"project_id":"Alpha","columns":null}"#] {
+            let out = run(vec![calls_body(&[("show_view", args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", args, out.navigates);
+            assert!(board_keys(&f.db).is_empty(), "{}: {:?}", args, board_keys(&f.db));
+        }
+        let job = Some(serde_json::json!({ "projectId": "p-1" }));
+        let out = run_as(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["todo"]}"#)])],
+            job,
+            &f.db,
+            TurnOrigin::Job,
+            None,
+        )
+        .await;
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(board_keys(&f.db).is_empty(), "{:?}", board_keys(&f.db));
     }
 
     // ---- #1137: every show_view call leaves one result ----
