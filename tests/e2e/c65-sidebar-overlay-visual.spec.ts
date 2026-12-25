@@ -679,7 +679,7 @@ async function settleDeskMotion(page: import('@playwright/test').Page) {
   }), { message: 'the Desk has finished opening' }).toBe(true);
 }
 
-async function openFolderBoard(page: import('@playwright/test').Page, width: number, folderNames: string[]) {
+async function openFolderBoard(page: import('@playwright/test').Page, width: number, folderNames: string[], settings: Record<string, string> = {}) {
   const rows = boardRows(folderNames);
   await page.setViewportSize({ width, height: 900 });
   await setupHomeView(page, { projects: rows.all });
@@ -695,6 +695,8 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
         }));
       }
       if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'get_ai_setting' && args.key in data.settings) return data.settings[args.key];
+      if (cmd === 'set_ai_setting') data.settings[args.key] = args.value;
       return inner(cmd, args);
     };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
@@ -703,7 +705,7 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
       view: 'kanban', data: {},
       context: { projectId: data.projectId, projectName: data.projectName },
     });
-  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders, settings });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
   await settleDeskMotion(page);
@@ -1464,8 +1466,10 @@ test.describe('#912 the "+" in the row', () => {
       await setTabRowWidth(page, width);
       let b = await folderTabBoxes(page);
       await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, MANY_FOLDERS.length); }, { message: `settled at ${width}` }).toEqual([]);
-      // The reserved width is the real "+" box, never a number in the code.
-      expect(Math.abs(b.trailingMeasure - b.plus!.width), `the measured "+" is the real one at ${width}`).toBeLessThanOrEqual(0.5);
+      // The reserved width is the real "+" box and, since #1262, the gap and the real "Columns" control, never a number in the code.
+      const control = await page.locator('[data-testid="folder-tabs"] .folder-tabs-end').evaluate((el) => el.getBoundingClientRect().width);
+      expect(control, `the control has a box at ${width}`).toBeGreaterThan(0);
+      expect(Math.abs(b.trailingMeasure - (b.plus!.width + b.gap + control)), `the measured trailing item is the real one at ${width}`).toBeLessThanOrEqual(0.5);
       expect(b.trailingMeasure).toBeGreaterThan(0);
       const lastBeforePlus = b.more ?? b.tabs[b.tabs.length - 1];
       expect(b.plus!.left - lastBeforePlus.right, `the gap before the "+" at ${width}`).toBeGreaterThanOrEqual(b.gap - 0.5);
@@ -8795,3 +8799,78 @@ for (const side of SIDES) {
     await check('.tpl-srow__meta');
   });
 }
+
+/**
+ * #1262: "Columns" sits at the right end of the folder tab row. At the
+ * narrowest Desk the row cannot hold the tabs and the control on one line, so
+ * the control takes a second line of the same row.
+ */
+async function columnRowBoxes1262(page: Pg) {
+  return page.locator('[data-testid="folder-tabs"] [data-fit-row]').evaluate((row) => {
+    const rect = (el: Element) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }; };
+    const cs = getComputedStyle(row);
+    const box = rect(row);
+    const named: [string, Element | null | undefined][] = [
+      ...Array.from(row.querySelectorAll('[role="tab"]')).map((t, i): [string, Element] => [`tab ${i}`, t]),
+      ['More', row.querySelector('[aria-label="More folders"]')],
+      ['+', row.querySelector('.folder-add')],
+      ['Columns', row.querySelector('[title="Columns shown"]')],
+      ['Show all', Array.from(row.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Show all')],
+    ];
+    const items = named.filter((n): n is [string, Element] => !!n[1]).map(([id, el]) => {
+      const r = rect(el);
+      const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+      return { id, text: el.textContent?.trim() ?? '', hit: !!hit && el.contains(hit), ...r };
+    });
+    return { left: box.left + parseFloat(cs.paddingLeft), right: box.right - parseFloat(cs.paddingRight), top: box.top, bottom: box.bottom, items };
+  });
+}
+
+function columnRowProblems1262(b: Awaited<ReturnType<typeof columnRowBoxes1262>>, wanted: string[]): string[] {
+  const EPS = 0.5;
+  const problems = wanted.filter((id) => !b.items.some((i) => i.id === id)).map((id) => `${id} is missing`);
+  for (const [n, a] of b.items.entries()) {
+    if (a.width <= 0) problems.push(`${a.id} has no width`);
+    if (a.left < b.left - EPS || a.right > b.right + EPS) problems.push(`${a.id} is outside the row sideways (${a.left.toFixed(1)} to ${a.right.toFixed(1)} of ${b.left.toFixed(1)} to ${b.right.toFixed(1)})`);
+    if (a.top < b.top - EPS || a.bottom > b.bottom + EPS) problems.push(`${a.id} is outside the row up or down`);
+    for (const c of b.items.slice(n + 1)) {
+      if (a.left < c.right - EPS && c.left < a.right - EPS && a.top < c.bottom - EPS && c.top < a.bottom - EPS) problems.push(`${a.id} overlaps ${c.id}`);
+    }
+  }
+  return problems;
+}
+
+test.describe('#1262 the board columns control', () => {
+  test('#1262 at the narrowest Desk the tabs, "+", "Columns: 3 hidden", and "Show all" are inside the row, apart, and reachable, and "Show all" brings five columns back', async ({ page }) => {
+    await openFolderBoard(page, 1400, [...BOARD_MANY, BOARD_LONG], { [`kanban:${BOARD_PROJECT_ID}:shown`]: 'cabinet,todo' });
+    const columns = page.locator('[data-testid="kanban-board"] .kanban-column');
+    await expect(columns).toHaveCount(2);
+    const wanted = ['tab 0', 'More', '+', 'Columns', 'Show all'];
+    const item = (b: Awaited<ReturnType<typeof columnRowBoxes1262>>, id: string) => b.items.find((i) => i.id === id)!;
+
+    // With room: one line, the control at the right end.
+    let wide = await columnRowBoxes1262(page);
+    await expect.poll(async () => { wide = await columnRowBoxes1262(page); return columnRowProblems1262(wide, wanted); }).toEqual([]);
+    expect(Math.abs(item(wide, 'Show all').right - wide.right), 'at the right end of the row').toBeLessThanOrEqual(0.5);
+    expect(item(wide, 'Columns').top, 'on the tabs\' line').toBeLessThan(item(wide, 'tab 0').bottom);
+
+    // The app's narrowest tab row (see the #910 note above).
+    await setTabRowWidth(page, 398);
+    let b = await columnRowBoxes1262(page);
+    await expect.poll(async () => { b = await columnRowBoxes1262(page); return columnRowProblems1262(b, wanted); }, { message: 'settled at 398' }).toEqual([]);
+    expect(item(b, 'Columns').text).toBe('Columns: 3 hidden');
+    expect(item(b, 'Columns').hit, 'Columns is reachable').toBe(true);
+    expect(item(b, 'Show all').hit, 'Show all is reachable').toBe(true);
+    expect(Math.abs(item(b, 'Show all').right - b.right), 'at the right end of the row').toBeLessThanOrEqual(0.5);
+    const secondLine = item(b, 'Columns').top >= item(b, 'tab 0').bottom;
+    const tabsSpare = b.right - item(b, '+').right;
+    const controlSpare = item(b, 'Columns').left - (secondLine ? b.left : item(b, '+').right);
+    console.log(`#1262 398: second line ${secondLine}, tabs spare ${tabsSpare.toFixed(1)}, control spare ${controlSpare.toFixed(1)}`);
+    expect(tabsSpare, 'spare after the "+"').toBeGreaterThanOrEqual(10);
+    expect(controlSpare, 'spare before the control').toBeGreaterThanOrEqual(10);
+
+    await page.locator('[data-testid="folder-tabs"] [data-fit-row]').getByRole('button', { name: 'Show all' }).click();
+    await expect(columns).toHaveCount(5);
+    await expect(page.locator('[data-testid="folder-tabs"] [data-fit-row] [title="Columns shown"]')).toHaveText('Columns');
+  });
+});
