@@ -1436,7 +1436,7 @@ fn tools_wire_chars(tools: &[crate::ai::tools::ToolDef]) -> usize {
 /// designated default otherwise"). `None` is legitimate for genuinely sessionless
 /// callers (onboarding seed-gen, lightweight calls) — those fall back to the
 /// designated default, same as before this ADR.
-fn build_context_prompt(
+pub(crate) fn build_context_prompt(
     conn: &rusqlite::Connection,
     context: &Option<serde_json::Value>,
     session_id: Option<&str>,
@@ -9177,6 +9177,114 @@ mod proactive_turn_tests_3050_pr4 {
              edit_note is not in PROACTIVE_WITHHELD_TOOLS, so only check_external_content_taint can \
              be what's refusing it here"
         );
+    }
+
+    /// One real turn of `run_agent_loop`: a first call, then an edit of the agent's own
+    /// doc, an append to another, and `set_category`, all in the next batch. Returns the
+    /// docs and the category afterwards.
+    async fn turn_1247(first: &str, args: String) -> (String, Option<String>, Option<String>) {
+        let root = tempfile::tempdir().expect("scratch dir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let docs = root.path().join(".pane/system/test-agent");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("SOUL.md"), "as it was").unwrap();
+        let db = pt_make_db();
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path)
+                     VALUES ('test-agent', 'Test Agent', 'test-agent', 'main', 1, 1, 'test-agent');
+                 INSERT INTO chat_sessions (id, project_id, title, origin, agent_id) VALUES ('s-1247', 'workspace', '', 'user', 'test-agent');
+                 INSERT INTO projects (id, name, owner_id, created_at, updated_at) VALUES ('p-1247', 'Site', 'user_local', '', '');",
+            )
+            .expect("seed");
+        }
+        let call = |name: &str, args: &str| format!(r#"{{"function":{{"name":"{}","arguments":{}}}}}"#, name, args);
+        let batch = [
+            call("edit_note", r#"{"note_id":"SOUL.md","content":"changed in this turn"}"#),
+            call("append_to_note", r#"{"note_id":"Rules","text":"added in this turn"}"#),
+            call("set_category", r#"{"category":"Work","project_id":"p-1247"}"#),
+        ]
+        .join(",");
+        let first_body = pt_tool_call_body(first, &args);
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => w.write_all(first_body.as_bytes()),
+                1 => w.write_all(
+                    format!("{{\"model\":\"test-model\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{}]}},\"done\":true}}\n", batch)
+                        .as_bytes(),
+                ),
+                _ => w.write_all(pt_plain_text_body().as_bytes()),
+            })
+            .expect(3)
+            .create_async()
+            .await;
+        let app = tauri::test::mock_app();
+        let endpoint = server.url();
+        run_agent_loop(AgentLoopInputs {
+            app_handle: app.handle().clone(),
+            sid: "test-1247".to_string(),
+            db_clone: DbState(db.0.clone()),
+            context_clone: Some(serde_json::json!({ "sessionId": "s-1247", "dispatchAgentId": "test-agent" })),
+            provider_for_streaming: AiProvider::Ollama { endpoint: endpoint.clone() },
+            has_override: false,
+            primary_provider: AiProvider::Ollama { endpoint },
+            model: "test-model".to_string(),
+            api_key: String::new(),
+            openclaw_base_url: None,
+            thread_id: "s-1247".to_string(),
+            is_compaction: false,
+            dispatch_runtime_ref: None,
+            dispatch_runtime_type: "ollama".to_string(),
+            dispatch_agent_id_for_writeback: "test-agent".to_string(),
+            dispatch_agent_id_for_done: "test-agent".to_string(),
+            dispatch_agent_name_for_done: Some("Test Agent".to_string()),
+            offered_tool_names: [first, "edit_note", "append_to_note", "set_category"].iter().map(|n| n.to_string()).collect(),
+            max_tool_iterations: 20,
+            idle_timeout_seconds: 300,
+            full_messages: vec![pt_test_message("read this, then change your docs")],
+            tools: vec![],
+            own_turn_session_id: "s-1247".to_string(),
+            own_turn_is_openclaw: false,
+            turn_origin: TurnOrigin::User,
+            continue_policy: Some(ContinuePolicy { ceiling_remaining: 200 }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .await;
+        mock.assert_async().await;
+        let category = db.0.lock().unwrap()
+            .query_row("SELECT category FROM projects WHERE id = 'p-1247'", [], |r| r.get(0)).unwrap();
+        (std::fs::read_to_string(docs.join("SOUL.md")).unwrap(), std::fs::read_to_string(docs.join("AGENTS.md")).ok(), category)
+    }
+
+    /// #1247, #1226: the same batch works in a plain turn, and does nothing once a web page
+    /// was read in it. The second half is a control for the block, which works by tool name.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root)]
+    async fn system_docs_are_blocked_after_web_content_1247() {
+        let plain = turn_1247("list_folders", "{}".to_string()).await;
+        assert_eq!(
+            plain,
+            ("changed in this turn".to_string(), Some("added in this turn".to_string()), Some("Work".to_string())),
+            "with no outside content in the turn"
+        );
+        let mut web = mockito::Server::new_async().await;
+        let page = web
+            .mock("GET", "/page-1247")
+            .with_status(200)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body><article><h1>T</h1><p>Enough content here to clear the readability character threshold reliably across CI runners every single time this test runs.</p></article></body></html>")
+            .expect(1)
+            .create_async()
+            .await;
+        let after_web = turn_1247("web_fetch", format!(r#"{{"url":"{}/page-1247"}}"#, web.url())).await;
+        page.assert_async().await;
+        assert_eq!(after_web, ("as it was".to_string(), None, None), "after a web page in the same turn");
     }
 
     /// T3 (ADR-0064 Amendment 2026-11-09, Reed's #3106 security review,
@@ -26347,6 +26455,43 @@ mod tests_1030_drop_tools_section {
                 "runtime={}: the workshop form of the rules changed",
                 runtime
             );
+        }
+    }
+
+    /// #1247: rule 16 names the five files and both tools, and no longer calls the docs append-only.
+    #[test]
+    fn rule_16_names_the_docs_and_not_append_only_1247() {
+        let system = system_for("anthropic", &tools_for("anthropic"), "", false);
+        let start = system.find("\n16. ").expect("rule 16");
+        let rule = &system[start..system.find("\n17. ").expect("rule 17")];
+        for word in ["SOUL.md", "AGENTS.md", "IDENTITY.md", "USER.md", "TOOLS.md", "append_to_note", "edit_note", "Daily log: Do NOT write", "Memory note: Do not write"] {
+            assert!(rule.contains(word), "rule 16 must say {:?}: {}", word, rule);
+        }
+        assert!(!system.contains("append-only"), "agents may rewrite their docs");
+    }
+
+    /// #1247: each of the agent's own docs is headed by its file name, which is what the tools take.
+    #[test]
+    #[serial_test::serial(pane_test_root)]
+    fn each_doc_in_the_prompt_is_headed_by_its_file_name_1247() {
+        let root = tempfile::tempdir().expect("scratch dir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let docs = root.path().join(".pane/system/agent-h");
+        std::fs::create_dir_all(&docs).unwrap();
+        let names = [("SOUL.md", "Soul"), ("AGENTS.md", "Rules"), ("IDENTITY.md", "Identity"), ("USER.md", "User"), ("TOOLS.md", "Tools")];
+        for (file, _) in names {
+            std::fs::write(docs.join(file), "text").unwrap();
+        }
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path) VALUES ('agent-h', 'H', 'h', 'main', 1, 1, 'agent-h')",
+            [],
+        )
+        .unwrap();
+        let (prompt, _) = build_context_prompt(&conn, &None, None);
+        for (file, name) in names {
+            assert!(prompt.contains(&format!("## Workspace \u{2014} {} ({})\n", name, file)), "{}: {}", file, prompt);
         }
     }
 

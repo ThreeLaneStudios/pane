@@ -3054,6 +3054,12 @@ pub(crate) fn resolve_note_id(conn: &rusqlite::Connection, id_or_title: &str) ->
 }
 
 
+/// #1247: what a log line may show of a tool call's arguments.
+pub(crate) fn tool_args_for_log(_tool: &str, raw: &str) -> String {
+    raw.to_string()
+}
+
+
 fn execute_create_note(
     params: &serde_json::Value,
     db: &DbState,
@@ -26940,5 +26946,607 @@ mod tests_927_jobs {
         for name in ["Captain", "Brit", "Stia", "Reed", "Len", "Kitteh"] {
             assert!(!def.description.contains(name), "no agent is named: {}", def.description);
         }
+    }
+}
+
+/// What the #1247 and #1226 tests share: a fresh migrated database, a temporary
+/// Pane folder, two made-up agents, and a session for each place. Every call goes
+/// through `execute_single_tool`, the dispatch the app uses.
+#[cfg(test)]
+mod tests_1247_1226_fixture {
+    use super::*;
+    use tauri::{Listener, Manager};
+
+    pub(crate) type App = tauri::App<tauri::test::MockRuntime>;
+
+    pub(crate) struct Fx {
+        pub app: App,
+        pub db: DbState,
+        pub root: tempfile::TempDir,
+        pub mine: String,
+        pub other: String,
+    }
+
+    pub(crate) fn fx() -> Fx {
+        let root = tempfile::TempDir::new().expect("scratch dir");
+        unsafe { std::env::set_var("PANE_TEST_ROOT", root.path()) };
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        crate::database::set_ai_setting(&conn, "onboarding_completed", "true").unwrap();
+        for (id, default) in [("agent-a", 1), ("agent-b", 0)] {
+            conn.execute(
+                "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path) \
+                 VALUES (?1, ?1, ?1, 'main', ?2, 1, ?1)",
+                rusqlite::params![id, default],
+            )
+            .unwrap();
+        }
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = DbState(app.state::<DbState>().0.clone());
+        let mine = make_project(&db, "Site", None);
+        let other = make_project(&db, "Shop", None);
+        for (id, place, agent) in
+            [("home-a", "workspace", "agent-a"), ("home-b", "workspace", "agent-b"), ("site-a", mine.as_str(), "agent-a")]
+        {
+            db.0.lock().unwrap()
+                .execute(
+                    "INSERT INTO chat_sessions (id, project_id, title, origin, is_active, agent_id) VALUES (?1, ?2, '', 'user', 0, ?3)",
+                    rusqlite::params![id, place, agent],
+                )
+                .unwrap();
+        }
+        Fx { app, db, root, mine, other }
+    }
+
+    pub(crate) fn make_project(db: &DbState, name: &str, category: Option<&str>) -> String {
+        crate::projects::create_project_internal(
+            &crate::projects::CreateProjectRequest {
+                name: name.to_string(),
+                description: None,
+                color: None,
+                category: category.map(|c| c.to_string()),
+                first_folder_name: None,
+                is_favorite: None,
+                agent_id: "agent-a".to_string(),
+            },
+            db,
+        )
+        .expect("create project")
+        .id
+    }
+
+    impl Fx {
+        pub fn home(&self) -> Option<serde_json::Value> {
+            Some(json!({ "sessionId": "home-a", "dispatchAgentId": "agent-a" }))
+        }
+        pub fn site(&self) -> Option<serde_json::Value> {
+            Some(json!({ "sessionId": "site-a", "dispatchAgentId": "agent-a", "projectId": self.mine }))
+        }
+        pub fn call(&self, tool: &str, params: serde_json::Value, ctx: &Option<serde_json::Value>) -> Result<String, String> {
+            execute_single_tool(tool, &params, &self.db, ctx, self.app.handle())
+        }
+        /// A call, and the change events the loop sends when it succeeds.
+        pub fn call_events(
+            &self,
+            tool: &str,
+            params: serde_json::Value,
+            ctx: &Option<serde_json::Value>,
+        ) -> (Result<String, String>, Vec<(String, String, String)>) {
+            let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Default::default();
+            let sink = seen.clone();
+            let id = self.app.handle().listen(crate::refresh_event::EVENT_DATA_CHANGED, move |e| {
+                let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+                let s = |k: &str| v[k].as_str().unwrap().to_string();
+                sink.lock().unwrap().push((s("entity_type"), s("entity_id"), s("reason")));
+            });
+            let result = self.call(tool, params.clone(), ctx);
+            if let Ok(msg) = &result {
+                emit_entity_change_for_tool(self.app.handle(), tool, &params, msg, &self.db);
+            }
+            self.app.handle().unlisten(id);
+            let events = seen.lock().unwrap().clone();
+            (result, events)
+        }
+        pub fn doc_path(&self, agent: &str, file: &str) -> std::path::PathBuf {
+            self.root.path().join(".pane/system").join(agent).join(file)
+        }
+        pub fn doc(&self, agent: &str, file: &str) -> Option<String> {
+            std::fs::read_to_string(self.doc_path(agent, file)).ok()
+        }
+        pub fn seed_doc(&self, agent: &str, file: &str, text: &str) {
+            let path = self.doc_path(agent, file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        pub fn note(&self, project: &str, title: &str, body: &str) -> String {
+            let made = self
+                .call("create_note", json!({ "title": title, "project_id": project, "content": body }), &self.home())
+                .expect("create note");
+            id_suffix(&made).unwrap()
+        }
+        pub fn note_text(&self, id: &str) -> String {
+            self.db.0.lock().unwrap().query_row("SELECT COALESCE(body, content_preview, '') FROM notes WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        }
+        pub fn category_of(&self, project: &str) -> Option<String> {
+            self.db.0.lock().unwrap().query_row("SELECT category FROM projects WHERE id = ?1", [project], |r| r.get(0)).unwrap()
+        }
+        /// Every stored category with its colour, by name.
+        pub fn colors(&self) -> Vec<(String, String)> {
+            let conn = self.db.0.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT category, color FROM category_colors ORDER BY category").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        }
+        pub fn color_of(&self, category: &str) -> Option<String> {
+            self.colors().into_iter().find(|(c, _)| c == category).map(|(_, color)| color)
+        }
+    }
+}
+
+/// #1247: an agent edits its own Soul, Rules, Identity, User, and Tools docs, and nothing else.
+#[cfg(test)]
+mod tests_1247_own_docs {
+    use super::tests_1247_1226_fixture::*;
+    use super::*;
+    use serial_test::serial;
+
+    const DOCS: [(&str, &str); 5] =
+        [("SOUL.md", "Soul"), ("AGENTS.md", "Rules"), ("IDENTITY.md", "Identity"), ("USER.md", "User"), ("TOOLS.md", "Tools")];
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_pane_agent_edits_each_of_its_system_docs_1247() {
+        let fx = fx();
+        let mut n = 0;
+        for (file, plain) in DOCS {
+            for (place, ctx) in [("Home", fx.home()), ("a project chat", fx.site())] {
+                let _ = std::fs::remove_file(fx.doc_path("agent-a", file));
+                for name in [file.to_string(), file.to_lowercase(), plain.to_string(), plain.to_lowercase()] {
+                    let label = format!("{} from {}", name, place);
+                    n += 1;
+                    // The first append of each round creates the missing file.
+                    let before = fx.doc("agent-a", file).unwrap_or_default();
+                    let added = format!("added line {}", n);
+                    let said = fx
+                        .call("append_to_note", json!({ "note_id": name, "text": added }), &ctx)
+                        .unwrap_or_else(|e| panic!("append to {}: {}", label, e));
+                    assert!(said.contains(file), "{}: the reply names the file: {}", label, said);
+                    let after = fx.doc("agent-a", file).unwrap_or_else(|| panic!("{}: no file on disk", label));
+                    assert!(after.ends_with(&added) && after.starts_with(before.trim_end()), "{}: {:?}", label, after);
+
+                    let rewritten = format!("rewritten {} {}", n, "with a line that is long enough to keep. ".repeat(3));
+                    fx.call("edit_note", json!({ "note_id": name, "content": rewritten }), &ctx)
+                        .unwrap_or_else(|e| panic!("edit {}: {}", label, e));
+                    assert_eq!(fx.doc("agent-a", file).as_deref(), Some(rewritten.as_str()), "{}", label);
+                    assert_eq!(fx.call("read_note", json!({ "note_id": name }), &ctx).as_deref(), Ok(rewritten.as_str()), "read {}", label);
+
+                    // The next message's prompt has the new text.
+                    let conn = fx.db.0.lock().unwrap();
+                    let (prompt, _) = crate::ai::chat::build_context_prompt(&conn, &ctx, Some("home-a"));
+                    assert!(prompt.contains(rewritten.trim()), "{}: not in the next prompt", label);
+                }
+            }
+        }
+        // `RULES.md` is another name for the Rules file, never a second file.
+        fx.call("append_to_note", json!({ "note_id": "RULES.md", "text": "by its other name" }), &fx.home()).expect("RULES.md");
+        assert!(fx.doc("agent-a", "AGENTS.md").unwrap().ends_with("by its other name"));
+        assert_eq!(fx.doc("agent-a", "RULES.md"), None);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn an_agent_edits_only_its_own_docs_1247() {
+        let fx = fx();
+        for (file, _) in DOCS {
+            fx.seed_doc("agent-a", file, "belongs to a");
+            fx.seed_doc("agent-b", file, "belongs to b");
+        }
+        let b = Some(json!({ "sessionId": "home-b", "dispatchAgentId": "agent-b" }));
+        for (file, plain) in DOCS {
+            fx.call("edit_note", json!({ "note_id": file, "content": "b wrote this" }), &b).expect("own doc");
+            fx.call("append_to_note", json!({ "note_id": plain, "text": "and this" }), &b).expect("own doc");
+            assert_eq!(fx.doc("agent-b", file).as_deref(), Some("b wrote this\n\nand this"), "{}", file);
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("belongs to a"), "{}: the other agent's doc moved", file);
+        }
+        // Another agent's folder cannot be named, and neither can a place outside one's own.
+        for path in ["agent-a/SOUL.md", "../agent-a/SOUL.md", ".pane/system/agent-a/SOUL.md", "/etc/SOUL.md", "SOUL.md/../../agent-a/SOUL.md", "HEARTBEAT.md"] {
+            for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                assert!(fx.call(tool, json!({ "note_id": path, key: "b was here" }), &b).is_err(), "{} {}", tool, path);
+            }
+        }
+        // An old database can hold a row that points at an agent's file. Its owner reaches the file by it, nobody else.
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, file_path, note_type, status, updated_at) \
+             VALUES ('old-row', 'Old soul', 'belongs to a', '.pane/system/agent-a/SOUL.md', 'soul', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+            assert!(fx.call(tool, json!({ "note_id": "old-row", key: "b was here" }), &b).is_err(), "{} by an old row", tool);
+        }
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some("belongs to a"));
+        fx.call("append_to_note", json!({ "note_id": "Old soul", "text": "a was here" }), &fx.home()).expect("a's own row");
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some("belongs to a\n\na was here"));
+        for (file, _) in &DOCS[1..] {
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("belongs to a"), "{}", file);
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_users_note_with_a_doc_name_wins_over_the_plain_name_1247() {
+        let fx = fx();
+        fx.seed_doc("agent-a", "TOOLS.md", "the agent's tools doc");
+        let note = fx.note(&fx.mine, "Tools", "hammer, saw");
+        for ctx in [fx.home(), fx.site()] {
+            fx.call("append_to_note", json!({ "note_id": "Tools", "text": "plane" }), &ctx).expect("the user's note");
+        }
+        assert_eq!(fx.note_text(&note), "hammer, saw\n\nplane\n\nplane");
+        assert_eq!(fx.doc("agent-a", "TOOLS.md").as_deref(), Some("the agent's tools doc"));
+        // The file name still means the doc.
+        fx.call("append_to_note", json!({ "note_id": "TOOLS.md", "text": "more" }), &fx.site()).expect("the doc");
+        assert_eq!(fx.doc("agent-a", "TOOLS.md").as_deref(), Some("the agent's tools doc\n\nmore"));
+        // A note in the Trash holds no name.
+        fx.call("delete_note", json!({ "note_id": note }), &fx.home()).expect("trash it");
+        fx.call("append_to_note", json!({ "note_id": "Tools", "text": "again" }), &fx.site()).expect("the doc");
+        assert_eq!(fx.doc("agent-a", "TOOLS.md").as_deref(), Some("the agent's tools doc\n\nmore\n\nagain"));
+        assert_eq!(fx.note_text(&note), "hammer, saw\n\nplane\n\nplane");
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn another_projects_note_is_still_refused_when_named_like_a_doc_1247() {
+        let fx = fx();
+        let note = fx.note(&fx.other, "Rules", "the shop's rules");
+        for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+            for name in ["Rules", note.as_str()] {
+                let said = fx.call(tool, json!({ "note_id": name, key: "from the site" }), &fx.site()).unwrap_err();
+                assert!(said.contains("Cannot modify resources in another project"), "{} {}: {}", tool, name, said);
+            }
+        }
+        assert_eq!(fx.note_text(&note), "the shop's rules");
+        assert_eq!(fx.doc("agent-a", "AGENTS.md"), None, "and it did not fall through to the doc");
+        // The file name is the agent's own doc, which belongs to no project.
+        fx.call("append_to_note", json!({ "note_id": "AGENTS.md", "text": "mine" }), &fx.site()).expect("own doc");
+        assert_eq!(fx.doc("agent-a", "AGENTS.md").as_deref(), Some("mine"));
+    }
+
+    /// Control: green before (no real doc could be reached at all) and after.
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_setup_chat_never_reaches_a_real_system_doc_1247() {
+        let fx = fx();
+        for (file, _) in DOCS {
+            fx.seed_doc("agent-a", file, "the real one");
+        }
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) \
+             VALUES ('draft', 'Soul', 'a draft', ?1, '', 'cabinet', datetime('now'))",
+            [crate::notes::WORKSHOP_SCOPE_ID],
+        ).unwrap();
+        let by_note = Some(json!({ "sessionId": "home-a", "noteId": "draft", "projectId": crate::notes::WORKSHOP_SCOPE_ID }));
+        let by_place = Some(json!({ "sessionId": "home-a", "projectId": crate::notes::WORKSHOP_SCOPE_ID }));
+        for ctx in [by_note, by_place] {
+            for (file, plain) in DOCS {
+                for name in [file, plain] {
+                    for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                        let said = fx.call(tool, json!({ "note_id": name, key: "from setup" }), &ctx);
+                        // Only the draft called "Soul" can be edited here.
+                        assert_eq!(said.is_ok(), name == "Soul", "{} {}: {:?}", tool, name, said);
+                    }
+                    if name != "Soul" {
+                        let read = fx.call("read_note", json!({ "note_id": name }), &ctx);
+                        assert!(!format!("{:?}", read).contains("the real one"), "read {}: {:?}", name, read);
+                    }
+                }
+                assert_eq!(fx.doc("agent-a", file).as_deref(), Some("the real one"), "{}", file);
+            }
+        }
+        assert!(fx.note_text("draft").contains("from setup"));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_system_doc_edit_cutting_over_half_is_refused_1247() {
+        let fx = fx();
+        let old = "a line worth keeping. ".repeat(10);
+        for (file, _) in DOCS {
+            fx.seed_doc("agent-a", file, &old);
+            let said = fx.call("edit_note", json!({ "note_id": file, "content": "short" }), &fx.home()).expect("a refusal is a tool result");
+            assert!(said.starts_with("Edit rejected:"), "{}: {}", file, said);
+            assert!(!said.contains("append-only"), "{}: rewriting is allowed now: {}", file, said);
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some(old.as_str()), "{}: nothing was written", file);
+        }
+        // Just over half stays allowed.
+        let kept = "a line worth keeping. ".repeat(6);
+        fx.call("edit_note", json!({ "note_id": "SOUL.md", "content": kept }), &fx.home()).expect("over half is kept");
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some(kept.as_str()));
+        // Off while onboarding runs, as for every other system doc.
+        crate::database::set_ai_setting(&fx.db.0.lock().unwrap(), "onboarding_completed", "false").unwrap();
+        fx.call("edit_note", json!({ "note_id": "SOUL.md", "content": "short" }), &fx.home()).expect("during onboarding");
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some("short"));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn only_the_text_of_a_system_doc_can_be_edited_1247() {
+        let fx = fx();
+        fx.seed_doc("agent-a", "USER.md", "likes tea");
+        for (key, value) in [("title", "Me"), ("status", "todo"), ("due_date", "2027-01-01")] {
+            let mut params = json!({ "note_id": "USER.md", "content": "likes coffee" });
+            params[key] = json!(value);
+            let said = fx.call("edit_note", params, &fx.home()).unwrap_err();
+            assert!(said.contains(key), "{}", said);
+            assert_eq!(fx.doc("agent-a", "USER.md").as_deref(), Some("likes tea"), "{}", key);
+        }
+        assert!(fx.call("edit_note", json!({ "note_id": "USER.md" }), &fx.home()).unwrap_err().contains("content"));
+        // A doc is no row in `notes`, so an edit announces no note.
+        let (said, events) = fx.call_events("edit_note", json!({ "note_id": "USER.md", "content": "likes coffee" }), &fx.home());
+        said.expect("the text alone");
+        assert!(events.is_empty(), "{:?}", events);
+    }
+
+    /// Control for append. An edit of a project's Memory note was open before this change.
+    #[test]
+    #[serial(pane_test_root)]
+    fn memory_and_daily_logs_stay_refused_1247() {
+        let fx = fx();
+        fx.seed_doc("agent-a", "MEMORY.md", "remembered");
+        fx.seed_doc("agent-a", "logs/2026-12-20.md", "the day");
+        let memory: String = fx.db.0.lock().unwrap()
+            .query_row("SELECT id FROM notes WHERE project_id = ?1 AND note_type = 'memory'", [&fx.mine], |r| r.get(0)).unwrap();
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, file_path, note_type, agent_id, status, updated_at) VALUES \
+             ('log-row', '2026-12-20', 'the day', '.pane/system/agent-a/logs/2026-12-20.md', 'daily', 'agent-a', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let memory_file = fx.root.path().join("Projects/Site/Memory.md");
+        let memory_before = std::fs::read_to_string(&memory_file).unwrap();
+        for ctx in [fx.home(), fx.site()] {
+            for name in ["MEMORY.md", "Memory.md", "memory.md", "Memory", memory.as_str(), "2026-12-20", "2026-12-20.md", "logs/2026-12-20.md", "log-row"] {
+                for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                    let said = match fx.call(tool, json!({ "note_id": name, key: "the agent wrote this" }), &ctx) { Ok(m) | Err(m) => m };
+                    assert!(said.contains("Memory or Daily Log"), "{} {}: {}", tool, name, said);
+                }
+            }
+        }
+        assert_eq!(fx.doc("agent-a", "MEMORY.md").as_deref(), Some("remembered"));
+        assert_eq!(fx.doc("agent-a", "logs/2026-12-20.md").as_deref(), Some("the day"));
+        assert_eq!(std::fs::read_to_string(&memory_file).unwrap(), memory_before);
+        assert_eq!(fx.note_text("log-row"), "the day");
+        assert!(!fx.note_text(&memory).contains("the agent wrote this"));
+    }
+
+    /// Control: delete and move do not use the resolver.
+    #[test]
+    #[serial(pane_test_root)]
+    fn system_docs_cannot_be_deleted_or_moved_1247() {
+        let fx = fx();
+        for (file, plain) in DOCS {
+            fx.seed_doc("agent-a", file, "stays");
+            for ctx in [fx.home(), fx.site()] {
+                for name in [file, plain] {
+                    let deleted = fx.call("delete_note", json!({ "note_id": name }), &ctx).unwrap_err();
+                    let moved = fx.call("move_note", json!({ "note_id": name, "target_project": fx.mine }), &ctx).unwrap_err();
+                    for said in [deleted, moved] {
+                        assert!(said.to_lowercase().contains("not found"), "{}: {}", name, said);
+                    }
+                }
+            }
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("stays"), "{}", file);
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_background_job_cannot_edit_system_docs_1247() {
+        let fx = fx();
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, file_path, note_type, status, updated_at) \
+             VALUES ('old-row', 'Old soul', 'stays', '.pane/system/agent-a/SOUL.md', 'soul', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let home_job = Some(json!({ "sessionId": "home-a", "dispatchAgentId": "agent-a", "ownJobId": "j", "jobProjectId": "workspace" }));
+        let site_job = Some(json!({ "sessionId": "site-a", "dispatchAgentId": "agent-a", "ownJobId": "j", "jobProjectId": fx.mine }));
+        for (file, plain) in DOCS {
+            fx.seed_doc("agent-a", file, "stays");
+            for ctx in [&home_job, &site_job] {
+                let mut names = vec![file, plain];
+                if file == "SOUL.md" { names.push("old-row"); }
+                for name in names {
+                    for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                        let said = fx.call(tool, json!({ "note_id": name, key: "from a job" }), ctx).unwrap_err();
+                        assert!(said.contains("can't be changed in a background job"), "{} {}: {}", tool, name, said);
+                    }
+                }
+            }
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("stays"), "{}", file);
+        }
+        // A job still edits an ordinary note.
+        let note = fx.note(&fx.mine, "Plan", "one");
+        fx.call("append_to_note", json!({ "note_id": note, "text": "two" }), &site_job).expect("a note");
+        assert_eq!(fx.note_text(&note), "one\n\ntwo");
+    }
+
+    /// The text of a doc, or of any note, is in no log line: not when a call is
+    /// received, run, or refused because its arguments did not parse.
+    #[test]
+    fn a_note_edits_text_is_never_logged_1247() {
+        for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+            let whole = json!({ "note_id": "SOUL.md", key: "PRIVATE words" }).to_string();
+            let cut = whole[..whole.len() - 4].to_string();
+            let line = tool_args_for_log(tool, &whole);
+            assert!(!line.contains("PRIVATE") && line.contains("SOUL.md"), "{}: {}", tool, line);
+            assert!(!tool_args_for_log(tool, &cut).contains("PRIVATE"), "{}: a call cut off in the middle", tool);
+        }
+        assert_eq!(tool_args_for_log("list_notes", "{\"limit\":3}"), "{\"limit\":3}");
+        // Every place that logs a call's arguments asks this function for them.
+        for (file, uses) in [("chat.rs", 2), ("openrouter.rs", 2), ("anthropic.rs", 1), ("ollama.rs", 1)] {
+            let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai").join(file)).unwrap();
+            assert_eq!(src.matches("tool_args_for_log(").count(), uses, "{}", file);
+        }
+        let tools = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai/tools.rs")).unwrap();
+        assert!(!tools.contains(concat!("[AI-EDIT] Content ", "preview")), "the first 100 characters of an edit were logged");
+    }
+}
+
+/// #1226: the agent creates a category, colours it, and puts a project in one.
+#[cfg(test)]
+mod tests_1226_set_category {
+    use super::tests_1247_1226_fixture::*;
+    use super::*;
+    use serial_test::serial;
+
+    const TEAL: &str = "#00E4E4";
+    const RED: &str = "#F87171";
+    const PURPLE: &str = "#A855F7";
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn set_category_creates_sets_and_clears_1226() {
+        let fx = fx();
+        let set = |p: serde_json::Value| fx.call("set_category", p, &fx.home());
+        // Create one with a colour, and one without: the first colour not in use.
+        set(json!({ "category": "Work", "color": "Purple" })).expect("create");
+        set(json!({ "category": "Hobby" })).expect("create");
+        assert_eq!(fx.colors(), vec![("Hobby".into(), TEAL.into()), ("Work".into(), PURPLE.into())]);
+        // Put projects in one: an existing one, one that differs only by case, and a new one.
+        set(json!({ "category": "Work", "project_id": fx.mine })).expect("set by id");
+        set(json!({ "category": " hobby ", "project_id": "Shop" })).expect("set by name");
+        assert_eq!((fx.category_of(&fx.mine).as_deref(), fx.category_of(&fx.other).as_deref()), (Some("Work"), Some("Hobby")));
+        set(json!({ "category": "Garden", "project_id": fx.other })).expect("new and set");
+        assert_eq!(fx.category_of(&fx.other).as_deref(), Some("Garden"));
+        assert_eq!(fx.color_of("Garden").as_deref(), Some(RED), "the first colour not in use");
+        // Recolour, by any case of the name. No second category appears.
+        set(json!({ "category": "WORK", "color": "red" })).expect("recolour");
+        assert_eq!(fx.color_of("Work").as_deref(), Some(RED));
+        assert_eq!(fx.colors().len(), 3);
+        // Take the project out. The category stays.
+        set(json!({ "category": "", "project_id": fx.mine })).expect("clear");
+        assert_eq!(fx.category_of(&fx.mine), None);
+        assert!(fx.color_of("Work").is_some());
+
+        let before = (fx.colors(), fx.category_of(&fx.mine), fx.category_of(&fx.other));
+        let (folder, system): (String, String) = {
+            let conn = fx.db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, is_system, owner_id, created_at, updated_at) VALUES ('sys', 'Inner', 1, 'user_local', '', '')",
+                [],
+            ).unwrap();
+            (conn.query_row("SELECT default_folder_id FROM projects WHERE id = ?1", [&fx.mine], |r| r.get(0)).unwrap(), "sys".into())
+        };
+        for (why, params, says) in [
+            ("a typed colour", json!({ "category": "Work", "color": "#123456" }), "teal, red, green, yellow, blue, gray, orange, purple"),
+            ("a colour outside the palette", json!({ "category": "New", "color": "pink", "project_id": fx.mine }), "teal"),
+            ("a folder", json!({ "category": "New", "project_id": folder }), "folder"),
+            ("a system project", json!({ "category": "New", "project_id": system }), "system project"),
+            ("an unknown project", json!({ "category": "New", "project_id": "Nowhere" }), "not found"),
+            ("nothing named", json!({ "category": "" }), "category"),
+            ("no category at all", json!({ "project_id": fx.mine }), "category"),
+            ("a colour and no category", json!({ "category": "", "project_id": fx.other, "color": "red" }), "color"),
+            ("nothing to take out", json!({ "category": "", "project_id": fx.mine }), "not in a category"),
+        ] {
+            let said = set(params).err().unwrap_or_else(|| panic!("{} must be refused", why));
+            assert!(said.contains(says), "{}: {}", why, said);
+            assert_eq!((fx.colors(), fx.category_of(&fx.mine), fx.category_of(&fx.other)), before, "{}: nothing was written", why);
+        }
+    }
+
+    /// The schema offers exactly the palette's names, so a new colour is one edit.
+    #[test]
+    fn set_category_offers_the_palettes_names_1226() {
+        let tools = get_pane_tools();
+        let def = tools.iter().find(|t| t.name == "set_category").expect("set_category is a tool");
+        assert_eq!(def.access, ToolAccess::Write);
+        assert_eq!(def.parameters["required"], json!(["category"]));
+        let palette: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../src/lib/constants/categoryPalette.json")).unwrap();
+        let names: Vec<&str> = palette.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(def.parameters["properties"]["color"]["enum"], json!(names));
+        assert!(tools.iter().find(|t| t.name == "create_project").unwrap().parameters["properties"].get("color").is_none());
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_project_chat_sets_only_its_own_category_and_recolours_none_1226() {
+        let fx = fx();
+        fx.call("set_category", json!({ "category": "Work", "color": "teal", "project_id": fx.other }), &fx.home()).expect("seed");
+        let set = |p: serde_json::Value| fx.call("set_category", p, &fx.site());
+        for (why, params) in [
+            ("another project", json!({ "category": "Mine", "project_id": fx.other })),
+            ("another project, by name", json!({ "category": "", "project_id": "Shop" })),
+            ("no project", json!({ "category": "Mine" })),
+        ] {
+            assert!(set(params).is_err(), "{}", why);
+        }
+        let said = set(json!({ "category": "work", "color": "red", "project_id": fx.mine })).unwrap_err();
+        assert!(said.contains("Home"), "it is told where a colour can be changed: {}", said);
+        assert_eq!(fx.colors(), vec![("Work".to_string(), TEAL.to_string())], "nothing recoloured, nothing created");
+        assert_eq!((fx.category_of(&fx.mine), fx.category_of(&fx.other).as_deref()), (None, Some("Work")));
+
+        // Its own project: into the shared one, into a new one with a colour, and out.
+        set(json!({ "category": "work", "project_id": fx.mine })).expect("the shared one, as it is");
+        assert_eq!(fx.category_of(&fx.mine).as_deref(), Some("Work"));
+        set(json!({ "category": "Launch", "color": "red", "project_id": "Site" })).expect("a new one");
+        assert_eq!((fx.category_of(&fx.mine).as_deref(), fx.color_of("Launch").as_deref()), (Some("Launch"), Some(RED)));
+        set(json!({ "category": "", "project_id": fx.mine })).expect("out");
+        assert_eq!(fx.category_of(&fx.mine), None);
+        assert_eq!(fx.color_of("Work").as_deref(), Some(TEAL));
+    }
+
+    #[test]
+    fn set_category_is_withheld_from_jobs_and_after_web_content_1226() {
+        for runtime in ["anthropic", "openrouter", "ollama", "venice", "openclaw"] {
+            let has = |job: bool| get_pane_tools_for_runtime(runtime, job, true, false).iter().any(|t| t.name == "set_category");
+            assert!(has(false), "{}: a chat is offered it", runtime);
+            assert!(!has(true), "{}: a job is not", runtime);
+        }
+        assert!(PROACTIVE_WITHHELD_TOOLS.contains(&"set_category"));
+        assert!(crate::ai::chat::check_external_content_taint(true, "set_category").is_err());
+        assert!(crate::ai::chat::check_external_content_taint(false, "set_category").is_ok());
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn set_category_announces_category_and_project_1226() {
+        let fx = fx();
+        let ev = |t: &str, id: &str, why: &str| (t.to_string(), id.to_string(), why.to_string());
+        let home = fx.home();
+        for (why, params, want) in [
+            ("a new one", json!({ "category": "Work" }), vec![ev("category", "Work", "created")]),
+            ("a recolour", json!({ "category": "work", "color": "red" }), vec![ev("category", "Work", "edited")]),
+            ("a project moved in", json!({ "category": "work", "project_id": "Site" }),
+                vec![ev("category", "Work", "edited"), ev("project", &fx.mine, "edited")]),
+            ("already there", json!({ "category": "Work", "project_id": "Site" }), vec![ev("category", "Work", "edited")]),
+            ("new and moved in", json!({ "category": "Play (id: x)", "project_id": "Site" }),
+                vec![ev("category", "Play (id: x)", "created"), ev("project", &fx.mine, "edited")]),
+            ("taken out", json!({ "category": "", "project_id": "Site" }),
+                vec![ev("category", "Play (id: x)", "edited"), ev("project", &fx.mine, "edited")]),
+        ] {
+            let (said, events) = fx.call_events("set_category", params, &home);
+            said.unwrap_or_else(|e| panic!("{}: {}", why, e));
+            assert_eq!(events, want, "{}", why);
+        }
+        let (said, events) = fx.call_events("set_category", json!({ "category": "Work", "color": "#fff" }), &home);
+        assert!(said.is_err() && events.is_empty(), "a refusal announces nothing: {:?}", events);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn create_project_with_a_new_category_gives_it_a_color_1226() {
+        let fx = fx();
+        let (said, events) = fx.call_events("create_project", json!({ "name": "Kites", "category": "Hobby" }), &fx.home());
+        let id = id_suffix(&said.expect("create")).unwrap();
+        assert_eq!(fx.category_of(&id).as_deref(), Some("Hobby"));
+        assert_eq!(fx.colors(), vec![("Hobby".to_string(), TEAL.to_string())]);
+        assert!(events.iter().any(|(t, name, _)| t == "category" && name == "Hobby"), "{:?}", events);
+        // One that differs only by case is the same one, and keeps its colour.
+        let said = fx.call("create_project", json!({ "name": "Boats", "category": "hobby" }), &fx.home()).expect("create");
+        assert_eq!(fx.category_of(&id_suffix(&said).unwrap()).as_deref(), Some("Hobby"));
+        assert_eq!(fx.colors().len(), 1);
+        // One left with no colour by the old path gets one the next time it is used.
+        fx.db.0.lock().unwrap().execute("UPDATE projects SET category = 'Plain' WHERE id = ?1", [&fx.mine]).unwrap();
+        fx.call("set_category", json!({ "category": "Plain", "project_id": fx.other }), &fx.home()).expect("use it");
+        assert_eq!(fx.color_of("Plain").as_deref(), Some(RED));
     }
 }
