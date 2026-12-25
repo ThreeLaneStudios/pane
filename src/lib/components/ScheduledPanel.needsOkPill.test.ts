@@ -127,7 +127,7 @@ describe('ScheduledPanel: the "Needs your OK" pill (#553 4d, frame 7)', () => {
   /// #1200. Mutation: let Running or Failed win over the request, and the pill reddens; drop the
   /// stripe's own state and `k-run` or `k-fail` reddens.
   it('#1200: replaces Running and Failed with Review, and keeps their stripes', async () => {
-    for (const [over, stripe] of [[{ status: 'running' }, 'k-run'], [{ last_error: 'boom' }, 'k-fail']] as const) {
+    for (const [over, stripe] of [[{ status: 'running' }, 'k-run'], [{ failure: 'failed' }, 'k-fail']] as const) {
       listScheduledJobsMock.mockResolvedValue([row(over)]);
       const view = render(ScheduledPanel, {});
       const el = await activeRowEl(view.container);
@@ -158,7 +158,7 @@ describe('ScheduledPanel: the "Needs your OK" pill (#553 4d, frame 7)', () => {
   ] as const) {
     it(`#1200: a ${name} job with a request sorts first, keeps ${mark}, and is not "Queued"`, async () => {
       listScheduledJobsMock.mockResolvedValue([
-        row({ id: 'job-2', needs_ok: false, last_error: 'boom', session_id: 'session-2' }),
+        row({ id: 'job-2', needs_ok: false, failure: 'failed', session_id: 'session-2' }),
         row(over),
       ]);
       const { container } = render(ScheduledPanel, {});
@@ -326,7 +326,8 @@ describe('ScheduledPanel: a finished one-time job waiting on the user (#939)', (
   });
 
   /// A finished job Pane does not call waiting (a repeating job that stopped
-  /// after three failures) stays on Done, even with an open request.
+  /// after three failures and was dismissed, #1219) stays on Done, even with an
+  /// open request.
   it('keeps a finished job that is not waiting on the Done tab', async () => {
     listScheduledJobsMock.mockResolvedValue([waitingRow({ kind: 'recurring', status: 'failed', waiting_on_you: false })]);
     const { container } = render(ScheduledPanel, {});
@@ -451,6 +452,75 @@ describe('ScheduledPanel: a blocked job (#1219)', () => {
     expect(runJobNowMock).toHaveBeenCalledWith('job-1');
     await waitFor(() => expect(container.querySelector('[data-testid="run-now-error"]')?.textContent).toBe("Pane couldn't start this job. Try again in a moment."));
     error.mockRestore();
+  });
+});
+
+/// #1219: a job whose last run did not do its work says "Failed" in amber, and why.
+describe('ScheduledPanel: a failed job (#1219)', () => {
+  const LINE = 'The agent said it could not do this. Open the session to see why.';
+  const finished = (overrides: Partial<any> = {}) =>
+    row({ kind: 'once', status: 'failed', finished_at: '2026-12-10 07:00:00', next_run_at: null, needs_ok: false, failure: 'not_done', last_error: 'RAW ada-41f2', waiting_on_you: true, ...overrides });
+  const tabs = (c: HTMLElement) => Array.from(c.querySelectorAll('.sp-tabs span')).map((t) => (t.textContent ?? '').replace(/\s+/g, ' ').trim());
+  const one = async (c: HTMLElement) =>
+    waitFor(() => {
+      const el = c.querySelector('[data-job-id="job-1"]') as HTMLElement;
+      expect(el).toBeTruthy();
+      return el;
+    });
+  const pillOf = (el: HTMLElement) => {
+    const st = el.querySelector('.st')!;
+    return [(st.textContent ?? '').trim(), st.classList.contains('st-needs'), st.classList.contains('st-fail')];
+  };
+  const note = (el: HTMLElement) => el.querySelector('[data-testid="failure-note"]')?.textContent?.trim() ?? null;
+
+  for (const kind of ['once', 'recurring']) {
+    it(`a finished ${kind} one is in Active, amber, with its line, and has Run now, Edit, Dismiss, Delete, and Open session`, async () => {
+      listScheduledJobsMock.mockResolvedValue([finished({ kind })]);
+      const { container } = render(ScheduledPanel, {});
+      const el = await one(container);
+      expect(tabs(container)).toEqual(['Active1', 'Done0']);
+      expect(pillOf(el)).toEqual(['Failed', true, false]);
+      expect(note(el)).toBe(LINE);
+      expect(buttonsOf(el)).toEqual(['Run now', 'Edit', 'Dismiss', 'Delete (removes job and session)']);
+      expect(el.textContent).toContain('Open session');
+      expect(container.textContent, 'the stored reason is never shown').not.toContain('RAW');
+    });
+  }
+
+  it('a repeating one that runs again keeps its own buttons and gets Dismiss', async () => {
+    listScheduledJobsMock.mockResolvedValue([row({ needs_ok: false, failure: 'timed_out' })]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    expect(pillOf(el)).toEqual(['Failed', true, false]);
+    expect(note(el)).toBe('The run stopped because nothing happened for too long.');
+    expect(buttonsOf(el)).toEqual(['Run now', 'Edit', 'Pause', 'Dismiss', 'Delete']);
+    expect(el.textContent).toContain('Open session');
+  });
+
+  /// Mutation: show the line or Dismiss beside an open request, and this reddens.
+  it('one that also needs an OK, or was blocked, reads that first, without this line', async () => {
+    for (const [over, words] of [[{ needs_ok: true }, 'Needs your OK'], [{ blocked: true }, 'Blocked']] as const) {
+      listScheduledJobsMock.mockResolvedValue([finished(over)]);
+      const view = render(ScheduledPanel, {});
+      const el = await one(view.container);
+      expect(pillOf(el)[0]).toBe(words);
+      expect(note(el), words).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('Dismiss sends the job once, and it moves to Done as a red "Failed" with the Done row\'s one button', async () => {
+    listScheduledJobsMock.mockResolvedValue([finished()]);
+    const { container } = render(ScheduledPanel, {});
+    const el = await one(container);
+    listScheduledJobsMock.mockResolvedValue([finished({ failure: null, waiting_on_you: false })]);
+    await fireEvent.click(el.querySelector('[data-testid="dismiss-btn"]')!);
+    expect(dismissMock.mock.calls).toEqual([['job-1']]);
+    await waitFor(() => expect(tabs(container)).toEqual(['Active0', 'Done1']));
+    await fireEvent.click(container.querySelectorAll('.sp-tabs span')[1]);
+    const done = await one(container);
+    expect(pillOf(done)).toEqual(['Failed', false, true]);
+    expect([buttonsOf(done), note(done)]).toEqual([['Delete (removes job and session)'], null]);
   });
 });
 

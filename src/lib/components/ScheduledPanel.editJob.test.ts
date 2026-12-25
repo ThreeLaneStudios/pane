@@ -240,6 +240,19 @@ describe('#3134 C26 — openEditJobModal pre-fill', () => {
     }
   });
 
+  /// #1219: a failed job, and a repeating one that stopped after three failures, can be edited too.
+  it('#1219 Edit is offered on a failed job that waits, and saves to the same job', async () => {
+    for (const over of [{ id: 'job-once' }, { id: 'job-daily', kind: 'recurring', cron: '30 9 * * *', run_at: null }]) {
+      updateScheduledJobMock.mockClear();
+      listScheduledJobsMock.mockResolvedValue([activeRow({ status: 'failed', failure: 'failed', waiting_on_you: true, ...over })]);
+      const view = render(ScheduledPanel, {});
+      await fireEvent.click(await waitFor(() => view.getByTitle('Edit')));
+      await fireEvent.click(await waitFor(() => view.getByText('Save changes')));
+      await waitFor(() => expect(updateScheduledJobMock).toHaveBeenCalledWith(over.id, expect.anything()));
+      view.unmount();
+    }
+  });
+
   /// Named test: a recurring job whose cron matches `buildCron()`'s
   /// "daily" shape pre-fills the frequency picker (not the raw field)
   /// with the right frequency/time. Mutation: skip calling

@@ -71,6 +71,17 @@ describe('#928 Jobs in the left menu', () => {
     expect(badge(both.container)!.getAttribute('aria-label')).toBe('3 active, 1 needs your OK, 1 blocked');
   });
 
+  /// #1219. Mutation: leave failed jobs out of the amber number or its label, and this reddens.
+  it('turns amber for a failed job too, and says how many failed', async () => {
+    const failed = row({ id: 'f', status: 'failed', waiting_on_you: true, failure: 'failed' });
+    const only = await mount([row(), failed]);
+    expect(badge(only.container)!.getAttribute('aria-label')).toBe('2 active, 0 need your OK, 1 failed');
+    expect(badge(only.container)!.classList.contains('jobs-badge--needs-ok')).toBe(true);
+    only.unmount();
+    const all = await mount([row({ id: 'n', needs_ok: true }), row({ id: 'b', blocked: true }), row({ id: 'r', failure: 'limit' })]);
+    expect(badge(all.container)!.getAttribute('aria-label')).toBe('3 active, 1 needs your OK, 1 blocked, 1 failed');
+  });
+
   it('shows no number at zero', async () => {
     const { container } = await mount([row({ status: 'done' })]);
     expect(badge(container)).toBeNull();
