@@ -27,6 +27,7 @@
   import { activeNote } from '$lib/stores/app';
   import { readNote } from '$lib/api';
   import { navigateTo } from '$lib/services/navigation';
+  import { claimDesk } from '$lib/services/deskClaim';
 
   // ─── Audio element ref ─────────────────────────────────────────────────────
   let audio: HTMLAudioElement | null = $state(null);
@@ -179,15 +180,18 @@
     // Same-note guard: no-op (scroll-to-attachment deferred to #1875)
     if (get(activeNote)?.meta?.id === id) return;
 
+    const isNewest = claimDesk(); // #1250: at the click
     try {
       ipcInFlight = true;
       // Direct DB lookup via IPC — bypasses the notebook-scoped notes store
       // which evicts cross-project notes on navigation (noteService.ts:115).
       const noteContent = await readNote('', id);
+      if (!isNewest()) return;
       // #918: the note fills the Desk in its own project, one navigation.
       await navigateTo({ view: 'note_editor', projectId: noteContent.meta.project_id, noteId: id });
     } catch (e) {
       console.error('[NavPlayer] Failed to open source note:', e);
+      if (!isNewest()) return;
       showErrorToast('Could not open source note');
     } finally {
       ipcInFlight = false;

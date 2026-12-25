@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import type { NoteMeta, Project, TaskStatus, TaskPriority } from '$lib/types';
   import * as api from '$lib/api';
@@ -291,6 +291,10 @@
       });
   }
 
+  // #1250: a reply's Desk change ends no claim, so a card still loading checks the page is here.
+  let pageGone = false;
+  onDestroy(() => { pageGone = true; });
+
   async function handleCardClick(note: NoteMeta) {
     const isNewest = claimDesk(); // #1237
     selectedNote = note;
@@ -308,7 +312,7 @@
       } catch (e2) {
         console.warn('[AllTasksView] getNoteTaskFields failed, using stale meta:', e2);
       }
-      if (!isNewest()) return;
+      if (!isNewest() || pageGone) return;
       logAnSet('AllTasksView.handleNoteOpen', noteContent);
       $activeNote = noteContent;
     } catch (e) {

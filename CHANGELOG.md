@@ -12,6 +12,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A repeating job whose last run failed now says so, and one that Pane stopped after three failures stays in Active too. (#1219)
 - The agent now gives job times in your local time. (#1231)
 - You can ask the agent what a job was told to do and what it found. A project's agent sees only its own project's jobs. (#1231)
+- A slow link, chip, notification, or card no longer opens over something you clicked after it. (#1250)
+- A reply no longer opens its page after you have switched to another session. (#1250)
+- internal: removed a memory review window that could never open. (#1251)
 
 ## [1.0.108] - 2026-12-24
 
