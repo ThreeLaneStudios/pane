@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- If a connected service changes a tool that you had given a looser label, Pane puts the stricter label back. (#1220)
+- A tool's row shows what the service says about it when your label differs. (#1220)
+
 ## [1.0.108] - 2026-12-24
 
 - The closed left menu shows only your categories, close together, with a ring on the one you are in. (#1244)

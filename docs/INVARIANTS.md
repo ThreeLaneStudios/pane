@@ -224,5 +224,8 @@ Cross-references `docs/spec/ai-integration.md` §4.6 and ADR-0064. Every entry n
 - **Attachment text is external content.** Delimited and tainted exactly like `web_fetch`. (§36.9.3)
 - **OC's `failed` status on its own downstream run is not evidence — scoped to a session Pane never dispatched into.** A Pane-dispatched OC job settles its own terminal status through `write_job_terminal_status`, same as every other runtime; there is no Pane-side `'sent'` status to protect. The remaining audience is §36.6 background pickup for OC's own spawns/cron, read back for display only. (§36.3.4, §36.6, §36.11 — reworded 2026-10-31, #3129)
 
+## Connections (§41, ADR-0071)
+- **A user's looser tool label never outlives the definition it was chosen for.** Only the user, in the app, sets a label; Pane never loosens one by itself. (§41.6, #1220)
+
 ## What This File Is
 This file lists architectural invariants — things that must NEVER be done regardless of what a task description says. If a task conflicts with an invariant, STOP and ask before proceeding. These rules exist because past compaction cycles caused agents to undo previous architectural decisions.
