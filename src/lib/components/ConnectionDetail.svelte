@@ -25,7 +25,7 @@
   below — a genuine tension with ruling 18's text ("the stored tools stay
   listed and their labels and switches stay editable"), flagged as a
   numbered question in the PR body. Resolution shipped here: ruling 18 is
-  read as a DATA-layer guarantee (`connection_set_tool_label`/
+  read as a DATA-layer guarantee (`connection_set_tool_labels`/
   `connection_set_tool_enabled` never gate on `status` — confirmed, they
   don't), not a mandate that this specific Settings screen must render
   the tools editor while the connection is broken; the two design
@@ -50,7 +50,7 @@
     connectionEditAddress,
     connectionDelete,
     connectionMarkToolsReviewed,
-    connectionSetToolLabel,
+    connectionSetToolLabels,
     connectionSetToolEnabled,
     connectionRebindKey,
     connectionReauthOauth,
@@ -353,10 +353,10 @@
   // ── Tool label/enabled (ruling 18: always editable) ────────────────
   async function onLabelChange(tool: ConnectionToolRow, label: string) {
     try {
-      await connectionSetToolLabel(connectionId, tool.pane_name, label);
+      await connectionSetToolLabels(connectionId, [tool.pane_name], label);
       await load();
     } catch (e) {
-      console.error('[ConnectionDetail] connectionSetToolLabel failed:', e);
+      console.error('[ConnectionDetail] connectionSetToolLabels failed:', e);
     }
   }
 

@@ -995,6 +995,15 @@ mod tests {
         assert!(write(&conn, Some("run-9"), "job-1", "conn-linear", REASON_JOBS_MAY_ACT_OFF).is_some());
     }
 
+    /// #1220: MCP allows a dot in a tool's name, and without it `a.b` and
+    /// `ab` read the same on the card. Nothing else is let through.
+    #[test]
+    fn tool_name_keeps_dots_1220() {
+        assert_eq!(sanitize_tool_name("admin.tools.list"), "admin.tools.list");
+        assert_ne!(sanitize_tool_name("a.b"), sanitize_tool_name("ab"));
+        assert_eq!(sanitize_tool_name("a/b:c\\d.e\u{FF0E}f\u{2024}g"), "abcd.efg", "only the ASCII dot");
+    }
+
     #[test]
     fn tool_name_is_filtered_and_capped() {
         assert_eq!(sanitize_tool_name("delete_issue"), "delete_issue");
