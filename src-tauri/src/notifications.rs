@@ -99,6 +99,8 @@ pub const NOTIF_TYPE_CONNECTION_NEEDS_REAUTH: &str = "connection_needs_reauth";
 /// §41.9 (#553 build PR 4d): a background job's call on a connection was
 /// refused and a new consent request was written. One bell per request.
 pub const NOTIF_TYPE_CONNECTION_CONSENT: &str = "connection_consent";
+/// §41.6 (#1264): the read at launch put a stricter label back.
+pub const NOTIF_TYPE_CONNECTION_LABEL_PUT_BACK: &str = "connection_label_put_back";
 
 /// Insert a notification row into the `notifications` table.
 ///
@@ -726,6 +728,16 @@ pub fn emit_or_update_connection_needs_reauth_notification<R: tauri::Runtime>(
     }
 }
 
+/// Not built yet: the red step of #1264.
+pub fn emit_connection_label_put_back_notification<R: tauri::Runtime>(
+    _app: &AppHandle<R>,
+    _db: &DbState,
+    _connection_id: &str,
+    _connection_name: &str,
+    _tool_count: usize,
+) {
+}
+
 #[cfg(test)]
 mod connection_needs_reauth_notification_tests_pr3_piece5 {
     use super::*;
@@ -821,6 +833,26 @@ mod connection_needs_reauth_notification_tests_pr3_piece5 {
             .query_row("SELECT body FROM notifications WHERE type = 'connection_needs_reauth'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(body, "Riverside's sign-in pages changed since you connected. Sign in again to confirm.");
+    }
+
+    /// #1264: one put-back, one unread notice, in the user's own name for the
+    /// connection. A put-back at a later launch is a new notice, because the
+    /// first may already be read or dismissed.
+    #[test]
+    fn a_put_back_notice_counts_the_tools_and_a_later_one_is_new_1264() {
+        let db = make_db();
+        let app = make_mock_app();
+        emit_connection_label_put_back_notification(app.handle(), &db, "conn-1", "Acme", 1);
+        emit_connection_label_put_back_notification(app.handle(), &db, "conn-1", "Acme", 3);
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT title, body, target_id, read FROM notifications WHERE type = 'connection_label_put_back' ORDER BY rowid").unwrap();
+        let rows: Vec<(String, String, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
+        let title = "Acme: Pane put a stricter label back";
+        assert_eq!(
+            rows,
+            [("1 tool changed. Check Settings, Connections.", 0), ("3 tools changed. Check Settings, Connections.", 0)]
+                .map(|(body, read)| (title.to_string(), body.to_string(), "conn-1".to_string(), read))
+        );
     }
 }
 

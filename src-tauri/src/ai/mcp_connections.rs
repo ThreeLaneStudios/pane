@@ -2813,6 +2813,44 @@ where
     }
 }
 
+// ─── The tool read Pane starts by itself when it opens (#1264) ────────────
+
+/// The log line for one connection's launch read. `class` is a fixed label,
+/// so no key, address, or service text can reach it.
+fn launch_read_log_line(connection_id: &str, class: &'static str) -> String {
+    format!("[CONNECTIONS] refresh_tools_at_launch: {}, class={}", connection_id, class)
+}
+
+/// Not built yet: the red step of #1264.
+pub async fn refresh_tools_at_launch<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
+    let _ = app;
+}
+
+/// Not built yet: the red step of #1264.
+async fn refresh_tools_at_launch_via<R, D, DFut>(
+    _app: &tauri::AppHandle<R>,
+    _db: &DbState,
+    _runtime: &ConnectionRuntimeState,
+    _oauth_refresh: &mcp_oauth::OAuthRefreshState,
+    _token_client: Option<reqwest::Client>,
+    _discover: D,
+) where
+    R: tauri::Runtime,
+    D: FnMut(String, Option<String>) -> DFut,
+    DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, ConnectError>>,
+{
+}
+
+/// Not built yet: the red step of #1264.
+fn finish_launch_sign_in_page_check<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+    _db: &DbState,
+    _connection_id: &str,
+    _name: &str,
+    _pages_changed: Result<bool, String>,
+) {
+}
+
 /// Test seam for `connection_rebind_key` below, as `connection_test_via`.
 async fn connection_rebind_key_via<D, DFut>(
     db: &DbState,
@@ -9541,5 +9579,392 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one request per press");
         assert_eq!(summary.status, "needs_reauth");
         assert_eq!(summary.last_error, Some(ConnectError::KeyRejected.user_message("Linear")));
+    }
+
+    // ── #1264: each connected service's tools are read once when Pane opens ──
+    //
+    // `discover` is the made-up service: nothing here opens a socket except the
+    // mock token endpoint of the sign-in tests. Every key below is made up.
+
+    type Requests1264 = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    fn new_requests_1264() -> Requests1264 {
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+    }
+
+    fn addresses_1264(requests: &Requests1264) -> Vec<String> {
+        requests.lock().unwrap().iter().map(|(addr, _)| addr.clone()).collect()
+    }
+
+    fn one_tool_1264(tool: mcp_transport::DiscoveredTool) -> mcp_transport::DiscoveryResult {
+        mcp_transport::DiscoveryResult { tools: vec![tool], protocol_version: Some("2025-06-18".to_string()) }
+    }
+
+    /// A connection that needs no credential, at `https://<id>.example`.
+    fn add_keyless_1264(conn: &Connection, id: &str, name: &str, status: &str) {
+        insert_connection(conn, id, name, &format!("https://{}.example", id), status);
+        conn.execute("UPDATE connections SET auth_type = 'none' WHERE id = ?1", params![id]).unwrap();
+    }
+
+    /// Every column of every row of `table`, so "nothing was written" covers
+    /// status, reason, dates, and labels alike.
+    fn rows_1264(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {} ORDER BY rowid", table)).unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |r| (0..columns).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<Result<Vec<_>, _>>())
+            .unwrap()
+            .map(|r| format!("{:?}", r.unwrap()))
+            .collect()
+    }
+
+    fn both_tables_1264(db: &DbState) -> (Vec<String>, Vec<String>) {
+        let conn = db.0.lock().unwrap();
+        (rows_1264(&conn, "connections"), rows_1264(&conn, "connection_tools"))
+    }
+
+    async fn read_at_launch_1264<D, DFut>(db: &DbState, runtime: &ConnectionRuntimeState, discover: D)
+    where
+        D: FnMut(String, Option<String>) -> DFut,
+        DFut: std::future::Future<Output = Result<mcp_transport::DiscoveryResult, ConnectError>>,
+    {
+        refresh_tools_at_launch_via(&mock_handle(), db, runtime, &mcp_oauth::OAuthRefreshState::default(), None, discover).await;
+    }
+
+    /// The notices about connections, as (type, title, body, target kind,
+    /// target id, read).
+    fn connection_notices_1264(db: &DbState) -> Vec<(String, String, String, Option<String>, Option<String>, i64)> {
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT type, title, body, target_kind, target_id, read FROM notifications ORDER BY rowid").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap().map(|r| r.unwrap()).collect();
+        rows
+    }
+
+    fn migrated_db_1264() -> (Connection, tempfile::TempDir) {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).expect("fresh-install migrations should succeed");
+        (conn, root)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_launch_read_asks_each_enabled_connected_service_once_1264() {
+        let _kc = KeychainGuard::set();
+        let conn = linear_row("api_key", Some("lin_api_exampleexample"));
+        add_keyless_1264(&conn, "acme", "Acme", "connected");
+        add_keyless_1264(&conn, "off", "Off", "connected");
+        conn.execute("UPDATE connections SET enabled = 0 WHERE id = 'off'", []).unwrap();
+        add_keyless_1264(&conn, "ended", "Ended", "needs_reauth");
+        add_keyless_1264(&conn, "broken", "Broken", "error");
+        let db = DbState::new(conn);
+        let runtime = ConnectionRuntimeState::default();
+        let requests = new_requests_1264();
+
+        for _ in 0..2 {
+            let requests = requests.clone();
+            read_at_launch_1264(&db, &runtime, move |addr: String, bearer: Option<String>| {
+                requests.lock().unwrap().push((addr.clone(), bearer));
+                async move { Ok(one_tool_1264(sample_tool(if addr.contains("linear") { "save_issue" } else { "tidy_shelf" }, Label::Acts))) }
+            })
+            .await;
+        }
+
+        let mut sent = requests.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(
+            sent,
+            vec![
+                ("https://acme.example".to_string(), None),
+                ("https://mcp.linear.app".to_string(), Some("lin_api_exampleexample".to_string())),
+            ],
+            "one request each, with its own credential, and none on the second call"
+        );
+        let conn = db.0.lock().unwrap();
+        assert!(tool_row(&conn, "c1", "save_issue").is_some() && tool_row(&conn, "acme", "tidy_shelf").is_some(), "both lists are stored");
+        assert_eq!(count(&conn, "connection_tools"), 2);
+    }
+
+    /// The list of services is made at the start, so one that is switched off
+    /// while an earlier one answers must still be left alone.
+    #[tokio::test]
+    async fn a_service_switched_off_before_its_turn_is_not_contacted_1264() {
+        let conn = setup_db();
+        for (id, name) in [("a", "Acme"), ("b", "Birch"), ("c", "Cedar")] {
+            add_keyless_1264(&conn, id, name, "connected");
+        }
+        let db = DbState::new(conn);
+        let requests = new_requests_1264();
+        let (seen, shared) = (requests.clone(), db.0.clone());
+
+        read_at_launch_1264(&db, &ConnectionRuntimeState::default(), move |addr: String, bearer: Option<String>| {
+            seen.lock().unwrap().push((addr, bearer));
+            shared.lock().unwrap().execute("UPDATE connections SET enabled = 0 WHERE id = 'b'", []).unwrap();
+            async { Ok(linear_discovery()) }
+        })
+        .await;
+
+        assert_eq!(addresses_1264(&requests), vec!["https://a.example".to_string(), "https://c.example".to_string()]);
+    }
+
+    /// The put-back, and every way a label must not move: a user label whose
+    /// tool did not change, and a service label whose hint got looser.
+    #[tokio::test]
+    async fn a_launch_read_puts_a_stricter_label_back_and_flags_it_1264() {
+        let conn = setup_db();
+        add_keyless_1264(&conn, "c1", "Acme", "connected");
+        let first = [sample_tool("tidy_shelf", Label::Deletes), sample_tool("add_shelf", Label::Deletes), sample_tool("count_shelves", Label::Acts)];
+        upsert_discovered_tools(&conn, "c1", &first, true, None).unwrap();
+        relabel_as_user(&conn, "tidy_shelf", Label::Acts);
+        relabel_as_user(&conn, "add_shelf", Label::Acts);
+        let db = DbState::new(conn);
+        let runtime = ConnectionRuntimeState::default();
+
+        read_at_launch_1264(&db, &runtime, |_addr: String, _bearer: Option<String>| async {
+            Ok(mcp_transport::DiscoveryResult {
+                tools: vec![
+                    tool_with("tidy_shelf", Label::Deletes, "Erases every shelf", serde_json::json!({})),
+                    sample_tool("add_shelf", Label::Deletes),
+                    sample_tool("count_shelves", Label::Reads),
+                ],
+                protocol_version: None,
+            })
+        })
+        .await;
+
+        let conn = db.0.lock().unwrap();
+        let own = |label: &str, source: &str| (label.to_string(), source.to_string());
+        assert_eq!(label_and_source(&conn, "tidy_shelf"), own("deletes", "service"));
+        assert_eq!(label_and_source(&conn, "add_shelf"), own("acts", "user"), "the user's label on an unchanged tool stays");
+        assert_eq!(label_and_source(&conn, "count_shelves"), own("acts", "service"), "a looser hint loosens nothing");
+        assert_eq!(runtime.changed_tools.lock().unwrap().get("c1"), Some(&HashSet::from(["acme__tidy_shelf".to_string()])));
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_read_writes_nothing_1264() {
+        for failure in [ConnectError::Unreachable, ConnectError::KeyRejected, ConnectError::TimedOut, ConnectError::ToolListUnreadable] {
+            let label = failure.log_class();
+            let conn = setup_db();
+            add_keyless_1264(&conn, "a", "Acme", "connected");
+            add_keyless_1264(&conn, "b", "Birch", "connected");
+            upsert_discovered_tools(&conn, "a", &[sample_tool("tidy_shelf", Label::Acts)], true, None).unwrap();
+            let db = DbState::new(conn);
+            let before = both_tables_1264(&db);
+            let runtime = ConnectionRuntimeState::default();
+            let requests = new_requests_1264();
+            let seen = requests.clone();
+            let mut failure = Some(failure);
+
+            read_at_launch_1264(&db, &runtime, move |addr: String, bearer: Option<String>| {
+                seen.lock().unwrap().push((addr.clone(), bearer));
+                let reply = if addr.contains("//a.") { Err(failure.take().expect("one request only")) } else { Ok(one_tool_1264(sample_tool("plant_tree", Label::Acts))) };
+                async move { reply }
+            })
+            .await;
+
+            assert_eq!(addresses_1264(&requests), vec!["https://a.example".to_string(), "https://b.example".to_string()], "{}: one request each, and the next service is still read", label);
+            let after = both_tables_1264(&db);
+            assert_eq!(after.0, before.0, "{}: no connection row changed", label);
+            assert_eq!(after.1[..1], before.1[..], "{}: the failed service keeps its stored tools", label);
+            assert_eq!(after.1.len(), 2, "{}: only the second service's tool was added", label);
+            assert!(!runtime.changed_tools.lock().unwrap().contains_key("a"), "{}", label);
+        }
+    }
+
+    /// A list that cannot be saved is rolled back whole, and the status is left alone.
+    #[tokio::test]
+    async fn a_launch_read_that_cannot_be_saved_writes_nothing_1264() {
+        let conn = setup_db();
+        add_keyless_1264(&conn, "a", "Acme", "connected");
+        conn.execute_batch(ABORT_TOOL_INSERT).unwrap();
+        let db = DbState::new(conn);
+        let before = both_tables_1264(&db);
+        let requests = new_requests_1264();
+        let seen = requests.clone();
+
+        read_at_launch_1264(&db, &ConnectionRuntimeState::default(), move |addr: String, bearer: Option<String>| {
+            seen.lock().unwrap().push((addr, bearer));
+            async { Ok(linear_discovery()) }
+        })
+        .await;
+
+        assert_eq!(addresses_1264(&requests).len(), 1);
+        assert_eq!(both_tables_1264(&db), before);
+    }
+
+    /// Linear has no saved key and Riverside no saved sign-in. Acme, which
+    /// needs neither, proves the read ran.
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    async fn a_launch_read_sends_nothing_without_a_saved_key_1264() {
+        let _kc = KeychainGuard::set();
+        let conn = linear_row("api_key", None);
+        insert_connection(&conn, "c2", "Riverside", "https://riverside.example", "connected");
+        conn.execute("UPDATE connections SET auth_type = 'oauth' WHERE id = 'c2'", []).unwrap();
+        add_keyless_1264(&conn, "z", "Acme", "connected");
+        let db = DbState::new(conn);
+        let before = both_tables_1264(&db).0;
+        let requests = new_requests_1264();
+        let seen = requests.clone();
+
+        read_at_launch_1264(&db, &ConnectionRuntimeState::default(), move |addr: String, bearer: Option<String>| {
+            seen.lock().unwrap().push((addr, bearer));
+            async { Ok(linear_discovery()) }
+        })
+        .await;
+
+        assert_eq!(addresses_1264(&requests), vec!["https://z.example".to_string()]);
+        assert_eq!(both_tables_1264(&db).0, before);
+    }
+
+    /// `try_lock` also proves the database is not held while the service is
+    /// being asked.
+    #[tokio::test]
+    async fn a_launch_read_does_not_write_over_a_connection_changed_while_it_waited_1264() {
+        for change in [
+            "UPDATE connections SET status = 'needs_reauth', last_error = 'old reason'",
+            "UPDATE connections SET url = 'https://elsewhere.example'",
+            "UPDATE connections SET enabled = 0",
+            "DELETE FROM connections",
+        ] {
+            let conn = setup_db();
+            add_keyless_1264(&conn, "c1", "Acme", "connected");
+            let db = DbState::new(conn);
+            let after_change = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (shared, noted) = (db.0.clone(), after_change.clone());
+
+            read_at_launch_1264(&db, &ConnectionRuntimeState::default(), move |_addr: String, _bearer: Option<String>| {
+                let conn = shared.try_lock().expect("the database must not be held across the request");
+                conn.execute(change, []).unwrap();
+                *noted.lock().unwrap() = Some((rows_1264(&conn, "connections"), rows_1264(&conn, "connection_tools")));
+                async { Ok(linear_discovery()) }
+            })
+            .await;
+
+            let expected = after_change.lock().unwrap().clone().unwrap_or_else(|| panic!("{}: the service was never asked", change));
+            assert_eq!(both_tables_1264(&db), expected, "{}", change);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keychain_override)]
+    #[serial_test::serial(pane_test_root)]
+    async fn a_launch_read_renews_an_expired_sign_in_once_1264() {
+        let _kc = KeychainGuard::set();
+        let expired = || crate::secrets::TokenExpiry::At("2020-01-01T00:00:00+00:00".to_string());
+        for (status, body, asked_with, stored_status, notices) in [
+            (200, token_body_1011(), vec![NEW_1011.to_string()], "connected", vec![]),
+            (400, String::new(), vec![], "needs_reauth", vec![("Riverside needs you to sign in again".to_string(), "Your sign-in ended on Jan 1, 2020.".to_string())]),
+            (503, String::new(), vec![], "connected", vec![]),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let (db, state, _root) = seed_1011(&format!("{}/token", server.url()), expired());
+            let token = server.mock("POST", "/token").with_status(status).with_header("content-type", "application/json").with_body(body).expect(1).create_async().await;
+            let seen = new_seen();
+            let seen_in_read = seen.clone();
+
+            refresh_tools_at_launch_via(&mock_handle(), &db, &ConnectionRuntimeState::default(), &state, Some(reqwest::Client::new()), move |_addr: String, bearer: Option<String>| {
+                seen_in_read.lock().unwrap().push(bearer.unwrap_or_default());
+                async { Ok(linear_discovery()) }
+            })
+            .await;
+
+            token.assert_async().await;
+            assert_eq!(*seen.lock().unwrap(), asked_with, "token endpoint {}", status);
+            assert_eq!(status_and_reason(&db, "c1").0, stored_status, "token endpoint {}", status);
+            let raised: Vec<(String, String)> = connection_notices_1264(&db).into_iter().map(|n| (n.1, n.2)).collect();
+            assert_eq!(raised, notices, "token endpoint {}", status);
+        }
+    }
+
+    /// Matt's ruling 2: a sign-in the page check ends at launch gets the same
+    /// notice, because nobody is looking at the screen Test would show it on.
+    #[test]
+    #[serial_test::serial(pane_test_root)]
+    fn sign_in_pages_that_changed_put_a_notice_in_notifications_1264() {
+        let (conn, _root) = migrated_db_1264();
+        add_keyless_1264(&conn, "c1", "Riverside", "connected");
+        let db = DbState::new(conn);
+        for quiet in [Ok(false), Err("https://riverside.example sentinel".to_string())] {
+            finish_launch_sign_in_page_check(&mock_handle(), &db, "c1", "Riverside", quiet);
+            assert!(connection_notices_1264(&db).is_empty());
+            assert_eq!(status_and_reason(&db, "c1"), ("connected".to_string(), None));
+        }
+
+        finish_launch_sign_in_page_check(&mock_handle(), &db, "c1", "Riverside", Ok(true));
+
+        let line = "Riverside's sign-in pages changed since you connected. Sign in again to confirm.";
+        assert_eq!(status_and_reason(&db, "c1"), ("needs_reauth".to_string(), Some(line.to_string())));
+        let notices = connection_notices_1264(&db);
+        assert_eq!(notices.len(), 1);
+        assert_eq!((notices[0].1.as_str(), notices[0].2.as_str()), ("Riverside needs you to sign in again", line));
+    }
+
+    /// Matt's ruling 3. Acme has two labels put back: one notice, unread. Birch
+    /// has a changed tool and no put-back, Cedar fails: no notice for either.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root)]
+    async fn a_put_back_at_launch_rings_one_bell_1264() {
+        let (conn, _root) = migrated_db_1264();
+        for (id, name) in [("c1", "Acme"), ("c2", "Birch"), ("c3", "Cedar")] {
+            add_keyless_1264(&conn, id, name, "connected");
+            upsert_discovered_tools(&conn, id, &[sample_tool("tidy_shelf", Label::Deletes), sample_tool("add_shelf", Label::Deletes)], true, None).unwrap();
+        }
+        relabel_as_user(&conn, "tidy_shelf", Label::Acts);
+        relabel_as_user(&conn, "add_shelf", Label::Reads);
+        let db = DbState::new(conn);
+
+        read_at_launch_1264(&db, &ConnectionRuntimeState::default(), |addr: String, _bearer: Option<String>| async move {
+            if addr.contains("c3") {
+                return Err(ConnectError::Unreachable);
+            }
+            let changed = |name: &str| tool_with(name, Label::Deletes, "Erases every shelf", serde_json::json!({}));
+            Ok(mcp_transport::DiscoveryResult { tools: vec![changed("tidy_shelf"), changed("add_shelf")], protocol_version: None })
+        })
+        .await;
+
+        assert_eq!(
+            connection_notices_1264(&db),
+            vec![(
+                "connection_label_put_back".to_string(),
+                "Acme: Pane put a stricter label back".to_string(),
+                "2 tools changed. Check Settings, Connections.".to_string(),
+                Some("connection".to_string()),
+                Some("c1".to_string()),
+                0,
+            )]
+        );
+    }
+
+    /// Without this the read could ship and never run.
+    #[test]
+    fn startup_spawns_the_launch_read_once_1264() {
+        let files = production_files();
+        let one = |file: &str, func: &str| vec![(file.to_string(), func.to_string())];
+        assert_eq!(callers_of(&files, "refresh_tools_at_launch"), one("lib.rs", "complete_db_dependent_startup"));
+        let (_, lib) = files.iter().find(|(file, _)| file == "lib.rs").expect("lib.rs is scanned");
+        let call = lib.find("refresh_tools_at_launch(").unwrap();
+        assert!(lib[..call].ends_with("tauri::async_runtime::spawn(ai::mcp_connections::"), "start-up must not wait for the read");
+        for state in ["OAuthRefreshState::default()", "ConnectionRuntimeState::default()"] {
+            assert!(lib[..call].contains(state), "{} must be managed before the read starts", state);
+        }
+        assert_eq!(callers_of(&files, "refresh_tools_at_launch_via"), one("mcp_connections.rs", "refresh_tools_at_launch"));
+        assert_eq!(callers_of(&files, "emit_connection_label_put_back_notification"), one("mcp_connections.rs", "read_tools_at_launch"));
+    }
+
+    /// Every log line of the launch read is a fixed sentence or comes from
+    /// `launch_read_log_line`, whose second input is a fixed label.
+    #[test]
+    fn the_launch_read_logs_no_key_or_address_1264() {
+        assert_eq!(launch_read_log_line("c1", "timed_out"), "[CONNECTIONS] refresh_tools_at_launch: c1, class=timed_out");
+        let src = production_text_collapsed(include_str!("mcp_connections.rs"));
+        let from = src.find("fn refresh_tools_at_launch").expect("the launch read");
+        let to = src[from..].find("async fn connection_rebind_key_via").expect("the next function") + from;
+        let logs: Vec<&str> = src[from..to].split("eprintln!(").skip(1).map(|rest| rest.split(");").next().unwrap_or("")).collect();
+        assert!(!logs.is_empty(), "the launch read must log what it did");
+        for line in logs {
+            let fixed = line.starts_with('"') && line.ends_with('"') && !line.contains('{');
+            assert!(fixed || line.starts_with("\"{}\", launch_read_log_line("), "this log line could carry a key or an address: {}", line);
+        }
     }
 }
