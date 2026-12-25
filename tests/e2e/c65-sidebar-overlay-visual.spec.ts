@@ -6479,7 +6479,8 @@ for (const side of SIDES) {
       const pill = row.querySelector('.st') as HTMLElement;
       return {
         words: (pill.textContent ?? '').replace(/\s+/g, ' ').trim(), pill: getComputedStyle(pill).color,
-        edge: getComputedStyle(row).borderLeftColor, edgeWidth: parseFloat(getComputedStyle(row).borderLeftWidth),
+        // #1242: the edge is the stripe in the page's side room (::before), no longer a border on the row.
+        edge: getComputedStyle(row, '::before').backgroundColor, edgeWidth: parseFloat(getComputedStyle(row, '::before').width),
         accent: token('--accent'), warning: token('--status-warning'), review: !!row.querySelector('button.review'),
       };
     }, id);
@@ -6620,7 +6621,9 @@ for (const side of SIDES) {
       const note = row.querySelector('[data-testid="failure-note"]');
       return {
         words: (pill.textContent ?? '').replace(/\s+/g, ' ').trim(), pill: getComputedStyle(pill).color,
-        warning: token('--status-warning', 'color'), danger: token('--status-danger', 'color'), edge: getComputedStyle(row).borderLeftColor,
+        warning: token('--status-warning', 'color'), danger: token('--status-danger', 'color'),
+        // #1242: the edge is the stripe in the page's side room (::before), no longer a border on the row.
+        edge: getComputedStyle(row, '::before').backgroundColor,
         count: getComputedStyle(document.querySelector('[data-testid="jobs-badge"]')!).backgroundColor, amber: token('--status-warning', 'backgroundColor'),
         note: note?.textContent?.trim() ?? null, row: box(row),
         boxes: [...Array.from(row.querySelectorAll('.sc-acts button, .sc-acts .lnk')), ...(note ? [note] : [])].map(box),
@@ -6640,6 +6643,8 @@ for (const side of SIDES) {
         expect(r.words, note).toBe('Failed');
         expect(r.pill, `the pill is the warning colour: ${note}`).toBe(r.warning);
         expect(r.edge, `no red edge: ${note}`).not.toBe(r.danger);
+        // Only the still-scheduled row has an edge; a finished one waiting in Active has none.
+        if (id === 'again') expect(r.edge, `the amber edge: ${note}`).toBe(r.warning);
         expect(r.count, `the menu's count is amber: ${note}`).toBe(r.amber);
         expect(r.note, note).toBe(line);
         expect(r.buttons, note).toEqual(buttons);
@@ -8216,7 +8221,8 @@ const fade1253 = (page: Pg) => page.evaluate(() => {
     fade: f, band: box('[data-testid="chat-band"]'), first, onTop, coversFirst,
     token: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--chat-fade-h')),
     line: parseFloat(getComputedStyle(document.querySelector('.messages-area .message-content')!).fontSize) * 1.5,
-    ground: getComputedStyle(document.querySelector('[data-testid="chat-band"]')!).backgroundColor,
+    // #1261: what is under the fade is the chat's ground, not the band's.
+    ground: getComputedStyle(fade.closest('.chat-panel')!).backgroundColor,
     image: s.backgroundImage, pointer: s.pointerEvents, scrolled: area.scrollTop, overflow: area.scrollHeight - area.clientHeight,
   };
 });
@@ -8264,6 +8270,38 @@ async function seen1253(page: Pg, below: number) {
   return { with: with_, without, left: with_ / without };
 }
 
+/**
+ * The fade's own painted pixels, with the messages hidden: the lowest and highest of each channel, from the
+ * fade's top to 12px below it. A band that does not match what is beneath it shows here, whatever it is typed as.
+ */
+async function bareFade1261(page: Pg) {
+  const hide = (hidden: boolean) => page.locator('.messages-area').evaluate((el, hidden) => {
+    for (const child of Array.from(el.children)) (child as HTMLElement).style.visibility = hidden ? 'hidden' : '';
+  }, hidden);
+  await hide(true);
+  const f = (await fade1253(page))!.fade;
+  const clip = { x: Math.ceil(f.left), y: Math.ceil(f.top), width: Math.floor(f.right) - Math.ceil(f.left), height: Math.floor(f.height) + 12 };
+  const png = (await page.screenshot({ clip })).toString('base64');
+  await hide(false);
+  return page.evaluate(async (data) => {
+    const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+    const canvas = document.createElement('canvas');
+    [canvas.width, canvas.height] = [image.width, image.height];
+    const context = canvas.getContext('2d')!;
+    context.drawImage(image, 0, 0);
+    const pixels = context.getImageData(0, 0, image.width, image.height).data;
+    const low = [255, 255, 255];
+    const high = [0, 0, 0];
+    for (let i = 0; i < pixels.length; i += 4) {
+      for (let c = 0; c < 3; c++) {
+        low[c] = Math.min(low[c], pixels[i + c]);
+        high[c] = Math.max(high[c], pixels[i + c]);
+      }
+    }
+    return { low, high };
+  }, png);
+}
+
 /** From now on every session loaded has enough messages to scroll. */
 async function longChats1253(page: Pg) {
   await page.evaluate(() => {
@@ -8271,13 +8309,19 @@ async function longChats1253(page: Pg) {
     const inner = w.__TAURI_INTERNALS__.invoke;
     w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
       if (cmd !== 'load_chat_messages') return inner(cmd, args);
+      // As the backend answers: there is nothing older. A page of the same rows again, asked for by the
+      // scroll to the top, sent the chat back to its end under the test.
+      if (args.offset > 0) return [];
       return Array.from({ length: 30 }, (_, i) => ({ id: `${args.sessionId}_${i}`, thread_id: args.sessionId, role: i % 2 ? 'assistant' : 'user', content: `Line ${i} of a long conversation about the launch plan.`, created_at: '2026-12-01T10:00:00Z' }));
     };
   });
 }
 
-async function checkFade1253(page: Pg) {
+async function checkFade1253(page: Pg, newest: string) {
   const area = page.locator('.messages-area');
+  // The chat's own deferred scroll to its newest message has landed, so it cannot undo a scroll made here.
+  await expect(page.locator(`.messages-area [data-message-id="${newest}"]`)).toHaveCount(1);
+  await expect.poll(() => area.evaluate((el) => el.scrollHeight > el.clientHeight && el.scrollHeight - el.clientHeight - el.scrollTop <= 1), { message: 'the chat is at its newest message' }).toBe(true);
   const scrollTo = async (top: number) => {
     await area.evaluate((el, to) => { el.scrollTop = to; }, top);
     await expect.poll(async () => (await fade1253(page))!.scrolled).toBe(top);
@@ -8296,7 +8340,7 @@ async function checkFade1253(page: Pg) {
   expect(Math.abs(full.fade.top - full.band.bottom), `right under the grey line: ${note}`).toBeLessThanOrEqual(EPS925);
   expect(Math.abs(full.fade.left - full.band.left), `the header's left: ${note}`).toBeLessThanOrEqual(EPS925);
   expect(Math.abs(full.fade.right - full.band.right), `the header's right: ${note}`).toBeLessThanOrEqual(EPS925);
-  expect(full.image, 'from the header\'s own ground to nothing').toBe(`linear-gradient(${full.ground}, rgba(0, 0, 0, 0))`);
+  expect(full.image, 'from the chat\'s own ground to nothing').toBe(`linear-gradient(${full.ground}, rgba(0, 0, 0, 0))`);
   expect(full.pointer).toBe('none');
   expect(full.onTop, `the fade is painted above the messages, all the way down: ${note}`).toBe(true);
 
@@ -8306,6 +8350,17 @@ async function checkFade1253(page: Pg) {
   expect(high.left, `just under the header: ${JSON.stringify(high)}`).toBeLessThan(0.4);
   const low = await seen1253(page, rest.token - 6);
   expect(low.left, `near the foot of the fade: ${JSON.stringify(low)}`).toBeGreaterThan(0.7);
+
+  // #1261: with no words under it, the fade cannot be told from the chat's ground.
+  await scrollTo(150);
+  await expect.poll(async () => (await fade1253(page))!.fade.height).toBeCloseTo(rest.token, 0);
+  const bare = await bareFade1261(page);
+  const want = full.ground.match(/\d+/g)!.slice(0, 3).map(Number);
+  console.log(`#1261 bare fade: low ${bare.low}, high ${bare.high}, ground ${want}`);
+  for (let c = 0; c < 3; c++) {
+    expect(Math.abs(bare.low[c] - want[c]), `no darker band: ${JSON.stringify(bare)} on ${want}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(bare.high[c] - want[c]), `no lighter band: ${JSON.stringify(bare)} on ${want}`).toBeLessThanOrEqual(1);
+  }
 }
 
 test('#1253 messages fade out under the header\'s line: Home with no Desk', async ({ page }) => {
@@ -8316,7 +8371,7 @@ test('#1253 messages fade out under the header\'s line: Home with no Desk', asyn
   await page.keyboard.press('ControlOrMeta+1');
   await expect.poll(async () => [(await parts1215(page)).place, (await parts1215(page)).desk, (await parts1215(page)).board]).toEqual(['Home', null, false]);
   await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
-  await checkFade1253(page);
+  await checkFade1253(page, 'home_29');
 });
 
 for (const side of SIDES) {
@@ -8327,7 +8382,7 @@ for (const side of SIDES) {
     await expect(page.locator('.messages-area [data-message-id]')).toHaveCount(30);
     await expect.poll(async () => (await parts1215(page)).board).toBe(true);
     await settleDeskMotion(page);
-    await checkFade1253(page);
+    await checkFade1253(page, 'website_29');
   });
 }
 
@@ -8541,5 +8596,202 @@ for (const side of SIDES) {
     await expect.poll(async () => [(await parts1215(page)).place, (await parts1215(page)).session]).toEqual(['Personal Journal', 'Fresh start']);
     await expect.poll(async () => [(await parts1215(page)).desk, (await parts1215(page)).board]).toEqual(['Personal Journal', false]);
     await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  });
+}
+
+/**
+ * #1242 (part of #799, spec home-views §42.3): no Desk page paints a ground of its own, Jobs rows start on the
+ * column's edge, and the small text moved off the darker boxes is readable. Real engine, each chat side.
+ */
+async function open1242(page: Pg, side: Side925, seed: Parameters<typeof openDeskPages>[3] = {}) {
+  await page.addInitScript((s) => localStorage.setItem('pane-chat-side', s), side);
+  await openDeskPages(page, 1440, 900, seed);
+  await openChatPanel(page);
+}
+
+/** Every box on the Desk, at least 40% of its width and 30 high, that paints the old darker ground. */
+const darkBoxes1242 = (page: Pg) => page.evaluate(() => {
+  const body = document.querySelector('[data-testid="desk-frame-body"]') as HTMLElement;
+  const wide = body.getBoundingClientRect().width * 0.4;
+  return Array.from(body.querySelectorAll('*'))
+    // The sheet grid is its own surface, and the folder tab row keeps its strip (Matt, Dec 25).
+    .filter((el) => !el.closest('[data-testid="sheet-grid-wrap"], [data-testid="folder-tabs"]'))
+    .filter((el) => { const b = el.getBoundingClientRect(); return b.width >= wide && b.height >= 30 && getComputedStyle(el).backgroundColor === 'rgb(10, 10, 15)'; })
+    .map((el) => (el.getAttribute('class') ?? el.tagName).replace(/\s*svelte-\w+/g, ''));
+});
+
+/** A card of All Tasks, with the note its side editor reads. */
+async function openSideEditor1242(page: Pg) {
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = new Date().toISOString();
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_note' && String(args?.noteId).startsWith('task_')) {
+        return { meta: { id: args.noteId, slug: args.noteId, title: 'Seeded task 0', project_id: 'proj_1', folder_id: null, note_type: null, status: 'todo', tags: [], created_at: stamp, updated_at: stamp }, content: 'Body text' };
+      }
+      return inner(cmd, args);
+    };
+  });
+  await page.locator('.kanban-container .pane-card').first().click();
+  await expect(page.locator('.editor-panel [data-testid="note-editor"]')).toBeVisible();
+}
+
+const JOB_ROWS_1242 = JOB_ROWS_927.map((row, i) => (i === 0 ? { ...row, needs_ok: false, status: 'pending', last_error: 'no', failure: 'failed' } : row));
+
+/** The Jobs page on the Desk, with a failed, a running, and a paused job. */
+async function openJobs1242(page: Pg, rows: object[]) {
+  await page.evaluate(async (rows) => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => (cmd === 'list_scheduled_jobs' ? rows : inner(cmd, args));
+    const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
+    await (await load('/src/lib/stores/jobs.ts')).refreshJobs();
+    (await load('/src/lib/stores/canvas.ts')).canvasState.set({ view: 'jobs', data: {}, context: {} });
+  }, rows as any);
+  await expect(page.locator('[data-testid="scheduled-row"]')).toHaveCount(rows.length);
+  await settleDeskMotion(page);
+}
+
+for (const side of SIDES) {
+  test(`#1242 no Desk page paints its own ground (chat ${side})`, async ({ page }) => {
+    await open1242(page, side, { tasks: 3 });
+    const found: Record<string, string[]> = {};
+    for (const key of [...DESK_PAGES, 'appSettings' as const]) {
+      await goToDeskPage(page, key);
+      await deskPageUp(page, key);
+      if (key === 'allProjects') await expect(page.locator('.all-projects-view .loading')).toHaveCount(0);
+      if (key === 'note') await expect(page.locator('[data-testid="desk-note"] .backlinks-container')).toHaveCount(1);
+      if (key === 'note') {
+        expect.soft(await page.locator('[data-testid="desk-note"] .backlinks-container').evaluate((el) => getComputedStyle(el).backgroundColor), 'the strip under a note\'s text').toBe('rgba(0, 0, 0, 0)');
+      }
+      found[key] = await darkBoxes1242(page);
+    }
+    await goToDeskPage(page, 'allTasks');
+    await deskPageUp(page, 'allTasks');
+    await openSideEditor1242(page);
+    found.sideEditor = await darkBoxes1242(page);
+    await openJobs1242(page, JOB_ROWS_1242);
+    found.jobs = await darkBoxes1242(page);
+    for (const [key, boxes] of Object.entries(found)) expect.soft(boxes, key).toEqual([]);
+    // The tab row is the one Matt kept.
+    await goToDeskPage(page, 'board');
+    await expect(page.locator('[data-testid="folder-tabs"]')).toHaveCSS('background-color', 'rgb(10, 10, 15)');
+  });
+
+  test(`#1242 the Save bar fades from the frame's ground (chat ${side})`, async ({ page }) => {
+    await open1242(page, side);
+    await goToDeskPage(page, 'settings');
+    await deskPageUp(page, 'settings');
+    const bar = page.locator('.sticky-save');
+    await expect(bar).toBeVisible();
+    const seen = await bar.evaluate((el) => {
+      const probe = document.createElement('i');
+      probe.style.background = 'var(--desk-frame-bg)';
+      document.body.appendChild(probe);
+      const ground = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return { ground, image: getComputedStyle(el).backgroundImage };
+    });
+    expect(seen.image).toContain(seen.ground);
+  });
+
+  test(`#1242 Jobs titles start on the column's edge, and the stripes are left of them (chat ${side})`, async ({ page }) => {
+    await open1242(page, side);
+    const rows = JOB_ROWS_1242.map((row, i) => (i === 2 ? { ...row, status: 'pending', missed_count: 2 } : row));
+    await openJobs1242(page, rows);
+    const seen = await page.evaluate(() => {
+      const column = document.querySelector('[data-testid="desk-page-column"]') as HTMLElement;
+      const frame = document.querySelector('[data-testid="desk-frame"]')!.getBoundingClientRect();
+      const edge = column.getBoundingClientRect().left + parseFloat(getComputedStyle(column).paddingLeft);
+      const token = (name: string) => {
+        const probe = document.createElement('i');
+        probe.style.color = `var(${name})`;
+        document.body.appendChild(probe);
+        const value = getComputedStyle(probe).color;
+        probe.remove();
+        return value;
+      };
+      return {
+        edge, frameLeft: frame.left,
+        wants: { 'k-fail': token('--status-warning'), 'k-run': token('--accent'), 'k-miss': token('--status-warning') } as Record<string, string>,
+        rows: Array.from(document.querySelectorAll('[data-testid="scheduled-row"]')).map((row) => {
+          const box = row.getBoundingClientRect();
+          const s = getComputedStyle(row, '::before');
+          const width = parseFloat(s.width);
+          const right = box.right - parseFloat(s.right);
+          return {
+            state: ['k-fail', 'k-run', 'k-miss'].find((c) => row.classList.contains(c)) ?? '',
+            title: row.querySelector('.sc-t')!.getBoundingClientRect().left,
+            stripe: s.content === 'none' ? null : { left: right - width, right, width, colour: s.backgroundColor },
+          };
+        }),
+      };
+    });
+    expect(seen.rows.map((r) => r.state).sort()).toEqual(['k-fail', 'k-miss', 'k-run']);
+    for (const row of seen.rows) {
+      const note = `${JSON.stringify(row)}, edge ${seen.edge}, frame ${seen.frameLeft}`;
+      expect.soft(Math.abs(row.title - seen.edge), `the title on the edge: ${note}`).toBeLessThanOrEqual(1);
+      expect.soft(row.stripe, `a stripe: ${note}`).not.toBeNull();
+      if (!row.stripe) continue;
+      expect.soft(row.stripe.colour, note).toBe(seen.wants[row.state]);
+      expect.soft(row.stripe.width, note).toBeGreaterThan(0);
+      expect.soft(row.stripe.right, `left of the title: ${note}`).toBeLessThan(row.title);
+      expect.soft(row.stripe.left, `inside the Desk: ${note}`).toBeGreaterThanOrEqual(seen.frameLeft);
+    }
+  });
+
+  test(`#1242 small text on the new ground is at least 4.5 to 1 (chat ${side})`, async ({ page }) => {
+    await open1242(page, side, { noProjects: true });
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) =>
+        cmd === 'list_templates' ? [{ id: 'tpl_1', name: 'Weekly plan', kind: 'note', updated_at: '2026-12-01T10:00:00Z', created_at: '2026-12-01T10:00:00Z', body: '' }] : inner(cmd, args);
+    });
+    const check = async (selector: string) => {
+      await expect(page.locator(selector).first()).toBeVisible();
+      const { want, ground, got } = await page.locator(selector).first().evaluate((el) => {
+        const probe = document.createElement('i');
+        probe.style.color = 'var(--fg-2)';
+        probe.style.background = 'var(--desk-frame-bg)';
+        document.body.appendChild(probe);
+        const { color: want, backgroundColor: ground } = getComputedStyle(probe);
+        probe.remove();
+        return { want, ground, got: getComputedStyle(el).color };
+      });
+      const ratio = contrast1222(got, ground);
+      console.log(`#1242 ${selector}: ${got} on ${ground}, ${ratio.toFixed(2)} to 1`);
+      expect.soft(ratio, `${selector}: ${got} on ${ground}`).toBeGreaterThanOrEqual(4.5);
+      expect.soft(got, selector).toBe(want);
+    };
+    const hold = () => page.evaluate(() => { const w = window as any; w.__gate = new Promise<void>((r) => { w.__release = r; }); });
+    const release = () => page.evaluate(() => { const w = window as any; w.__release(); w.__gate = null; });
+
+    await hold();
+    await goToDeskPage(page, 'allProjects');
+    await check('.all-projects-view .loading');
+    await release();
+    await check('.all-projects-view .empty');
+
+    await page.evaluate(() => {
+      const w = window as any;
+      const inner = w.__TAURI_INTERNALS__.invoke;
+      w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+        if (cmd === 'get_tasks' && w.__gate) await w.__gate;
+        return inner(cmd, args);
+      };
+    });
+    await hold();
+    await goToDeskPage(page, 'allTasks');
+    await check('.loading-state');
+    await release();
+    await check('.empty-column');
+    await check('.column-count');
+
+    await goToDeskPage(page, 'appSettings');
+    await page.locator('.seg-btn', { hasText: 'Templates' }).click();
+    await check('.tpl-set-count');
+    await check('.tpl-srow__meta');
   });
 }

@@ -281,7 +281,6 @@
     min-height: 100%;
     display: flex;
     flex-direction: column;
-    background: #0a0a0f;
     color: #F0EDE8;
   }
 
@@ -292,7 +291,7 @@
     align-items: center;
     justify-content: center;
     flex: 1;
-    color: #666666;
+    color: var(--fg-2);
     font-size: 14px;
     gap: 12px;
   }

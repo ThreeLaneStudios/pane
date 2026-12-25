@@ -8,6 +8,11 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Your agents can now edit their own docs: Soul, Rules, Identity, User, and Tools. (#1247)
+- The agent can create a category, pick its colour, and move a project into it. (#1226)
+- A new project made by the agent in a new category now gets a category colour. (#1226)
+- Messages under the chat header now fade into the chat's background, with no lighter band. (#1261)
+- All Projects, All Tasks, Settings, and notes now match the rest of the Desk, and Jobs rows line up with the page. (#1242)
 - A job that failed, ran out of time, or could not do its work now stays in Active, in amber, and says why. You can change it, run it again, or dismiss it. (#1219)
 - A repeating job whose last run failed now says so, and one that Pane stopped after three failures stays in Active too. (#1219)
 - The agent now gives job times in your local time. (#1231)
@@ -15,9 +20,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A slow link, chip, notification, or card no longer opens over something you clicked after it. (#1250)
 - A reply no longer opens its page after you have switched to another session. (#1250)
 - internal: removed a memory review window that could never open. (#1251)
-- Your agents can now edit their own docs: Soul, Rules, Identity, User, and Tools. (#1247)
-- The agent can create a category, pick its colour, and move a project into it. (#1226)
-- A new project made by the agent in a new category now gets a category colour. (#1226)
+- If a connected service changes a tool that you had given a looser label, Pane puts the stricter label back. (#1220)
+- A tool's row shows what the service says about it when your label differs. (#1220)
 
 ## [1.0.108] - 2026-12-24
 

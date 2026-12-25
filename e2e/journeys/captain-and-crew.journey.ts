@@ -45,7 +45,7 @@
 // new this round — a real, connected crew candidate, never Scout's
 // default/captain status).
 //
-// Entry point (#905c): the session switcher in the chat box
+// Entry point (#905c): the session switcher in the chat's band
 // (`SessionSwitcher.svelte`, mounted by `ChatPanel.svelte` on every page).
 // Its "+ New session" button loads the connected-agent roster and opens
 // `NewSessionSheet.svelte`, the captain/crew sheet. (Before #905c this went
@@ -116,7 +116,7 @@ const steps: JourneyStep[] = [
       // unconditionally (outside the view-specific main/chat area), so
       // it's reachable from any screen.
       await tauriPage.getByTitle('Home').click();
-      // The switcher's "+ New session" sits in the chat box — the real
+      // The switcher's "+ New session" sits in the chat's band — the real
       // click path a reader takes to reach the sheet.
       await tauriPage.click('[data-testid="ss-new-line"]');
       await tauriPage.waitForSelector('[data-testid="ns-sheet"]', 10000);
