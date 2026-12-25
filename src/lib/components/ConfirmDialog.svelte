@@ -14,7 +14,7 @@
    *                  failure message from a confirm attempt that errored.
    *                  Rendered below `message`, dialog stays open (caller's
    *                  onConfirm decides whether to close on success).
-   *   body         — #1220: optional content between `message` and the
+   *   body         #1220, optional: content between `message` and the
    *                  buttons, for a list the message cannot hold
    *   onConfirm    — Called when user clicks confirm
    *   onCancel     — Called when user clicks cancel or overlay
