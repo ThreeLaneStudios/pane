@@ -1530,7 +1530,7 @@ enum WriteOperation {
 
 ### 2C.2 Synthesis Must Read-Before-Write
 
-> **Status:** NOT BUILT
+> **Status:** NOT BUILT. The review window described here was never wired and has been removed (#1251). The consolidator refuses a rewrite that loses more than half of a file over 100 words, and keeps a backup.
 
 **Synthesis (§5.5) must NEVER blindly overwrite Memory notes.** The synthesis pipeline rewrites Memory notes to consolidate facts — this is the highest-risk write operation in Pane.
 
@@ -1893,8 +1893,7 @@ Synthesis pipeline overwrote a 245-line MEMORY.md with 6 lines of generated cont
 - [ ] `PaneError::AtomicWriteFailed` — rename succeeded but verification failed
 
 **UI (Svelte):**
-- [ ] Synthesis review dialog (§2C.2) — shows old vs new content when guard triggers
-- [ ] User action: Accept synthesis | Reject | Edit manually
+- Synthesis review dialog (§2C.2): never wired, removed (#1251). The consolidator refuses a large loss.
 - [ ] Health warning for case-collision detected files (Settings → Health)
 
 **Testing:**
@@ -1903,7 +1902,6 @@ Synthesis pipeline overwrote a 245-line MEMORY.md with 6 lines of generated cont
 - [ ] Unit test: Append operation merges content correctly
 - [ ] Unit test: Case-collision detection catches `Memory.md` vs `MEMORY.md`
 - [ ] Unit test: Atomic write rollback on partial failure
-- [ ] Integration test: Synthesis triggers review dialog on <70% content
 - [ ] Integration test: Simulate disk full during write → atomic rollback works
 - [ ] Regression test: Reproduce Mar 25 incident scenario → guard blocks it
 
@@ -1917,7 +1915,7 @@ Synthesis pipeline overwrote a 245-line MEMORY.md with 6 lines of generated cont
 > **Status:** NOT BUILT — spec only (future work)
 
 1. **Version history for all system files** — silent snapshots on every write (§5.8 covers Memory notes, extend to all system files)
-2. **Diff view in synthesis review dialog** — side-by-side comparison of old vs new content
+2. **Diff view for a refused rewrite**: side-by-side comparison of old vs new content. There is no review window today (#1251).
 3. **Smart synthesis detection** — flag suspiciously short synthesis output before sending to guard
 4. **Checksum verification** — BLAKE3 hash stored with each write, verified on read
 5. **Filesystem monitoring** — detect external writes (OpenClaw, user edits outside Pane) and surface warnings

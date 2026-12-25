@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A slow link, chip, notification, or card no longer opens over something you clicked after it. (#1250)
+- A reply no longer opens its page after you have switched to another session. (#1250)
+- internal: removed a memory review window that could never open. (#1251)
+
 ## [1.0.108] - 2026-12-24
 
 - The closed left menu shows only your categories, close together, with a ring on the one you are in. (#1244)

@@ -15,6 +15,8 @@ vi.mock('./StatusBar.svelte', () => ({ default: () => {} }));
 
 import AllTasksView from './AllTasksView.svelte';
 import * as noteService from '$lib/services/noteService';
+import { navigateTo } from '$lib/services/navigation';
+import { openedByAgent } from '$lib/services/openPlace';
 import { canvasState } from '$lib/stores/canvas';
 import { activeNote } from '$lib/stores/app';
 import { forwardWindowEvents, makePlaceBackend, mkProject, settle, type PlaceBackend } from '$lib/test-helpers/placeBackend';
@@ -78,5 +80,15 @@ describe('All Tasks: the newest click wins', () => {
     await settle();
     expect(openNote()).toBe('card-two');
     expect(get(canvasState).view).toBe('all_tasks');
+  });
+
+  it('PIN: a reply opens a board while a card loads: no note is opened behind it', async () => {
+    const release = hold('card-one');
+    await click('First card');
+    await openedByAgent(() => navigateTo({ view: 'kanban', projectId: 'proj-a' }));
+    cleanup();
+    release();
+    await settle();
+    expect(openNote()).toBeNull();
   });
 });

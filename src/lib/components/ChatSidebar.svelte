@@ -23,6 +23,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { streamManager } from '$lib/services/streamManager';
   import { navigateTo } from '$lib/services/navigation';
+  import { claimDesk, deskUntouched } from '$lib/services/deskClaim';
   import { moveUnderWay, openedByAgent, openPlace, placeError } from '$lib/services/openPlace';
   import { rememberOpenSession, isJobSessionOrigin } from '$lib/services/openSession';
   import { runReplyEnd } from '$lib/services/replyEnd';
@@ -716,10 +717,6 @@
 
 
 
-  // Phase 2: Synthesis review state
-  let pendingSynthesis = $state<{ noteId: string; oldContent: string; newContent: string; oldLength: number; newLength: number } | null>(null);
-  let showSynthesisReview = $state(false);
-
   onMount(() => {
     // Memory settings initialization (if needed)
   });
@@ -1175,8 +1172,10 @@
    * `$activeNotebook`/`navigateTo`/`activeNote.set` a second time.
    */
   export async function navigateToNoteById(noteId: string) {
+    const wanted = claimForChat(); // #1250: at the click
     try {
       const noteData: any = await invoke('get_note', { noteId });
+      if (!wanted()) return;
       if (!noteData?.meta?.project_id) {
         navError = `Could not open note: note "${noteId}" was not found.`;
         console.error('[NAV] ' + navError);
@@ -1186,16 +1185,31 @@
         note_id: noteId,
         project_id: noteData.meta.project_id,
         folder_id: noteData.meta.folder_id ?? undefined,
-      });
+      }, false, wanted);
     } catch (e) {
+      if (!wanted()) return console.warn('[NAV] A superseded note link failed:', noteId, e);
       navError = `Could not open note: ${e}`;
       console.error('[NAV] Failed to resolve note for pane://note/ link:', e);
     }
   }
 
+  // #1250 (§42.2): asked after a wait. A link or a chip is a click: it claims the Desk, and also needs the
+  // session it was clicked in. A finished reply takes no claim, and is dropped by a newer click, another
+  // session, or a move under way.
+  function claimForChat(): () => boolean {
+    const isNewest = claimDesk();
+    const session = get(activeChatThreadId);
+    return () => isNewest() && get(activeChatThreadId) === session;
+  }
+  function agentStillWanted(): () => boolean {
+    const untouched = deskUntouched();
+    const session = get(activeChatThreadId);
+    return () => untouched() && get(activeChatThreadId) === session && !moveUnderWay();
+  }
+
   // #1215 (§42.2): `byAgent` is a finished reply's own navigation, which never moves the chat. A chip, and
   // a link in a reply, are the user's: from a project's session, another project's item moves the chat there.
-  async function handleNavigateFromStream(nav: any, byAgent = false) {
+  async function handleNavigateFromStream(nav: any, byAgent = false, wanted = byAgent ? agentStillWanted() : claimForChat()) {
     const go = (to: Parameters<typeof navigateTo>[0]) => (byAgent ? openedByAgent(() => navigateTo(to)) : navigateTo(to));
     isNavigating = true;
     try {
@@ -1223,6 +1237,7 @@
           // (or a project-scoped show_view screen) now reaches here
           // instead of being swallowed by the old view-only switch above.
           const allProjects = await api.listProjects();
+          if (!wanted()) return;
           const project = allProjects.find((p: any) => p.id === decision.projectId);
           if (!project) {
             navError = `Could not navigate: project "${decision.projectId}" was not found.`;
@@ -1242,6 +1257,7 @@
 
         case 'open_note': {
           const allProjects = await api.listProjects();
+          if (!wanted()) return;
           const project = allProjects.find((p: any) => p.id === decision.projectId);
           if (!project) {
             navError = `Could not open note: project "${decision.projectId}" was not found.`;
@@ -1626,30 +1642,6 @@
     />
 </div>
 
-<!-- Phase 2: Synthesis Review Dialog -->
-{#if showSynthesisReview && pendingSynthesis}
-<div class="modal-overlay" role="dialog" aria-modal="true">
-  <div class="modal-panel">
-    <h3 class="modal-title">Memory Synthesis Review</h3>
-    <p class="modal-desc">Synthesis removed {Math.round((1 - pendingSynthesis.newLength / pendingSynthesis.oldLength) * 100)}% of content ({pendingSynthesis.oldLength} -> {pendingSynthesis.newLength} chars). Review the changes before applying.</p>
-    <div class="modal-diff">
-      <div class="diff-col">
-        <span class="diff-label">Current</span>
-        <pre class="diff-content synthesis-content">{pendingSynthesis.oldContent}</pre>
-      </div>
-      <div class="diff-col">
-        <span class="diff-label">Proposed</span>
-        <pre class="diff-content synthesis-content">{pendingSynthesis.newContent}</pre>
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button class="modal-btn modal-btn-secondary" onclick={async () => { showSynthesisReview = false; pendingSynthesis = null; }}>Reject</button>
-      <button class="modal-btn modal-btn-primary" onclick={async () => { if (pendingSynthesis) { await invoke('update_note', { request: { note_id: pendingSynthesis.noteId, content: pendingSynthesis.newContent } }); window.dispatchEvent(new CustomEvent('pane-reload-editor', { detail: { noteId: pendingSynthesis.noteId, oldText: '' } })); } showSynthesisReview = false; pendingSynthesis = null; }}>Accept</button>
-    </div>
-  </div>
-</div>
-{/if}
-
 <style>
   .chat-sidebar[hidden] {
     display: none;
@@ -1679,106 +1671,5 @@
     margin: 0 auto;
     padding: 0 24px;
     overflow: hidden;
-  }
-
-  /* Modal styles for the synthesis review dialog */
-  .modal-overlay {
-    position: fixed;
-    top: 0; left: 0; right: 0; bottom: 0;
-    background: rgba(0, 0, 0, 0.7);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 9999;
-  }
-  .modal-panel {
-    background: #0a0a0f;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 4px;
-    padding: 24px;
-    max-width: 700px;
-    width: 90%;
-    max-height: 80vh;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-  .modal-title {
-    font-size: 16px;
-    font-weight: 600;
-    color: #e0e0e0;
-    margin: 0 0 12px;
-  }
-  .modal-desc {
-    font-size: 13px;
-    color: #999;
-    margin: 0 0 16px;
-    line-height: 1.5;
-  }
-  .modal-diff {
-    display: flex;
-    gap: 12px;
-    margin-bottom: 20px;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
-  }
-  .diff-col {
-    flex: 1;
-    min-width: 0;
-    max-height: 50vh;
-    overflow-y: auto;
-  }
-  .diff-label {
-    display: block;
-    font-size: 11px;
-    font-weight: 600;
-    color: #666;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    margin-bottom: 6px;
-  }
-  .diff-content {
-    background: rgba(255, 255, 255, 0.05);
-    border-radius: 4px;
-    padding: 12px;
-    font-size: 12px;
-    color: #ccc;
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 300px;
-    overflow-y: auto;
-    margin: 0;
-    font-family: system-ui, -apple-system, sans-serif;
-  }
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-  .modal-btn {
-    padding: 8px 16px;
-    border-radius: 4px;
-    font-size: 13px;
-    font-weight: 600;
-    border: none;
-    cursor: pointer;
-    transition: opacity 0.15s;
-  }
-  .modal-btn:hover { opacity: 0.85; }
-  .modal-btn-primary {
-    background: rgba(0, 228, 228, 0.2);
-    color: #00E4E4;
-  }
-  .modal-btn-secondary {
-    background: rgba(255, 255, 255, 0.1);
-    color: #888;
-  }
-  .synthesis-content {
-    max-height: 400px;
-    overflow-y: auto;
-    white-space: pre-wrap;
-    font-family: monospace;
-    font-size: 12px;
   }
 </style>
