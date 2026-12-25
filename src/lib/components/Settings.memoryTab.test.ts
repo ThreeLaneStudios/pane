@@ -21,7 +21,7 @@ const DEFAULTS: Record<string, Handler> = {
   get_all_memories: () =>
     ['m1', 'm2', 'm3'].map((id) => ({
       id,
-      content: `fact ${id}`,
+      fact: `fact ${id}`,
       category: 'fact',
       source_type: 'chat',
       created_at: '2026-12-01 10:00:00',
