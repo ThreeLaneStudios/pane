@@ -228,6 +228,7 @@ Cross-references `docs/spec/ai-integration.md` §4.6 and ADR-0064. Every entry n
 
 ## Connections (§41, ADR-0071)
 - **A user's looser tool label never outlives the definition it was chosen for.** Only the user, in the app, sets a label; Pane never loosens one by itself. (§41.6, #1220)
+- **A tool read that Pane starts by itself never loosens a label, never writes over a connection that changed while it waited, and on failure changes nothing, except that a sign-in the service has ended becomes `needs_reauth`.** It never sets a connection to `connected`, and it asks each service at most once per launch. (§41.6, #1264)
 
 ## What This File Is
 This file lists architectural invariants — things that must NEVER be done regardless of what a task description says. If a task conflicts with an invariant, STOP and ask before proceeding. These rules exist because past compaction cycles caused agents to undo previous architectural decisions.
