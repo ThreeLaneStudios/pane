@@ -8,9 +8,19 @@ import { render, cleanup, fireEvent, screen } from '@testing-library/svelte/svel
 import KanbanBoard from './KanbanBoard.svelte';
 import * as api from '$lib/api';
 import { canvasState } from '$lib/stores/canvas';
-import { activeNote } from '$lib/stores/app';
+import { activeNote, projects } from '$lib/stores/app';
 import { mockData, simulateTauriEvent } from '../../../vitest-setup';
 import { EVENT_DATA_CHANGED, ENTITY_PROJECT, REASON_EDITED } from '$lib/refreshEvent';
+
+/** Set by a test to make the read of the shown columns fail. */
+const fail = vi.hoisted(() => ({ shownRead: false }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: async (cmd: string, args?: { key?: string }) => {
+    if (cmd === 'get_ai_setting' && fail.shownRead && args?.key?.endsWith(':shown')) throw new Error('locked');
+    return (globalThis.window as any).__TAURI_INTERNALS__.invoke(cmd, args);
+  },
+  convertFileSrc: (path: string) => `asset://localhost/${path}`,
+}));
 
 const win = globalThis.window as any;
 win.addEventListener = globalThis.addEventListener.bind(globalThis);
@@ -40,6 +50,7 @@ function open(projectId: string) {
 }
 
 beforeEach(() => {
+  fail.shownRead = false;
   mockData.nextId = 1;
   mockData.noteContents = {};
   mockData.aiSettings = {};
@@ -54,6 +65,7 @@ beforeEach(() => {
     card('a-cab', A, 'cabinet', 'folder-x'),
     card('b-todo', B, 'todo'),
   ];
+  projects.set(mockData.projects as any);
   open(A);
   activeNote.set(null);
 });
@@ -95,17 +107,11 @@ describe('KanbanBoard chosen columns (#1262)', () => {
 
   it('a failed read renders all five and says why', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const internals = win.__TAURI_INTERNALS__;
-    const real = internals.invoke;
-    internals.invoke = async (cmd: string, args?: any) => {
-      if (cmd === 'get_ai_setting' && String(args?.key).endsWith(':shown')) throw new Error('locked');
-      return real(cmd, args);
-    };
+    fail.shownRead = true;
     render(KanbanBoard, { props: {} });
     await ready();
     expect(regions()).toEqual(ALL);
     expect(err.mock.calls.some(c => String(c[0]).includes('[BOARD-COLUMNS]'))).toBe(true);
-    internals.invoke = real;
   });
 
   it('unchecking saves the key and hides, writing no card; Show all restores in one click', async () => {
