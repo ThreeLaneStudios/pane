@@ -209,6 +209,36 @@ describe('#1250 a chat link or chip that answers late', () => {
     await expectNewerKept(before, S.b);
   });
 
+  it('chip, its own lookup slow: the newer place wins', async () => {
+    giveChip(S.home);
+    await chatIn(S.home, () => board(B));
+    const chip = await noteChip();
+    await settle(200);
+    const release = holdFirst('get_note_ref');
+    const asked = be.count('get_note_ref');
+    await fireEvent.click(chip);
+    await waitFor(() => expect(be.count('get_note_ref')).toBe(asked + 1));
+    await jobs();
+    const before = steps();
+    release();
+    await expectNewerKept(before, S.home);
+  });
+
+  it('chip, its own lookup slow, then another session is picked: nothing opens', async () => {
+    giveChip(S.home);
+    await chatIn(S.home, jobs);
+    const chip = await noteChip();
+    await settle(200);
+    const release = holdFirst('get_note_ref');
+    const asked = be.count('get_note_ref');
+    await fireEvent.click(chip);
+    await waitFor(() => expect(be.count('get_note_ref')).toBe(asked + 1));
+    await openSessionInChat(S.b);
+    const before = steps();
+    release();
+    await expectNewerKept(before, S.b);
+  });
+
   it.each(['get_note', 'get_projects'])('a superseded note link whose %s fails shows no error line', async (slow) => {
     const chat = await chatIn(S.home);
     const release = holdFirst(slow);
@@ -419,6 +449,21 @@ describe('#1250 what a finished reply wanted to open', () => {
     releaseAgent();
     await settle(200);
     expect(desk()).toBe('note_editor|note-a');
+  });
+
+  it.each(['get_note', 'get_projects'])('the reply opens while the user\'s link is still loading (%s slow): the link opens on top', async (slow) => {
+    const chat = await chatIn(S.a, jobs);
+    const finish = await replying();
+    const release = holdFirst(slow);
+    const link = chat.navigateToNoteById('note-a');
+    await settle();
+    finish(BOARD);
+    await waitFor(() => expect(desk()).toBe(`kanban|${A}`));
+    release();
+    await link;
+    await settle(200);
+    expect(desk()).toBe('note_editor|note-a');
+    expect(thread()).toBe(S.a.id);
   });
 
   it('PIN: with nothing newer, it opens, and the chat does not move', async () => {
