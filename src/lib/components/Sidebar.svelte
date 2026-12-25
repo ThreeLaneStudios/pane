@@ -682,10 +682,10 @@
       {#if jobCounts.active > 0}
         <span
           class="jobs-badge"
-          class:jobs-badge--needs-ok={jobCounts.needsOk + jobCounts.blocked > 0}
+          class:jobs-badge--needs-ok={jobCounts.needsOk + jobCounts.blocked + jobCounts.failed > 0}
           data-testid="jobs-badge"
           role="img"
-          aria-label="{jobCounts.active} active, {jobCounts.needsOk} {jobCounts.needsOk === 1 ? 'needs' : 'need'} your OK{jobCounts.blocked > 0 ? `, ${jobCounts.blocked} blocked` : ''}"
+          aria-label="{jobCounts.active} active, {jobCounts.needsOk} {jobCounts.needsOk === 1 ? 'needs' : 'need'} your OK{jobCounts.blocked > 0 ? `, ${jobCounts.blocked} blocked` : ''}{jobCounts.failed > 0 ? `, ${jobCounts.failed} failed` : ''}"
         >{jobCounts.active}</span>
       {/if}
     </button>
