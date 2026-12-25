@@ -14,7 +14,8 @@
 //! Build PR 4d adds the request's one bell (rung by `raise_consent_request`)
 //! and `run_rang_consent_bell`, the read the scheduler uses to give a
 //! blocked run that bell instead of "finished". #1219 adds Dismiss
-//! (`consent_dismiss_blocked`), a fifth command, for a blocked job's row.
+//! (`consent_dismiss_blocked`), a fifth command, for a blocked or failed
+//! job's row.
 //!
 //! Not a tool-dispatch file: no agent tool names anything here, and the
 //! switch writer (`set_jobs_may_act`) stays in `mcp_connections.rs`. The
@@ -855,7 +856,9 @@ pub fn consent_request_dismiss<R: tauri::Runtime>(
     Ok(())
 }
 
-/// "Dismiss" on a blocked job's row (#1219, §41.9). Frontend-invoked only.
+/// "Dismiss" on a blocked or failed job's row (#1219, §41.9): closes the job's
+/// open blocked requests and clears the mark of its last failure, both or
+/// neither. Frontend-invoked only.
 #[tauri::command]
 pub fn consent_dismiss_blocked<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -865,7 +868,10 @@ pub fn consent_dismiss_blocked<R: tauri::Runtime>(
     eprintln!("[CONSENT] consent_dismiss_blocked: job={}", job_id);
     {
         let conn = db.0.lock().map_err(|_| action_failed("lock"))?;
-        dismiss_blocked_requests(&conn, &job_id)?;
+        let tx = conn.unchecked_transaction().map_err(|_| action_failed("dismiss_begin"))?;
+        dismiss_blocked_requests(&tx, &job_id)?;
+        crate::ai::scheduler::clear_last_failure(&tx, &job_id).map_err(|_| action_failed("dismiss_clear_failure"))?;
+        tx.commit().map_err(|_| action_failed("dismiss_commit"))?;
     }
     emit_consent_changed_for_job(&app, &job_id);
     Ok(())

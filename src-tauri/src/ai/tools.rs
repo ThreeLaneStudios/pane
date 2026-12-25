@@ -1109,6 +1109,10 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                         "type": "string",
                         "enum": ["project", "all"],
                         "description": "'project' (default) or 'all' (Home only)"
+                    },
+                    "job_id": {
+                        "type": "string",
+                        "description": "One job, with its brief and last result"
                     }
                 },
                 "required": []
@@ -1460,6 +1464,22 @@ pub fn any_connection_available(conn: &rusqlite::Connection) -> bool {
 /// test in this file, also relies on staying that way).
 pub fn connection_tool_defs() -> Vec<ToolDef> {
     vec![connection_tools_search_tool_def(), connection_tool_call_tool_def()]
+}
+
+/// #1219: the tool a job's agent calls when it could not do the job.
+pub(crate) const REPORT_JOB_NOT_DONE: &str = "report_job_not_done";
+
+/// #1219: `report_job_not_done`, for a job's own turn only. Never in
+/// `get_pane_tools()`: `prepare_job_dispatch` adds it, so a chat never sees it.
+/// It takes no arguments, writes nothing, and can only mark the agent's own run
+/// down (`chat::resolve_job_outcome`).
+pub(crate) fn report_job_not_done_tool_def() -> ToolDef {
+    ToolDef {
+        name: REPORT_JOB_NOT_DONE.to_string(),
+        description: "Call this once, before your final reply, if you could not do what this job's brief asked, or did only part of it. Then say why in the reply.".to_string(),
+        parameters: json!({ "type": "object", "properties": {}, "required": [] }),
+        access: ToolAccess::Read,
+    }
 }
 
 /// §41.6's system-prompt directory, §2.3 of Reed's PR 2 scope audit: "each
@@ -4286,12 +4306,13 @@ fn read_count_arg(params: &serde_json::Value, key: &str, default: usize, max: us
 
 /// Cuts one message at `CHAT_CONTEXT_MESSAGE_CHARS` characters, with a marker.
 fn cut_chat_message(content: &str) -> String {
-    if content.chars().count() > CHAT_CONTEXT_MESSAGE_CHARS {
-        format!(
-            "{}... [cut at {} characters]",
-            content.chars().take(CHAT_CONTEXT_MESSAGE_CHARS).collect::<String>(),
-            CHAT_CONTEXT_MESSAGE_CHARS
-        )
+    cut_text(content, CHAT_CONTEXT_MESSAGE_CHARS)
+}
+
+/// Cuts text at `max` characters, with a marker.
+fn cut_text(content: &str, max: usize) -> String {
+    if content.chars().count() > max {
+        format!("{}... [cut at {} characters]", content.chars().take(max).collect::<String>(), max)
     } else {
         content.to_string()
     }
@@ -11657,14 +11678,21 @@ fn execute_spawn_job<R: tauri::Runtime>(
 /// a new kind of read this codebase's existing "reads aren't project-gated"
 /// rule wasn't written for) is a bespoke check inside this handler, not
 /// `check_cross_project_write_permission`.
-fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<serde_json::Value>) -> Result<String, String> {
+///
+/// #1231: `session_project_id` is the project the turn belongs to, from
+/// `execute_single_tool`, which knows a job's project as well as a chat's.
+/// `None` is Home. This function never reads the context itself.
+fn execute_list_jobs(params: &serde_json::Value, db: &DbState, session_project_id: Option<&str>) -> Result<String, String> {
     use rusqlite::params;
+    let session_project_id = session_project_id.and_then(normalize_home_sentinel);
     let scope = params.get("scope").and_then(|v| v.as_str()).unwrap_or("project");
     if scope != "project" && scope != "all" {
         return Err(format!("list_jobs: unknown scope '{}', must be 'project' or 'all'", scope));
     }
 
-    let session_project_id = context.as_ref().and_then(|c| c.get("projectId")).and_then(|v| v.as_str());
+    if let Some(job_id) = params.get("job_id").and_then(|v| v.as_str()).filter(|id| !id.trim().is_empty()) {
+        return read_one_job(job_id, db, session_project_id);
+    }
 
     // Matt's ruling (Reed's gap): from a project-bound session, scope='all'
     // is refused — same message shape as a cross-project schedule_job.
@@ -11708,13 +11736,91 @@ fn execute_list_jobs(params: &serde_json::Value, db: &DbState, context: &Option<
     Ok(serde_json::json!(rows).to_string())
 }
 
+/// #1231: the longest brief or result `list_jobs` gives for one job.
+const LIST_JOBS_TEXT_CHARS: usize = 4_000;
+
+/// #1231: one job with its brief, its last run, and that run's own reply.
+/// Read only. A project's session or job reads that project's jobs; Home reads
+/// any. The stored failure text stays here: the agent gets its fixed line.
+fn read_one_job(job_id: &str, db: &DbState, session_project_id: Option<&str>) -> Result<String, String> {
+    use rusqlite::params;
+    eprintln!("[list_jobs] reading one job: {}", job_id);
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let sql = format!(
+        "SELECT j.id, j.title, j.kind, a.name, j.next_run_at, j.status, j.missed_count, {}, {}, \
+                j.project_id, j.brief, j.session_id, COALESCE(j.finished_at, j.started_at), j.last_error, j.consecutive_failures \
+         FROM agent_jobs j JOIN ai_agents a ON a.id = j.agent_id WHERE j.id = ?1",
+        crate::ai::scheduler::needs_ok_sql("j.id"),
+        crate::ai::scheduler::blocked_sql("j.id"),
+    );
+    let found = conn
+        .query_row(&sql, params![job_id], |row| {
+            Ok((
+                list_jobs_row_mapper(row)?,
+                (row.get::<_, String>(9)?, row.get::<_, String>(10)?, row.get::<_, String>(11)?),
+                (row.get::<_, Option<String>>(12)?, row.get::<_, Option<String>>(13)?, row.get::<_, i64>(14)?),
+            ))
+        })
+        .optional()
+        .map_err(|e| format!("list_jobs query failed: {}", e))?;
+    let Some((mut job, (project_id, brief, session_id), (ran_at, last_error, strikes))) = found else {
+        return Err(format!("Job not found: {}", job_id));
+    };
+    if let Some(place) = session_project_id {
+        let resolve = |id: &str| resolve_project_id(&conn, id).unwrap_or_else(|_| id.to_string());
+        if normalize_home_sentinel(&project_id).map(resolve) != Some(resolve(place)) {
+            return Err("That job belongs to another project. Ask from that project's session or from Home.".to_string());
+        }
+    }
+    // The run's own reply is saved with the job's id. A later chat reply in the
+    // same session, a request's card, and Pane's own bookkeeping rows are not it.
+    let last_result: Option<String> = conn
+        .query_row(
+            "SELECT content FROM chat_messages_local \
+             WHERE thread_id = ?1 AND job_id = ?2 AND role = 'assistant' AND consent_request_id IS NULL \
+               AND COALESCE(synthetic, 0) = 0 AND COALESCE(continued, 0) = 0 \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![session_id, job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("list_jobs could not read the job's last result: {}", e))?;
+    // A repeating job goes back to waiting after every run, and Dismiss clears
+    // its mark, so without a mark Pane says only that its run ended.
+    let outcome = match job["status"].as_str() {
+        Some("running") => "running",
+        Some("stopped") => "stopped",
+        Some("done") => "finished",
+        Some("failed") => "failed",
+        _ if last_error.is_some() || strikes > 0 => "failed",
+        _ => "ended",
+    };
+    job["brief"] = serde_json::json!(cut_text(&brief, LIST_JOBS_TEXT_CHARS));
+    job["last_run"] = serde_json::json!(ran_at
+        .and_then(|at| crate::ai::scheduler::job_time_for_agent(&at))
+        .map(|at| serde_json::json!({ "at": at, "outcome": outcome })));
+    job["failure"] = serde_json::json!(last_error.map(|text| crate::ai::scheduler::RunFailure::from_stored(&text).line()));
+    job["last_result"] = serde_json::json!(last_result.map(|text| cut_text(&text, LIST_JOBS_TEXT_CHARS)));
+    Ok(job.to_string())
+}
+
+/// #1231: `schedule_job`'s result with its time as the agent reads it.
+fn job_times_for_agent(made: &str) -> String {
+    let Ok(mut result) = serde_json::from_str::<serde_json::Value>(made) else {
+        return made.to_string();
+    };
+    let time = result["next_run_at"].as_str().and_then(crate::ai::scheduler::job_time_for_agent);
+    result["next_run_at"] = serde_json::json!(time);
+    result.to_string()
+}
+
 fn list_jobs_row_mapper(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Value> {
     Ok(serde_json::json!({
         "id": row.get::<_, String>(0)?,
         "title": row.get::<_, String>(1)?,
         "kind": row.get::<_, String>(2)?,
         "agent": row.get::<_, String>(3)?,
-        "next_run_at": row.get::<_, Option<String>>(4)?,
+        "next_run_at": row.get::<_, Option<String>>(4)?.and_then(|t| crate::ai::scheduler::job_time_for_agent(&t)),
         "status": row.get::<_, String>(5)?,
         "missed_count": row.get::<_, i64>(6)?,
         "needs_ok": row.get::<_, bool>(7)?,
@@ -12428,15 +12534,16 @@ fn execute_update_job(
 
     let title_resolved = title.filter(|t| !t.is_empty()).unwrap_or(brief);
 
-    // #1219: saving an edit on a finished one-time job that waits on the user
-    // makes it runnable again, at the time just saved. Any other finished job
-    // keeps its status. The edit and the closed request are one transaction.
+    // #1219: saving an edit on a finished job that waits on the user makes it
+    // runnable again, at the time just saved. Any other finished job keeps its
+    // status. Every save clears the mark of the last failure. The edit and the
+    // closed request are one transaction.
     let tx = conn.unchecked_transaction().map_err(|e| format!("update_job: could not start a transaction: {}", e))?;
     let rearmed: bool = tx
         .query_row(
             &format!(
-                "SELECT kind = 'once' AND {} FROM agent_jobs WHERE id = ?1",
-                crate::ai::scheduler::waiting_on_you_sql("agent_jobs")
+                "SELECT {} FROM agent_jobs WHERE id = ?1",
+                crate::ai::scheduler::rearmable_sql("agent_jobs")
             ),
             params![job_id],
             |row| row.get(0),
@@ -12455,7 +12562,7 @@ fn execute_update_job(
              cron = ?6, run_at = ?7, next_run_at = ?8, consecutive_failures = 0, last_failed_at = NULL, \
              status = CASE WHEN ?10 THEN 'pending' ELSE status END, \
              archived_at = CASE WHEN ?10 THEN NULL ELSE archived_at END, \
-             last_error = CASE WHEN ?10 THEN NULL ELSE last_error END, \
+             last_error = NULL, \
              updated_at = datetime('now') \
              WHERE id = ?9 AND status != 'running'",
             params![
@@ -13901,9 +14008,11 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "add_sheet_rows" => execute_add_sheet_rows(params, db),
         "add_sheet_columns" => execute_add_sheet_columns(params, db),
         "delete_sheet_column" => execute_delete_sheet_column(params, db),
-        "schedule_job" => execute_schedule_job(params, db, context, app),
+        // #1231: the agent gets the time in local time, with its zone. The Jobs
+        // page calls the same function and keeps the stored UTC time.
+        "schedule_job" => execute_schedule_job(params, db, context, app).map(|made| job_times_for_agent(&made)),
         "spawn_job" => execute_spawn_job(params, db, context, app),
-        "list_jobs" => execute_list_jobs(params, db, context),
+        "list_jobs" => execute_list_jobs(params, db, session_project_id),
         "cancel_job" => with_job_changed(params, db, app, "cancelled", execute_cancel_job(params, db)),
         "pause_job" => with_job_changed(params, db, app, "paused", execute_pause_job(params, db)),
         "resume_job" => with_job_changed(params, db, app, "pending", execute_resume_job(params, db)),
@@ -25685,10 +25794,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 46, "5358a2e069bab64608f10544e12f48c50e955b8e46db1a6619649ff09dd51aed"),
-            ("anthropic", true, 47, "4cee739c73ec78dc45fda9ba0b91d0f98f601cef6892a20833d79f39aa6465f5"),
-            ("openclaw", false, 43, "c69833be9d28fdf7ce572f1d13f028dcbf906c933f57692fdf717ebd1cc2417c"),
-            ("openclaw", true, 44, "5f8874246db36f159af52374ef2f4e0fc7018af5af750d74155767d2cc1aefb9"),
+            ("anthropic", false, 46, "aebd37618b9d78dfddfb26a2eb560a5f349fafec59a0d5d9c0251cff252fcb05"),
+            ("anthropic", true, 47, "16386f169a8b1ff37ca2ad6b267504836baf0667e8a91c6d5fb4249a71f62771"),
+            ("openclaw", false, 43, "8c8d03ad7d10b4ee0e596bed604bad90b23f2b553a0e39170b3bc0f309965e68"),
+            ("openclaw", true, 44, "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };

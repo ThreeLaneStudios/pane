@@ -11538,10 +11538,9 @@ fn insert_continuation_messages(
 /// ruling): this turn's coarse outcome, for `agent_jobs.status`/
 /// `finished_at` (the scheduler's post-completion hook, `ai::scheduler::
 /// scheduler_tick`) and for deciding whether report-back content should
-/// read as success or failure. `Ceiling`/`NoProgressTimeout` remain
-/// folded into `Done` (the model produced SOME real output, the turn
-/// just ran out of budget/progress — not a user action, not a hard
-/// error). `Stopped` is now its OWN variant, split out of `Done`:
+/// read as success or failure. `Ceiling`/`NoProgressTimeout` were folded
+/// into `Done` until #1219 (Matt, Dec 22): they are `NotDone` now, except in
+/// a wake-up. `Stopped` is its OWN variant, split out of `Done`:
 /// Reed's PR 8 scope audit §10 found `agent_jobs.status` NEVER wrote
 /// `'stopped'` in production — a job-bound turn the user stopped via the
 /// Stop button fell through to `Done`, indistinguishable from a real
@@ -11557,7 +11556,9 @@ pub(crate) enum JobOutcome {
     /// Maps to `agent_jobs.status = 'stopped'` — a real terminal state,
     /// distinct from both `Done` (success) and `Failed` (provider error).
     Stopped,
-    /// #1219: the run ended without doing its work.
+    /// #1219: the run ended without doing its work, and no provider error
+    /// ended it. A one-time job ends `failed` and waits for the user; a
+    /// repeating one is marked and runs again. Never a strike.
     NotDone(NotDoneReason),
 }
 
@@ -11583,11 +11584,25 @@ pub(crate) struct RunFacts {
     pub empty: bool,
 }
 
-pub(crate) fn resolve_job_outcome(facts: RunFacts, _wake: bool) -> JobOutcome {
+/// #1219: the one place a run's end becomes its outcome. Pane's own facts come
+/// first, so the agent's report can only turn a run that would read `Done` into
+/// one that was not done; it can never raise an outcome or hide a fact. A
+/// wake-up (`wake`) is a turn in the user's own chat and keeps the old mapping.
+pub(crate) fn resolve_job_outcome(facts: RunFacts, wake: bool) -> JobOutcome {
     if facts.stopped {
         JobOutcome::Stopped
     } else if facts.provider_error {
         JobOutcome::Failed
+    } else if wake {
+        JobOutcome::Done
+    } else if facts.timed_out {
+        JobOutcome::NotDone(NotDoneReason::TimedOut)
+    } else if facts.at_limit {
+        JobOutcome::NotDone(NotDoneReason::Limit)
+    } else if facts.reported_not_done {
+        JobOutcome::NotDone(NotDoneReason::AgentSaidSo)
+    } else if facts.empty {
+        JobOutcome::NotDone(NotDoneReason::Empty)
     } else {
         JobOutcome::Done
     }
@@ -11810,6 +11825,10 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
         // for "the turn ended in a hard provider error" vs. any other exit.
         // Read at the function's own return to build `AgentLoopResult.outcome`.
         let mut had_provider_error = false;
+        // #1219: the agent called `report_job_not_done`, and: the run ended
+        // with no reply and no tool calls. Read with the flag above.
+        let mut reported_not_done = false;
+        let mut ended_empty = false;
         // §36.2.1 (#3050 PR 3) — set at reset-2 (the only site reachable when
         // this iteration's `tool_calls` was non-empty; see that site's own
         // comment). Read by the auto-continue branch below: per Reed's scope
@@ -12581,6 +12600,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             // the genuinely-unusual case where that text is
                             // empty — it never overwrites real model output.
                             if accumulated_text.trim().is_empty() {
+                                ended_empty = all_tool_calls.is_empty();
                                 let names = completed_tool_names(&all_tool_calls);
                                 accumulated_text.push_str(&build_stop_fallback_message(
                                     &AgentExitKind::CleanCompletion,
@@ -12798,6 +12818,18 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             );
                             tool_results_log.push("⚠️ Not available in a background job.".to_string());
                             tool_results_for_provider.push("Not available in a background job.".to_string());
+                            continue;
+                        }
+
+                        // #1219: a job's agent says the job was not done. It takes no
+                        // text and writes nothing: one flag, read when the run ends.
+                        // Only a job is ever offered it, so in a chat the dispatch
+                        // gate above has already refused the call.
+                        if tool_policy.proactive && tool_call.name == crate::ai::tools::REPORT_JOB_NOT_DONE {
+                            eprintln!("[JOB-OUTCOME] the agent reported that its job was not done");
+                            reported_not_done = true;
+                            tool_results_log.push("⚠️ Reported that this job was not done.".to_string());
+                            tool_results_for_provider.push("Noted. Say why in your final reply.".to_string());
                             continue;
                         }
 
@@ -14517,9 +14549,12 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                 RunFacts {
                     stopped: matches!(loop_exit_kind, Some(AgentExitKind::Stopped { .. })),
                     provider_error: had_provider_error,
-                    ..RunFacts::default()
+                    timed_out: matches!(loop_exit_kind, Some(AgentExitKind::NoProgressTimeout { .. })),
+                    at_limit: matches!(loop_exit_kind, Some(AgentExitKind::Ceiling { .. })),
+                    reported_not_done,
+                    empty: ended_empty,
                 },
-                false,
+                context_clone.as_ref().is_some_and(|c| c["jobKind"] == "wake"),
             ),
         }
 }
@@ -25737,8 +25772,8 @@ mod tests_1030_prompt_parts {
 
     /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
     /// measured with Pane's Claude ratio. Measured figure and ceiling are named
-    /// in the PR body: measured 7,567 tokens (#1104; 7,479 before it added
-    /// `show_view`'s `folder_id`), ceiling 7,813 (same small-headroom
+    /// in the PR body: measured 7,786 tokens (#1231; 7,762 before it added
+    /// `list_jobs`'s `job_id`), ceiling 7,813 (same small-headroom
     /// convention as the prompt guard).
     const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_813;
 
