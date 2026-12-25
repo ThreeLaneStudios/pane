@@ -158,8 +158,8 @@ export interface ConnectionSummary {
 
 /** A single tool row on the connection detail screen (design screen 3).
  *  `label` is "reads" | "acts" | "deletes"; `label_source` is
- *  "service" | "user" (ruling: tighten-never-loosen only applies to a
- *  service-sourced label). `changed` drives the "Changed" pill and the
+ *  "service" | "user" (a service-sourced label only ever tightens; a user's
+ *  looser label is dropped when the service changes the tool, #1220). `changed` drives the "Changed" pill and the
  *  "Changed" quick filter (ruling 19). */
 export interface ConnectionToolRow {
   remote_name: string;
@@ -167,6 +167,9 @@ export interface ConnectionToolRow {
   description: string;
   label: string;
   label_source: string;
+  /** #1220: what the service itself said at the last read, "reads" | "acts" |
+   *  "deletes". Missing when Pane has not kept it for this tool yet. */
+  service_label?: string | null;
   enabled: boolean;
   changed: boolean;
 }

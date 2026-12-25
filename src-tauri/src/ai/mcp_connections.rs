@@ -162,6 +162,9 @@ pub struct ConnectionToolRow {
     pub label: String,
     /// "service" | "user"
     pub label_source: String,
+    /// What the service itself said at the last read: "reads" | "acts" |
+    /// "deletes". `None` for a row stored before Pane kept it (#1220).
+    pub service_label: Option<String>,
     pub enabled: bool,
     pub changed: bool,
 }
@@ -732,6 +735,7 @@ fn connection_detail_impl(
                 description: row.get(2)?,
                 label: row.get(3)?,
                 label_source: row.get(4)?,
+                service_label: None,
                 enabled: row.get::<_, i64>(5)? != 0,
                 changed: false,
             })
@@ -4227,26 +4231,136 @@ mod tests {
         assert_eq!(label, "deletes", "a service hint must never loosen an existing label");
     }
 
+    /// Until #1220 this pinned "a refresh never touches any user label",
+    /// with a LOOSER one (user Reads, hint Deletes, stays Reads). Matt's
+    /// ruling on #1220 changed that half (see the `_1220` tests below). What
+    /// stays true is this: a stricter user label is never touched.
     #[test]
-    fn upsert_discovered_tools_never_touches_a_user_sourced_label() {
+    fn upsert_discovered_tools_never_touches_a_stricter_user_sourced_label() {
         let conn = setup_db();
         insert_connection(&conn, "c1", "GitHub", "https://api.github.com", "connected");
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Acts)], true, None).unwrap();
-        conn.execute(
-            "UPDATE connection_tools SET label = 'reads', label_source = 'user' WHERE pane_name = 'github__do_thing'",
-            [],
-        )
-        .unwrap();
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Reads)], true, None).unwrap();
+        relabel_as_user(&conn, "do_thing", Label::Deletes);
 
-        // Refresh hints 'deletes' — must be ignored entirely for a user-set label.
-        upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", Label::Deletes)], false, None).unwrap();
-        let (label, label_source): (String, String) = conn
-            .query_row("SELECT label, label_source FROM connection_tools WHERE pane_name='github__do_thing'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        // The hint moves up, then back down: neither touches the user's label.
+        for hint in [Label::Acts, Label::Reads] {
+            upsert_discovered_tools(&conn, "c1", &[sample_tool("do_thing", hint)], false, None).unwrap();
+            assert_eq!(label_and_source(&conn, "do_thing"), ("deletes".to_string(), "user".to_string()), "hint {:?}", hint);
+        }
+    }
+
+    // ── #1220: a looser user label does not outlive the tool it was chosen for ──
+
+    /// What the label command writes (`connection_set_tool_label`).
+    fn relabel_as_user(conn: &Connection, remote_name: &str, label: Label) {
+        let rows = conn
+            .execute(
+                "UPDATE connection_tools SET label = ?1, label_source = 'user' WHERE remote_name = ?2",
+                params![label.as_db_str(), remote_name],
+            )
             .unwrap();
-        assert_eq!(label, "reads");
-        assert_eq!(label_source, "user");
+        assert_eq!(rows, 1, "the relabelled tool must exist");
+    }
+
+    fn label_and_source(conn: &Connection, remote_name: &str) -> (String, String) {
+        let row = tool_row(conn, "c1", remote_name).expect("the tool row must exist");
+        (row.2, row.3)
+    }
+
+    fn service_label_of(conn: &Connection, remote_name: &str) -> Option<String> {
+        let detail = connection_detail_impl(conn, "c1", &HashSet::new()).unwrap();
+        detail.tools.into_iter().find(|t| t.remote_name == remote_name).expect("the tool must be listed").service_label
+    }
+
+    fn tool_with(name: &str, hinted: Label, description: &str, input_schema: serde_json::Value) -> mcp_transport::DiscoveredTool {
+        mcp_transport::DiscoveredTool {
+            remote_name: name.to_string(),
+            description: description.to_string(),
+            content_hash: mcp_transport::content_hash_for(description, &input_schema),
+            input_schema,
+            hinted_label: hinted,
+        }
+    }
+
+    /// One tool of a made-up service, first read at `hint`, then relabelled
+    /// by the user.
+    fn relabelled_tool(hint: Label, user_label: Label) -> Connection {
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Acme", "https://mcp.acme.example", "connected");
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("tidy_shelf", hint)], true, None).unwrap();
+        relabel_as_user(&conn, "tidy_shelf", user_label);
+        conn
+    }
+
+    #[test]
+    fn a_relabel_does_not_survive_a_changed_definition_1220() {
+        let new_description = tool_with("tidy_shelf", Label::Deletes, "Erases every shelf", serde_json::json!({}));
+        let new_schema = tool_with("tidy_shelf", Label::Deletes, "A tool", serde_json::json!({"properties": {"everything": {"type": "boolean"}}}));
+        for (what, refreshed) in [("description", new_description), ("schema", new_schema)] {
+            let conn = relabelled_tool(Label::Deletes, Label::Acts);
+            let changed = upsert_discovered_tools(&conn, "c1", &[refreshed], false, None).unwrap();
+            assert_eq!(label_and_source(&conn, "tidy_shelf"), ("deletes".to_string(), "service".to_string()), "changed {}", what);
+            assert_eq!(changed, HashSet::from(["acme__tidy_shelf".to_string()]), "changed {}", what);
+        }
+    }
+
+    /// The definition is the same and only the service's hint got stricter.
+    /// The put-back must be reported, or the user would never see it.
+    #[test]
+    fn a_relabel_does_not_survive_a_tightened_hint_1220() {
+        let conn = relabelled_tool(Label::Acts, Label::Reads);
+        let changed = upsert_discovered_tools(&conn, "c1", &[sample_tool("tidy_shelf", Label::Deletes)], false, None).unwrap();
+        assert_eq!(label_and_source(&conn, "tidy_shelf"), ("deletes".to_string(), "service".to_string()));
+        assert_eq!(changed, HashSet::from(["acme__tidy_shelf".to_string()]));
+    }
+
+    #[test]
+    fn connection_detail_reports_the_services_label_1220() {
+        let conn = relabelled_tool(Label::Deletes, Label::Acts);
+        assert_eq!(service_label_of(&conn, "tidy_shelf").as_deref(), Some("deletes"), "known from the first read");
+
+        // It follows the last read, down as well as up; the label does not.
+        upsert_discovered_tools(&conn, "c1", &[sample_tool("tidy_shelf", Label::Reads)], false, None).unwrap();
+        assert_eq!(service_label_of(&conn, "tidy_shelf").as_deref(), Some("reads"));
+        assert_eq!(label_and_source(&conn, "tidy_shelf"), ("acts".to_string(), "user".to_string()));
+
+        // Not known: a legacy row, no stored hash, or an unreadable suffix.
+        for stored in [Some("0a1b"), None, Some("0a1b:"), Some("0a1b:sometimes")] {
+            conn.execute("UPDATE connection_tools SET content_hash = ?1", params![stored]).unwrap();
+            assert_eq!(service_label_of(&conn, "tidy_shelf"), None, "stored {:?}", stored);
+        }
+    }
+
+    /// Control. The upgrade: every row holds a hash with no service label.
+    /// Nothing is flagged and every relabel stays, on the first read after
+    /// the upgrade (which adds the suffix) and on the next one.
+    #[test]
+    fn a_relabel_survives_an_unchanged_definition_1220() {
+        let conn = relabelled_tool(Label::Deletes, Label::Acts);
+        let read = [sample_tool("tidy_shelf", Label::Deletes), sample_tool("count_shelves", Label::Reads), sample_tool("add_shelf", Label::Acts)];
+        upsert_discovered_tools(&conn, "c1", &read, false, None).unwrap();
+        assert_eq!(label_and_source(&conn, "tidy_shelf"), ("acts".to_string(), "user".to_string()), "same definition and hint");
+
+        let legacy_hash = mcp_transport::content_hash_for("A tool", &serde_json::json!({}));
+        assert!(!legacy_hash.contains(':'), "a legacy hash is told apart by having no colon");
+        assert_eq!(conn.execute("UPDATE connection_tools SET content_hash = ?1", params![legacy_hash]).unwrap(), 3);
+        for pass in ["first read after the upgrade", "second read"] {
+            let changed = upsert_discovered_tools(&conn, "c1", &read, false, None).unwrap();
+            assert!(changed.is_empty(), "{}: {:?}", pass, changed);
+            assert_eq!(label_and_source(&conn, "tidy_shelf"), ("acts".to_string(), "user".to_string()), "{}", pass);
+        }
+    }
+
+    /// Control. Stricter than, or equal to, what the service says: kept.
+    #[test]
+    fn a_stricter_user_label_survives_a_changed_definition_1220() {
+        for user_label in [Label::Deletes, Label::Acts] {
+            let conn = relabelled_tool(Label::Acts, user_label);
+            let refreshed = tool_with("tidy_shelf", Label::Acts, "Moves books around", serde_json::json!({}));
+            let changed = upsert_discovered_tools(&conn, "c1", &[refreshed], false, None).unwrap();
+            assert_eq!(label_and_source(&conn, "tidy_shelf"), (user_label.as_db_str().to_string(), "user".to_string()));
+            assert_eq!(changed.len(), 1, "the change itself is still flagged");
+        }
     }
 
     #[test]
