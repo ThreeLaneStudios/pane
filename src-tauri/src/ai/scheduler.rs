@@ -18827,6 +18827,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// The literals changed on purpose in #907, which removed three native tools. They changed again in #909, which reworded the
     /// navigation tool descriptions and removed `tab` from `show_view`. They changed again in #1104, which added `folder_id` to `show_view` and pointed `navigate` at it. They changed again on purpose in #1215, which reworded `navigate_home`.
     /// They changed again on purpose in #1219 and #1231, which gave jobs `report_job_not_done` and `list_jobs` its `job_id`.
+    /// They changed again on purpose in #1247 and #1226, which shortened `append_to_note` and `schedule_job`'s `kind`, and took `color` from `create_project`. `set_category` is not in a job's list.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_wire_tool_list_is_unchanged() {
@@ -18842,16 +18843,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }
         }
         let expected: [(&str, &str); 10] = [
-            ("anthropic/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
-            ("anthropic/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
-            ("openrouter/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
-            ("openrouter/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
-            ("venice/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
-            ("venice/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
-            ("ollama/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
-            ("ollama/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
-            ("openclaw/crew=false", "2ef9ad4fce95d65336dbb5e9dae2ca2bca9641b801ca5779c96bdcf0f1996d9f"),
-            ("openclaw/crew=true", "8af64c2cb421ddaf129600c7a85e70cae28a36ce8644b24d04c9b29ac14a2294"),
+            ("anthropic/crew=false", "31e5cda95e3cad8687d1bd30d364a730653374ea2f1962646d6cda4671350514"),
+            ("anthropic/crew=true", "86f3ccfedc487a891c720fbd1bd5ac06913de4b2554ca61b81c741e8f4f991ed"),
+            ("openrouter/crew=false", "31e5cda95e3cad8687d1bd30d364a730653374ea2f1962646d6cda4671350514"),
+            ("openrouter/crew=true", "86f3ccfedc487a891c720fbd1bd5ac06913de4b2554ca61b81c741e8f4f991ed"),
+            ("venice/crew=false", "31e5cda95e3cad8687d1bd30d364a730653374ea2f1962646d6cda4671350514"),
+            ("venice/crew=true", "86f3ccfedc487a891c720fbd1bd5ac06913de4b2554ca61b81c741e8f4f991ed"),
+            ("ollama/crew=false", "31e5cda95e3cad8687d1bd30d364a730653374ea2f1962646d6cda4671350514"),
+            ("ollama/crew=true", "86f3ccfedc487a891c720fbd1bd5ac06913de4b2554ca61b81c741e8f4f991ed"),
+            ("openclaw/crew=false", "c35357209bba61ac5a08bc157bfbeaf8084748a20bb9625b86996086197a0a8a"),
+            ("openclaw/crew=true", "11631ee512431c159d77fdc1d419dee8947130e3c1ecfbf7f0f4b2ceffe8af94"),
         ];
         let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, expected, "the job wire tool list changed");
@@ -18898,7 +18899,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     #[serial(keychain_override)]
     async fn job_rules_and_clock_are_unchanged_on_an_api_runtime() {
         use sha2::{Digest, Sha256};
-        const RULES_HEAD_HASH: &str = "9f36577957a82fda66f87f84471e25dc7bd707f41e7427abd7b20e2914ac1ee9";
+        const RULES_HEAD_HASH: &str = "771e9b561481b7aed6fef352a1fabc285639771a4d9749ee72aa4ca32a06da6d";
         const RULE_24_FIXED: &str = r#"24. DATES — Today's date is {date}, current local time is {time} (UTC offset included). Use this to reason about relative times ("in 20 minutes", "this evening", whether it's too late to ping someone). Due dates default to the future — never set a past date unless the user explicitly asks for one. If they say "set a due date" without specifying, ASK when it's due, don't guess."#;
         let _kc = KeychainGuard::set();
         store_keys_1041();

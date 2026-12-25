@@ -15,6 +15,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A slow link, chip, notification, or card no longer opens over something you clicked after it. (#1250)
 - A reply no longer opens its page after you have switched to another session. (#1250)
 - internal: removed a memory review window that could never open. (#1251)
+- Your agents can now edit their own docs: Soul, Rules, Identity, User, and Tools. (#1247)
+- The agent can create a category, pick its colour, and move a project into it. (#1226)
+- A new project made by the agent in a new category now gets a category colour. (#1226)
 
 ## [1.0.108] - 2026-12-24
 

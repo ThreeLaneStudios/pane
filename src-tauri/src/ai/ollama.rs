@@ -384,7 +384,7 @@ pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
                 Err(e) => {
                     eprintln!(
                         "[OLLAMA-TOOL] Tool args failed to parse for call_id={} name={}: {} (raw: {})",
-                        call_id, name, e, s
+                        call_id, name, e, crate::ai::tools::tool_args_for_log(&name, s)
                     );
                     (json!({}), true)
                 }

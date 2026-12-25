@@ -1513,7 +1513,7 @@ fn finalize_tool_calls(
             Ok(params) => {
                 eprintln!(
                     "[OPENROUTER-STREAM] Tool call: name={}, id={}, args={}",
-                    name, id, truncated_args
+                    name, id, crate::ai::tools::tool_args_for_log(&name, truncated_args)
                 );
                 tool_calls.push(ToolCall {
                     call_id: id,
@@ -1525,7 +1525,7 @@ fn finalize_tool_calls(
             Err(e) => {
                 eprintln!(
                     "[OPENROUTER-STREAM] Tool args failed to parse for call_id={} name={}: {} (raw: {})",
-                    id, name, e, truncated_args
+                    id, name, e, crate::ai::tools::tool_args_for_log(&name, truncated_args)
                 );
                 tool_calls.push(ToolCall {
                     call_id: id,

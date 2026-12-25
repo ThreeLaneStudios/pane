@@ -1837,7 +1837,14 @@ fn build_context_prompt_with_breakdown(
                         Err(_) if *filename == "SOUL.md" => DEFAULT_SOUL_FALLBACK.to_string(),
                         Err(_) => continue,
                     };
-                    let section = format!("\n## Workspace — {}\n{}\n", section_name, content);
+                    // #1247: headed by its file name, the name `edit_note` and
+                    // `append_to_note` take. Memory is not the agent's to edit.
+                    let heading = if *filename == "MEMORY.md" {
+                        section_name.to_string()
+                    } else {
+                        format!("{} ({})", section_name, filename)
+                    };
+                    let section = format!("\n## Workspace — {}\n{}\n", heading, content);
                     // #1030: sizes by fixed role label only, never the text.
                     let role: &'static str = match *section_name {
                         "Soul" => "soul",
@@ -2631,11 +2638,9 @@ ABSOLUTE RULES (never break these):
 13. create_note and create_sheet open what they create by themselves, so the user sees it at once. Do not call navigate after them.
 14. To open an existing note or project, call navigate.
 15. CRITICAL: edit_note REPLACES all content — read the existing content from context first and include it along with your additions.
-16. CRITICAL: System notes are append-only via AI tools:
+16. YOUR OWN DOCS are five files: SOUL.md (Soul), AGENTS.md (Rules), IDENTITY.md (Identity), USER.md (User), and TOOLS.md (Tools). Change one when the user asks, or tells you something that should change it: append_to_note to add, edit_note to rewrite, with the file name as note_id.
 - Daily log: Do NOT write to it directly — extraction pipeline handles this.
-- Soul, Rules, Identity, User, Tools: Use append_to_note to add content.
 {memory_protection_rule}
-For other system notes (Soul, Rules), use append_to_note normally when needed.
 17. The editor strips a first-line # heading (the title displays separately) — do NOT start content with a # heading, it'll be invisible. Use ## for section headers, or put content before any heading.
 18. When asked to WRITE, TELL, or DRAFT something (a story, summary, etc.) without mentioning a note, answer in chat rather than creating a note.
 19. If you wrote something in chat and the user says "save/put that in a note," create the note with that content.
@@ -6215,9 +6220,9 @@ mod dispatch_gate_tests {
     }
 
     #[test]
-    fn test_check_proactive_tool_policy_refuses_withheld_three_for_job_turn() {
+    fn test_check_proactive_tool_policy_refuses_withheld_four_for_job_turn() {
         let policy = ToolPolicy::from_turn_origin(TurnOrigin::Job);
-        for name in ["delete_note", "move_note", "move_folder"] {
+        for name in ["delete_note", "move_note", "move_folder", "set_category"] {
             let err = check_proactive_tool_policy(policy, name).unwrap_err();
             assert!(err.contains(name), "refusal must name the tool: {}", err);
             assert!(err.contains("background job"), "refusal must say why: {}", err);
@@ -6362,8 +6367,12 @@ mod dispatch_gate_tests {
         assert!(MUTATE_EXISTING_TOOLS.contains(&"generate_image"), "'generate_image' must be in MUTATE_EXISTING_TOOLS");
         assert!(scoped.contains("generate_image"), "'generate_image' must be in project_scoped_tools()");
 
-        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 23);
-        assert_eq!(scoped.len(), 24);
+        // #1226: set_category is in both, so both totals grow by one and the difference stays 3.
+        assert!(MUTATE_EXISTING_TOOLS.contains(&"set_category"), "'set_category' must be in MUTATE_EXISTING_TOOLS");
+        assert!(scoped.contains("set_category"), "'set_category' must be in project_scoped_tools()");
+
+        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 24);
+        assert_eq!(scoped.len(), 25);
     }
 
     // ── Test 12: per-turn cap ───────────────────────────────────────────
@@ -8781,7 +8790,7 @@ mod proactive_turn_tests_3050_pr4 {
     /// call must succeed (no regression — §36.5.4 required test 3's
     /// real-loop form, not just the offer-time pin in
     /// `tools::runtime_gating_tests::test_get_pane_tools_for_runtime_
-    /// interactive_includes_the_three`).
+    /// interactive_includes_the_four`).
     #[tokio::test]
     async fn test_delete_note_named_by_interactive_turn_succeeds() {
         let db = pt_make_db();
@@ -12791,8 +12800,9 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
 
                     for (tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
                         eprintln!(
-                            "[AI-STREAM] Executing: {} with params: {:?}",
-                            tool_call.name, tool_call.params
+                            "[AI-STREAM] Executing: {} with params: {}",
+                            tool_call.name,
+                            crate::ai::tools::tool_args_for_log(&tool_call.name, &tool_call.params.to_string())
                         );
 
                         // §36.2.3/§3.3 of Reed's scope audit — Stop and the
@@ -13523,8 +13533,9 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         }
 
                         eprintln!(
-                            "[AI-TOOL] Processing tool: {} params: {:?}",
-                            tool_call.name, tool_call.params
+                            "[AI-TOOL] Processing tool: {} params: {}",
+                            tool_call.name,
+                            crate::ai::tools::tool_args_for_log(&tool_call.name, &tool_call.params.to_string())
                         );
                         // Navigation tools (navigate_home, navigate_all_projects, etc.)
                         if tool_call.name == "navigate_home"
@@ -25880,8 +25891,8 @@ mod tests_1030_prompt_parts {
 
     /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
     /// measured with Pane's Claude ratio. Measured figure and ceiling are named
-    /// in the PR body: measured 7,786 tokens (#1231; 7,762 before it added
-    /// `list_jobs`'s `job_id`), ceiling 7,813 (same small-headroom
+    /// in the PR body: measured 7,804 tokens (#1226, which added
+    /// `set_category` and shortened three texts; 7,786 before), ceiling 7,813 (same small-headroom
     /// convention as the prompt guard).
     const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_813;
 
@@ -26334,8 +26345,8 @@ mod tests_1030_drop_tools_section {
 
     const INTRO_SENTENCE: &str =
         "Tools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.";
-    const RULES_HEAD_HASH: &str = "9f36577957a82fda66f87f84471e25dc7bd707f41e7427abd7b20e2914ac1ee9";
-    const RULES_HEAD_HASH_WORKSHOP: &str = "c7e8e5aa4b6dd8bc5dd632a0ff548882fb0e233c56eeed780b5c3d236a129499";
+    const RULES_HEAD_HASH: &str = "771e9b561481b7aed6fef352a1fabc285639771a4d9749ee72aa4ca32a06da6d";
+    const RULES_HEAD_HASH_WORKSHOP: &str = "21878cb8aaabc9d24218ae7f8e78334859e2a8a2f710d83e1e4058d8fa191862";
     const PROMPT: &str = "You are an AI partner embedded in a notes and project management app called Pane.";
     const CONTEXT: &str = "Currently viewing note: Alpha\nNote content: alpha text\nProject: P\n";
 
@@ -26396,7 +26407,7 @@ mod tests_1030_drop_tools_section {
     #[test]
     fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
         let tools = tools_for("openclaw");
-        assert_eq!(tools.len(), 44, "the OpenClaw wire list changed (with crew)");
+        assert_eq!(tools.len(), 45, "the OpenClaw wire list changed (with crew)");
         let mut hasher = Sha256::new();
         for t in &tools {
             let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
@@ -26405,7 +26416,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96",
+            "328d8f418e0aca09c13e233e8a344fbd423d3fb154f50becfd162cd4f8076218",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -28356,7 +28367,7 @@ mod tests_921_due_today_tool {
         assert!(NAV_TOOLS.contains(&"show_due_today"), "a job must no-op it");
         assert!(!MUTATE_EXISTING_TOOLS.contains(&"show_due_today"));
         assert!(!crate::ai::tools::PROACTIVE_WITHHELD_TOOLS.contains(&"show_due_today"), "offered in a job, then a no-op");
-        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 23, "the write list does not move");
+        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 24, "the write list does not move");
     }
 
     // ---- the decision ----

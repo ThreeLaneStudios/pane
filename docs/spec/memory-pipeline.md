@@ -589,18 +589,26 @@ All three tiers use the same code path. No tier-specific logic needed.
 
 > **📌 Why This Exists — writer ownership clarified (2026-04-23, ADR-0010):** The old §5.7 said "Synthesis is the sole writer to Memory notes." That was true under the single-synthesis model but became imprecise when ADR-0010 split synthesis into three writers (router, consolidator, end-of-day agent). Two concrete failures earned this update: (1) the **2026-03-25 MEMORY.md overwrite incident** — multiple writers hit the same file with no coordination, wiping accumulated memory (documented in §2C.8); (2) the **"forget this" delete was dishonest** — a user's delete marked `is_active = 0` in the DB but the bullet stayed in the memory file because the delete path had no file-write permission. Both failures trace to the same root: "one writer per file" was a principle without a mechanical ownership table. This section now codifies which writer owns which target file and what operations each is allowed to perform.
 
-The AI has specific tools for memory operations. All AI-facing tools are intentionally narrow — they cannot write to memory files or daily logs directly.
+The AI has specific tools for memory operations. All AI-facing tools are intentionally narrow — they cannot write to memory files or daily logs directly. An agent may write its own Soul, Rules, Identity, User, and Tools docs (#1247, below).
 
 | Tool | Purpose | Safety |
 |------|---------|--------|
-| `append_to_note` | Add content to end of any user note | Server-side append. AI sends only new text. Cannot truncate. **Rejected on notes with `note_type='memory'` or `note_type='daily'`** (see §5.4 mechanical guard). |
-| `edit_note` | Replace full note content | **Blocked on system notes** (note_type set). Content loss guard rejects >50% reduction on any note. |
+| `append_to_note` | Add content to end of any user note, or of the agent's own docs | Server-side append. AI sends only new text. Cannot truncate. **Rejected on notes with `note_type='memory'` or `note_type='daily'`** (see §5.4 mechanical guard). |
+| `edit_note` | Replace the full content of a note, or of one of the agent's own docs | **Rejected on Memory notes and daily logs**, as `append_to_note` is. Content loss guard rejects >50% reduction of a system doc. |
 | `create_note` | Create new notes | No restriction |
 | `search_notes` | Find notes by **content** (full-text over `notes_fts`), returning note IDs + content snippets — see §5.7.3 | No restriction |
 
-**No system doc has an approval step (BUILT, #1238; Matt, Dec 23).** An `edit_note` on a Soul or Rules row is applied like one on Identity, User, or Tools: the content-loss guard applies (it is off during onboarding), and the old text is kept as an `ai_edit` version. Versions once saved as `pending_ai_edit` stay in history and are never applied. A Pane agent's own `SOUL.md` and `AGENTS.md` are files with no row, so `edit_note` does not reach them (#1247). The wording below is brought in line with the code in #1247.
+**No system doc has an approval step (BUILT, #1238; Matt, Dec 23).** An `edit_note` on a Soul or Rules row is applied like one on Identity, User, or Tools: the content-loss guard applies (it is off during onboarding), and the old text is kept as an `ai_edit` version. Versions once saved as `pending_ai_edit` stay in history and are never applied.
 
-**System notes** (Memory, Soul, Rules, Identity, User, Tools) are **append-only** via AI tools. The AI cannot rewrite them through `edit_note`. Memory notes and daily logs are further restricted: `append_to_note` is also blocked on them. Only the memory pipeline (§5.5) can write to these files.
+**An agent edits its own docs (BUILT, #1247; Matt, Dec 25).** Soul (`SOUL.md`), Rules (`AGENTS.md`), Identity (`IDENTITY.md`), User (`USER.md`), and Tools (`TOOLS.md`) are files in the agent's own folder, `.pane/system/{agent}/`, with no row in `notes`. `append_to_note` adds to one, `edit_note` rewrites it, and `read_note` reads it. The first edit creates a missing file. A changed doc is used from the next message.
+
+- **What a name means** is decided in one place, `resolve_edit_target` (`ai/tools.rs`), used by the three tools and by the project write guard (§4A.5): a note's ID; a doc's file name in any case (`RULES.md` also means `AGENTS.md`); a note's title; and last a plain "Soul", "Rules", "Identity", "User", or "Tools", if no note outside the Trash has that title.
+- **Whose docs:** always the acting agent's own. Another agent's cannot be named, and an old row that points at another agent's file is refused.
+- **Never in a setup chat,** where "Soul" is a draft, and **never in a background job,** which does not see these docs: "Your own docs can't be changed in a background job. Say what should change in your reply."
+- **Same rules as any system doc:** an edit that removes more than half is refused (off during onboarding), and nothing can be edited after web, attachment, or connection content in the same turn (§4.6.3). Only `content` applies: a title, status, or due date is refused. `delete_note` and `move_note` do not reach these docs.
+- **One writer,** `write_agent_system_file` (`notes.rs`), shared with setup's `write_system_file`: the path checks, the safe write, and the sync to OpenClaw. There is no approval window and no version history. Daily backups include the files. The text is never logged.
+
+**Memory notes and daily logs stay closed** to `edit_note` and `append_to_note`, by ID, title, or file name. Only the memory pipeline (§5.5) writes these files. A setup chat's own drafts are not Memory notes, and stay editable there (#2309).
 
 #### 5.7.1 Writer ownership table
 

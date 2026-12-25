@@ -430,13 +430,13 @@ A **proactive turn** is any turn the user did not type: scheduled, heartbeat, sp
 
 Proactive turns receive the session agent's normal tool set (§4.5, ADR-0064 web gate unchanged), **minus** the consent-gated set:
 
-`PROACTIVE_WITHHELD_TOOLS = { delete_note, move_note, move_folder }`
+`PROACTIVE_WITHHELD_TOOLS = { delete_note, move_note, move_folder, set_category }`
 
-These are the Rule 20 actions (delete / move / overwrite) that need the user's OK. Withholding is the mechanism: the tools are not in the offered set, and the dispatch gate refuses them if the model names one anyway. A proactive turn that needs one ends its turn by saying so in its report ("Needs your OK: delete 'Old draft'"), and the user does it, or asks for it, in a normal turn.
+The first three are the Rule 20 actions (delete / move / overwrite) that need the user's OK. `set_category` (#1226) changes how the user's projects are grouped and coloured, which is theirs to ask for. Withholding is the mechanism: the tools are not in the offered set, and the dispatch gate refuses them if the model names one anyway. A proactive turn that needs one ends its turn by saying so in its report ("Needs your OK: delete 'Old draft'"), and the user does it, or asks for it, in a normal turn.
 
 **One tool is added (BUILT, #1219):** `report_job_not_done`, for every job kind except `wake`, so the agent can say it could not do the job (§36.3.3). `prepare_job_dispatch` adds it; it is not in `get_pane_tools()`, so no chat is ever offered it.
 
-`edit_note` and `append_to_note` stay offered: edits are versioned (`maybe_save_manual_version`), so they are recoverable; the standing rule names delete/move/overwrite, and an edit is not an overwrite. (§36.14 #5.)
+`edit_note` and `append_to_note` stay offered: edits are versioned (`maybe_save_manual_version`), so they are recoverable; the standing rule names delete/move/overwrite, and an edit is not an overwrite. (§36.14 #5.) They do not reach the agent's own Soul, Rules, Identity, User, or Tools docs in a job (#1247): a job's prompt does not carry them, they have no versions, and nobody is watching. The agent is told to say in its reply what should change.
 
 **Connected services (§41; the gate is built, the card and bell are per §41.9).** A proactive turn may call a connection tool labelled `reads`. One labelled `acts` runs only when that connection's `jobs_may_act` switch is on; one labelled `deletes` never runs on a proactive turn. A refusal writes a consent request, once per run, that Pane shows as a card in the job's own session and a bell notification that opens that session, and the turn continues to its report. Full rules: `mcp-and-secrets.md` §41.7 and §41.9.
 
@@ -771,7 +771,7 @@ The two `ai_settings` seeds are user-adjustable in Settings → AI; the rest are
 - **Chains terminate.** `chain_depth ≥ RUNTIME_MAX_CHAIN_DEPTH` withholds `spawn_job`/`schedule_job`; the root ceiling is shared across the chain. (§36.4.5)
 - **A session with no crew never offers `spawn_job`.** Offer-time (`has_crew` param on `get_pane_tools_for_runtime`) AND dispatch-time (re-derived independently inside `execute_spawn_job`) — a bug in either layer is not the only thing standing between a no-crew session and `spawn_job`. (§36.17)
 - **Depth and chain are two separate counters, never conflated.** `parent_job_id` presence (concurrent nesting, dispatch-time, no stored counter) and `chain_depth` (sequential wake-chaining, offer-time, an existing column) answer different questions and move independently — a depth-1 spawn can be wake-chained 8 times; a depth-2 nested spawn's own wake only ever increments `chain_depth`. (§36.4.1, §36.4.5, §36.17.2)
-- **Proactive turns never receive `delete_note`, `move_note`, `move_folder`.** Withheld from the offered set and refused at the dispatch gate. (§36.5.1)
+- **Proactive turns never receive `delete_note`, `move_note`, `move_folder`, or `set_category`.** Withheld from the offered set and refused at the dispatch gate. (§36.5.1)
 - **Scheduler claims before it runs.** `pending → running` is a single transaction keyed on the row; two ticks cannot both run one job. (§36.3.3)
 - **Missed recurring runs collapse to one.** (§36.3.5)
 - **Attachment text is external content.** Delimited and tainted exactly like `web_fetch`. (§36.9.3)

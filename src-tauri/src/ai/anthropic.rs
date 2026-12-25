@@ -749,7 +749,7 @@ fn finalize_tool_calls(
                     id,
                     name,
                     e,
-                    &json_str[..json_str.floor_char_boundary(200)]
+                    crate::ai::tools::tool_args_for_log(&name, &json_str[..json_str.floor_char_boundary(200)])
                 );
                 tool_calls.push(ToolCall {
                     call_id: id,

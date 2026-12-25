@@ -21,12 +21,12 @@
 ---
 
 ## 4. AI Tool Layer
-> **Status:** BUILT - 44 tools implemented, among them (create_note, edit_note, append_to_note, delete_note, move_note, create_project, create_folder, create_subtask, set_status, search_notes, search_memory, read_chat_context, list_notes, navigate, navigate_home, navigate_all_projects, navigate_all_tasks, navigate_trash, navigate_jobs, show_view, show_due_today, star_project, move_folder, list_daily_logs, list_folders, create_sheet, get_sheet_data, set_sheet_cells, add_sheet_row, add_sheet_column, add_sheet_rows, add_sheet_columns). `list_tasks` not implemented (use `list_notes` instead). `rename_note` handled via `edit_note`. pin_message DEPRECATED.
+> **Status:** BUILT - 45 tools implemented, among them (create_note, edit_note, append_to_note, delete_note, move_note, create_project, create_folder, create_subtask, set_status, search_notes, search_memory, read_chat_context, list_notes, navigate, navigate_home, navigate_all_projects, navigate_all_tasks, navigate_trash, navigate_jobs, show_view, show_due_today, star_project, set_category, move_folder, list_daily_logs, list_folders, create_sheet, get_sheet_data, set_sheet_cells, add_sheet_row, add_sheet_column, add_sheet_rows, add_sheet_columns). `list_tasks` not implemented (use `list_notes` instead). `rename_note` handled via `edit_note`. pin_message DEPRECATED.
 
 The AI has full CRUD control over Pane. Every tool is a function the LLM can call via tool-use / function-calling. Each tool maps to a Tauri command on the backend.
 
 ### 4.1 Tool Definitions
-> **Status:** BUILT - 44 tools implemented. See tools.rs for current inventory. *Code status (#1002):* `read_chat_context` is a read tool (`ToolAccess::Read`) registered in `get_pane_tools` next to `search_memory`, so every runtime offered `search_memory` is offered it, and no other. `search_memory` takes an optional `scope` (`all` or `this_chat`).
+> **Status:** BUILT - 45 tools implemented. See tools.rs for current inventory. *Code status (#1002):* `read_chat_context` is a read tool (`ToolAccess::Read`) registered in `get_pane_tools` next to `search_memory`, so every runtime offered `search_memory` is offered it, and no other. `search_memory` takes an optional `scope` (`all` or `this_chat`).
 
 ---
 
@@ -187,10 +187,31 @@ Add tags to a note. Creates new tags if they don't exist.
 
 > **Status:** BUILT (v0.33.9 #412) - Added category, first_folder_name support. First folder defaults to "General" if not specified.
 
-**Parameters:** `{ name: string, description?: string, color?: string, category?: string, first_folder_name?: string }`
+**Parameters:** `{ name: string, description?: string, category?: string, first_folder_name?: string }`. There is no `color` (#1226): a project's dot is its category's colour. A new category gets one, by the rules of `set_category`.
 **Returns:** `{ project_id: string, name: string }`
 **Permission:** Admin (teams), any (solo)
 **Side effects:** Creates `~/Pane/Projects/{name}/` + `Assets/` + first folder (default "General") directory.
+
+---
+
+#### `set_category`
+
+> **Status:** BUILT (#1226)
+
+Create a category, or put a project in one, new or existing.
+
+**Parameters:** `{ category: string, project_id?: string, color?: string }`. An empty `category` takes the project out of its category. Without a `project_id` it only creates or recolours the category. `color` is a name from `src/lib/constants/categoryPalette.json`, the one list, which Settings' picker reads too. Any other colour is refused.
+**Returns:** `{ category, category_created, color?, changed_project_id?, result }`
+**Who may do what:**
+
+| From | May |
+|---|---|
+| Home | Create or recolour any category, and set any project's |
+| A project's chat | Set or clear its own project's, and create the category if it is new. It cannot recolour an existing one, since other projects share it |
+| A background job | Nothing (`PROACTIVE_WITHHELD_TOOLS`, `runtime.md` §36.5.1) |
+| After external content in the turn | Nothing (`MUTATE_EXISTING_TOOLS`, §4.6.3) |
+
+**Side effects:** a `category` data change, and a `project` one when a project's category changed (`data-refresh.md` §34). Rules for names and colours: `categories.md` §6.1.
 
 ---
 
@@ -1702,10 +1723,10 @@ Delimiters (4.6.1) and a system-prompt rule are necessary but are discipline. Th
   offer-time filter alongside this gate: the tool list sent to the provider is computed
   once per dispatch and never rebuilt per iteration, so the dispatch gate above is the
   only thing that stops a tainted call from running (ADR-0064 Amendment 2026-11-09).
-- `MUTATE_EXISTING_TOOLS` (23 entries, `ai/tools.rs`) = `edit_note`, `append_to_note`,
+- `MUTATE_EXISTING_TOOLS` (24 entries, `ai/tools.rs`) = `edit_note`, `append_to_note`,
   `generate_image`, `delete_note`, `move_note`, `move_folder`, `create_project`,
   `create_folder`, `create_subtask`, `set_status`, `set_priority`, `star_project`,
-  `set_sheet_cells`, `add_sheet_row`, `add_sheet_column`, `delete_sheet_column`,
+  `set_category`, `set_sheet_cells`, `add_sheet_row`, `add_sheet_column`, `delete_sheet_column`,
   `add_sheet_rows`, `add_sheet_columns`, `schedule_job`, `spawn_job`, `cancel_job`,
   `pause_job`, `resume_job`. That is every `ToolAccess::Write` tool except `create_note`
   and `create_sheet`, plus `create_project` (`HomeOnlyWrite`); the pinned test in
@@ -1715,7 +1736,9 @@ Delimiters (4.6.1) and a system-prompt rule are necessary but are discipline. Th
   #3161 PR 1 (it inserts into an existing note when `note_id` is given); the five job tools
   by ADR-0064 Amendment 2026-11-09 (Reed's #3106 C2 — a tainted turn could schedule a job
   whose later dispatch started untainted with full write tools; a job is executable, not
-  inert, so D4's blast-radius exemption does not reach it). `create_note` **and**
+  inert, so D4's blast-radius exemption does not reach it); `set_category` by #1226.
+  `edit_note` and `append_to_note` cover the agent's own docs too (#1247), so a page, a
+  file, or a connection's content cannot change them in its turn. `create_note` **and**
   `create_sheet` stay offered and executable after taint: a steered
   `create_note`/`create_sheet` produces one new, visible, deletable note/sheet, while a
   steered edit or delete damages existing data and a steered `schedule_job` acts later
@@ -2456,8 +2479,10 @@ Tool calls from a project-scoped chat session are restricted to that project:
 - **Home chat** (`context.projectId` is `None`): Cross-project access is allowed. Home is the coordination layer — it can create notes and folders anywhere. The guard is never even called for Home chats.
 - **Job turn** (#3167 — a THIRD shape, distinct from both above, that `execute_single_tool`'s derivation did not account for before this fix): a job turn's `context` also presents `projectId` as `None` (the field is never set for a job turn — see the `scheduler_tick` note below), but it is neither a Project chat nor Home. Before #3167, this meant EVERY job turn's write tools — `edit_note`, `set_sheet_cells`, `schedule_job`'s own optional `project_id` arg, `cancel_job`/`pause_job`/`resume_job`, `generate_image`, and 16 more — silently took the Home-chat branch (guard never entered), regardless of which project the job actually belonged to: a Content-project job could freely write into Aurum. Fixed by threading the job's own project onto a SECOND, job-only `context_clone` key, `"jobProjectId"` (sourced from `agent_jobs.project_id`/`ClaimedJob.project_id` at `scheduler_tick`, never reusing `"projectId"` itself — that key's existing meaning, "the interactive session's own project as the frontend presented it," stays exactly as it was for every other reader: `spawn_job`'s target default, `show_view`'s resolved project, `read_attachment`'s scoping). `execute_single_tool`'s `session_project_id` derivation falls back to `"jobProjectId"` only when `"projectId"` is absent, mapping the literal Home sentinel `"workspace"` (and empty string) to `None` — so a job created in Home takes the IDENTICAL `None` branch a Home chat already takes (inherited, not reimplemented), and a job created in a real project is checked exactly as if the same tool call had been typed in that project's own chat. See docs/spec/runtime.md §36.18 for the full ruling and mechanism; the identical fallback is applied a second time, independently, at the `generate_image` dispatch branch in `chat.rs` (the one call site that bypasses `execute_single_tool` entirely).
   - **Illustration of the "parity, not new policy" rule:** a job created in Content writing into a Content note succeeds; the same job writing into an Aurum note is refused; a job created in Home writing into any project's note still succeeds — in every case, exactly as if the same request had been typed interactively in that job's own project's chat.
-- **Tools affected:** every `ToolAccess::Write`-marked tool — as of this PR: `create_note`, `edit_note`, `append_to_note`, `delete_note`, `create_folder`, `create_subtask`, `set_status`, `set_priority`, `move_note`, `move_folder`, `create_sheet`, `set_sheet_cells`, `add_sheet_row`, `add_sheet_column`, `delete_sheet_column`, `add_sheet_rows`, `add_sheet_columns`, `star_project`. This list is documentation only — the authoritative set is `tools::write_tool_names()` at runtime, not this sentence.
+- **Tools affected:** every `ToolAccess::Write`-marked tool — as of this PR: `create_note`, `edit_note`, `append_to_note`, `delete_note`, `create_folder`, `create_subtask`, `set_status`, `set_priority`, `move_note`, `move_folder`, `create_sheet`, `set_sheet_cells`, `add_sheet_row`, `add_sheet_column`, `delete_sheet_column`, `add_sheet_rows`, `add_sheet_columns`, `star_project`, `set_category`. This list is documentation only — the authoritative set is `tools::write_tool_names()` at runtime, not this sentence.
 - **Tools exempt from THIS guard:** `create_project` (marked `HomeOnlyWrite`, not `Write` — see the Home-only guard below, a different mechanism entirely), every `ToolAccess::Read`-marked tool (`search_notes`, `search_memory`, `list_notes`, `list_folders`, `list_daily_logs`, `get_sheet_data`, `read_note`, `read_project_memory`, `read_project_chat`, `navigate` and friends, `web_fetch`, `web_search` — read-only, cross-project search/read is a feature, not a hole).
+- **The agent's own docs** (#1247): `SOUL.md`, `AGENTS.md`, `IDENTITY.md`, `USER.md`, and `TOOLS.md` belong to no project, so a project's chat may edit them. `execute_single_tool` asks `resolve_edit_target`, the function the edit itself uses, what the `note_id` means. A note, whatever its title, is checked as before.
+- **`set_category`** (#1226) needs the session's own `project_id`, like `create_note`. Without one it would act on a category every project shares.
 
 This enforces spatial awareness: if the user is working in "Three Lane Studios", the AI cannot silently modify "Pane V1 Launch". The user's position determines the AI's write scope.
 
@@ -2473,7 +2498,7 @@ This enforces spatial awareness: if the user is working in "Three Lane Studios",
 
 #### Not the same list as web-fetch taint
 
-`MUTATE_EXISTING_TOOLS` (§4.6.3, the post-`web_fetch` taint withholding list) answers a different question — "is this tool safe to allow after untrusted web content was just read" — and must never be merged with the write guard's set. The two differ by exactly three tools: `create_project` (taint-withheld, but not project-scoped — see above), `create_note` and `create_sheet` (project-scoped, but taint deliberately keeps both offered post-fetch — ADR-0064 D4, "new content has bounded blast radius"). `star_project` is a member of both.
+`MUTATE_EXISTING_TOOLS` (§4.6.3, the post-`web_fetch` taint withholding list) answers a different question — "is this tool safe to allow after untrusted web content was just read" — and must never be merged with the write guard's set. The two differ by exactly three tools: `create_project` (taint-withheld, but not project-scoped — see above), `create_note` and `create_sheet` (project-scoped, but taint deliberately keeps both offered post-fetch — ADR-0064 D4, "new content has bounded blast radius"). `star_project` and `set_category` are members of both.
 
 Cross-references: §8.2 (permission model), §3 (AI context system — "context is spatial"), §4.6.3 (`MUTATE_EXISTING_TOOLS`).
 

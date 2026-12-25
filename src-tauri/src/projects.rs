@@ -193,8 +193,13 @@ pub fn create_project_internal(
         .create_dir_all(PaneRoot::Projects, &assets_relative)
         .map_err(|e| format!("Failed to create Assets directory: {e}"))?;
     
-    // Insert into database
-    conn.execute(
+    // Insert into database. The category and its colour go in with the project, or not at all.
+    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin: {}", e))?;
+    let category = match request.category.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(name) => Some(ensure_category(&tx, name, None, false)?.name),
+        None => None,
+    };
+    tx.execute(
         "INSERT INTO projects (id, name, description, color, category, owner_id, is_favorite, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
@@ -202,13 +207,14 @@ pub fn create_project_internal(
             &request.name,
             &request.description,
             &request.color,
-            &request.category,
+            &category,
             "user_local",
             request.is_favorite.unwrap_or(false) as i32,
             &now,
             &now,
         ],
     ).map_err(|e| format!("Failed to insert project: {}", e))?;
+    tx.commit().map_err(|e| format!("Failed to save project: {}", e))?;
     
     // Auto-create first folder (default "General", customizable)
     let folder_id = uuid::Uuid::new_v4().to_string();
@@ -288,10 +294,14 @@ pub fn create_project_internal(
 /// function emits both events, so neither caller can emit the project
 /// without its folder, or invent a different entity_type/reason pair for
 /// either — §34's existing constants only, per Matt's ruling.
+///
+/// #1226: a project made in a category announces the category too, since the
+/// category, or its colour, may be new.
 pub fn emit_project_created_events<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     project_id: &str,
     default_folder_id: Option<&str>,
+    category: Option<&str>,
 ) {
     crate::refresh_event::emit_data_changed(
         app,
@@ -305,6 +315,14 @@ pub fn emit_project_created_events<R: tauri::Runtime>(
             folder_id,
             crate::refresh_event::ENTITY_FOLDER,
             crate::refresh_event::REASON_CREATED,
+        );
+    }
+    if let Some(category) = category {
+        crate::refresh_event::emit_data_changed(
+            app,
+            category,
+            crate::refresh_event::ENTITY_CATEGORY,
+            crate::refresh_event::REASON_EDITED,
         );
     }
 }
@@ -324,7 +342,7 @@ pub fn create_project(
     // single entity-identified `pane-data-changed` event. #2874 item 4:
     // now routes through `emit_project_created_events` (above) so the
     // auto-created default folder is announced too, not just the project.
-    emit_project_created_events(&app, &project.id, project.default_folder_id.as_deref());
+    emit_project_created_events(&app, &project.id, project.default_folder_id.as_deref(), project.category.as_deref());
     eprintln!(
         "[create_project] Emitted {} for project={} and default_folder={:?}",
         crate::refresh_event::EVENT_DATA_CHANGED,
@@ -1543,6 +1561,195 @@ pub struct CategoryInfo {
     pub color: String,
 }
 
+/// One colour a category can have. `categoryPalette.json` is the one list, read here
+/// and by Settings' picker, so a new colour is one edit (#1226).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct PaletteColor {
+    pub name: String,
+    pub color: String,
+}
+
+pub(crate) fn category_palette() -> &'static [PaletteColor] {
+    static PALETTE: std::sync::OnceLock<Vec<PaletteColor>> = std::sync::OnceLock::new();
+    PALETTE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../src/lib/constants/categoryPalette.json"))
+            .expect("categoryPalette.json is a list of names and colours")
+    })
+}
+
+fn ensure_category_colors_table(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS category_colors (category TEXT NOT NULL DEFAULT '' PRIMARY KEY, color TEXT NOT NULL DEFAULT '#6B7280')",
+        [],
+    )
+}
+
+fn write_category_color(conn: &rusqlite::Connection, category: &str, color: &str) -> rusqlite::Result<usize> {
+    ensure_category_colors_table(conn)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO category_colors (category, color) VALUES (?1, ?2)",
+        params![category, color],
+    )
+}
+
+fn write_project_category(conn: &rusqlite::Connection, project_id: &str, category: Option<&str>) -> rusqlite::Result<usize> {
+    conn.execute("UPDATE projects SET category = ?1 WHERE id = ?2", params![category, project_id])
+}
+
+/// A category as stored, after `ensure_category`.
+struct EnsuredCategory {
+    name: String,
+    color: String,
+    created: bool,
+}
+
+/// Makes sure a category exists and has a colour. One that differs only by case is the
+/// same one, under its stored name. With no colour asked for, a category that has none
+/// gets the palette colour the fewest categories use, the first on a tie, so an unused
+/// colour always goes first. `may_recolor` is false where other projects may share it.
+fn ensure_category(
+    conn: &rusqlite::Connection,
+    asked: &str,
+    color: Option<&PaletteColor>,
+    may_recolor: bool,
+) -> Result<EnsuredCategory, String> {
+    let failed = |e: rusqlite::Error| format!("Failed to read categories: {}", e);
+    ensure_category_colors_table(conn).map_err(failed)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT category, MAX(color) FROM (
+                 SELECT category, color FROM category_colors WHERE category != ''
+                 UNION ALL
+                 SELECT category, '' FROM projects WHERE category IS NOT NULL AND category != '' AND parent_id IS NULL
+             ) GROUP BY category ORDER BY category",
+        )
+        .map_err(failed)?;
+    let known: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(failed)?;
+    let stored = known
+        .iter()
+        .find(|(name, _)| name == asked)
+        .or_else(|| known.iter().find(|(name, _)| name.to_lowercase() == asked.to_lowercase()));
+    let name = stored.map(|(name, _)| name.clone()).unwrap_or_else(|| asked.to_string());
+    let current = stored.map(|(_, color)| color.clone()).filter(|color| !color.is_empty());
+
+    let wanted = match (&current, color) {
+        (Some(current), Some(wanted)) if !may_recolor && !current.eq_ignore_ascii_case(&wanted.color) => {
+            return Err(format!(
+                "'{}' already exists, and other projects may share it, so its color can only be changed from Home or in Settings. Nothing was changed. Leave color out to use it as it is.",
+                name
+            ));
+        }
+        (_, Some(wanted)) => wanted.color.clone(),
+        (Some(current), None) => current.clone(),
+        (None, None) => category_palette()
+            .iter()
+            .min_by_key(|c| known.iter().filter(|(_, used)| used.eq_ignore_ascii_case(&c.color)).count())
+            .map(|c| c.color.clone())
+            .ok_or("The category palette is empty")?,
+    };
+    if current.as_deref() != Some(wanted.as_str()) {
+        write_category_color(conn, &name, &wanted).map_err(|e| format!("Failed to save the category's color: {}", e))?;
+    }
+    Ok(EnsuredCategory { name, color: wanted, created: stored.is_none() })
+}
+
+/// What `assign_category` did. Also the `set_category` tool's result, which its events are read from.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CategoryChange {
+    /// The category as stored. When a project was taken out, the one it was in.
+    pub category: String,
+    pub category_created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// The project whose category changed. `None` when none did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_project_id: Option<String>,
+    pub result: String,
+}
+
+/// The one writer behind the agent's `set_category` (#1226): creates or recolours a
+/// category, and puts a project in it, or takes it out when `category` is empty.
+/// Everything is checked before anything is written, in one transaction.
+pub(crate) fn assign_category(
+    conn: &rusqlite::Connection,
+    category: &str,
+    color: Option<&str>,
+    project_id: Option<&str>,
+    may_recolor: bool,
+) -> Result<CategoryChange, String> {
+    let category = category.trim();
+    let color = match color.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(asked) => Some(category_palette().iter().find(|c| c.name.eq_ignore_ascii_case(asked)).ok_or_else(|| {
+            let names: Vec<&str> = category_palette().iter().map(|c| c.name.as_str()).collect();
+            format!("'{}' is not a category color. Use one of: {}.", asked, names.join(", "))
+        })?),
+        None => None,
+    };
+    let project = match project_id {
+        Some(id) => {
+            let (name, parent, is_system, current): (String, Option<String>, bool, Option<String>) = conn
+                .query_row("SELECT name, parent_id, COALESCE(is_system, 0), category FROM projects WHERE id = ?1", [id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|e| format!("Project not found: {}", e))?;
+            if parent.is_some_and(|p| !p.is_empty()) {
+                return Err(format!("'{}' is a folder. Only a project can be in a category.", name));
+            }
+            if is_system {
+                return Err(format!("'{}' is a system project and cannot be in a category.", name));
+            }
+            Some((id, name, current.filter(|c| !c.is_empty())))
+        }
+        None => None,
+    };
+
+    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin: {}", e))?;
+    let change = if category.is_empty() {
+        if color.is_some() {
+            return Err("A color needs a category name.".to_string());
+        }
+        let (id, name, current) =
+            project.ok_or("Name a category, or give a project_id to take that project out of its category.")?;
+        let was = current.ok_or_else(|| format!("'{}' is not in a category, so nothing was changed.", name))?;
+        write_project_category(&tx, id, None).map_err(|e| format!("Failed to save the project's category: {}", e))?;
+        CategoryChange {
+            result: format!("Took '{}' out of '{}'. The category itself stays.", name, was),
+            category: was,
+            category_created: false,
+            color: None,
+            changed_project_id: Some(id.to_string()),
+        }
+    } else {
+        let ensured = ensure_category(&tx, category, color, may_recolor)?;
+        let color = category_palette().iter().find(|c| c.color.eq_ignore_ascii_case(&ensured.color)).map(|c| c.name.clone());
+        let mut result = format!(
+            "{} '{}'{}.",
+            if ensured.created { "Created category" } else { "Category" },
+            ensured.name,
+            color.as_deref().map(|c| format!(" is {}", c)).unwrap_or_default()
+        );
+        let mut changed_project_id = None;
+        if let Some((id, name, current)) = project {
+            if current.as_deref() != Some(ensured.name.as_str()) {
+                write_project_category(&tx, id, Some(&ensured.name))
+                    .map_err(|e| format!("Failed to save the project's category: {}", e))?;
+                changed_project_id = Some(id.to_string());
+            }
+            result.push_str(&format!(" '{}' is in it.", name));
+        }
+        CategoryChange { category: ensured.name, category_created: ensured.created, color, changed_project_id, result }
+    };
+    tx.commit().map_err(|e| format!("Failed to save the category: {}", e))?;
+    eprintln!(
+        "[set_category] Saved: category={} created={} color={:?} project_changed={:?}",
+        change.category, change.category_created, change.color, change.changed_project_id
+    );
+    Ok(change)
+}
+
 #[tauri::command]
 pub fn list_categories(db: State<DbState>) -> Result<Vec<CategoryInfo>, String> {
     eprintln!("[list_categories] called");
@@ -1552,10 +1759,7 @@ pub fn list_categories(db: State<DbState>) -> Result<Vec<CategoryInfo>, String> 
     // A2 fix: do NOT silence this error with .ok() — if the CREATE fails (e.g. DB busy),
     // the UNION query below will also fail, leading to a silent "No categories" state.
     // Let the error propagate so callers see a real failure, not an empty list.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS category_colors (category TEXT NOT NULL DEFAULT '' PRIMARY KEY, color TEXT NOT NULL DEFAULT '#6B7280')",
-        [],
-    ).map_err(|e| format!("[list_categories] Failed to ensure category_colors table: {}", e))?;
+    ensure_category_colors_table(&conn).map_err(|e| format!("[list_categories] Failed to ensure category_colors table: {}", e))?;
     
     // Get distinct categories from both projects and category_colors tables
     let mut stmt = conn.prepare(
@@ -1605,11 +1809,7 @@ pub fn set_project_category(
     db: State<DbState>,
 ) -> Result<(), String> {
     let conn = db.0.lock().unwrap();
-    conn.execute(
-        "UPDATE projects SET category = ?1 WHERE id = ?2",
-        params![category, project_id],
-    )
-    .map_err(|e| format!("{}", e))?;
+    write_project_category(&conn, &project_id, category.as_deref()).map_err(|e| format!("{}", e))?;
     Ok(())
 }
 
@@ -1624,19 +1824,9 @@ pub fn set_category_color(
         category, color
     );
     let conn = db.0.lock().unwrap();
-    
-    // Create table if it doesn't exist
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS category_colors (category TEXT NOT NULL DEFAULT '' PRIMARY KEY, color TEXT NOT NULL DEFAULT '#6B7280')",
-        [],
-    ).map_err(|e| format!("[set_category_color] Failed to ensure table: {}", e))?;
-    
     // Insert or update color (create / color-update path only — use rename_category for renames)
-    conn.execute(
-        "INSERT OR REPLACE INTO category_colors (category, color) VALUES (?1, ?2)",
-        params![category, color],
-    )
-    .map_err(|e| format!("[set_category_color] Failed to upsert: {}", e))?;
+    write_category_color(&conn, &category, &color)
+        .map_err(|e| format!("[set_category_color] Failed to upsert: {}", e))?;
     
     Ok(())
 }
@@ -5024,7 +5214,7 @@ mod tests {
             let default_folder_id = project.default_folder_id.clone().expect("precondition test above proves this is always Some");
 
             let capture = EventCapture::install(app.handle());
-            emit_project_created_events(app.handle(), &project.id, Some(default_folder_id.as_str()));
+            emit_project_created_events(app.handle(), &project.id, Some(default_folder_id.as_str()), None);
 
             let events = capture.events();
             assert_eq!(
@@ -5055,7 +5245,7 @@ mod tests {
             let (app, _fs) = setup();
             let capture = EventCapture::install(app.handle());
 
-            emit_project_created_events(app.handle(), "standalone-project-id", None);
+            emit_project_created_events(app.handle(), "standalone-project-id", None, None);
 
             let events = capture.events();
             assert_eq!(events.len(), 1, "with no default_folder_id, only the project event must fire, got: {:?}", events);

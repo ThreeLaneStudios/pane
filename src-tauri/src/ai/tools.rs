@@ -289,7 +289,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "append_to_note".to_string(),
-            description: "Append text to the end of a note — use instead of edit_note for Memory, Soul, or other system notes; the backend handles existing content, you only provide the addition.".to_string(),
+            description: "Append text to the end of a note or system doc; you only provide the addition.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -351,10 +351,6 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     "description": {
                         "type": "string",
                         "description": "Optional description of the project"
-                    },
-                    "color": {
-                        "type": "string",
-                        "description": "Optional color for the project (as stored/displayed by the UI)"
                     },
                     "category": {
                         "type": "string",
@@ -571,6 +567,28 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     }
                 },
                 "required": ["project_id"]
+            }),
+            access: ToolAccess::Write,
+        },
+        // #1226. The colour names come from the one palette Settings reads too. The text is
+        // short on purpose: 9 tokens of the wire budget are left after it.
+        ToolDef {
+            name: "set_category".to_string(),
+            description: "Create a category, or put a project in one (new or existing).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Name. Empty takes the project out"
+                    },
+                    "project_id": { "type": "string" },
+                    "color": {
+                        "type": "string",
+                        "enum": crate::projects::category_palette().iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+                    }
+                },
+                "required": ["category"]
             }),
             access: ToolAccess::Write,
         },
@@ -1057,7 +1075,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                         // fallback for a provider that doesn't strictly
                         // enforce `required`).
                         "enum": ["job", "reminder"],
-                        "description": "Required. Set to 'job' for a normal scheduled/recurring job that should actually DO something when it fires. Set to 'reminder' for a one-off reminder (requires run_at, not cron) that posts its brief directly with no provider call."
+                        "description": "'job' does work when it fires. 'reminder' (needs run_at) only posts its brief."
                     }
                 },
                 "required": ["brief", "kind"]
@@ -1218,12 +1236,14 @@ const WEB_TOOL_RUNTIME_ALLOWLIST: [&str; 4] = ["anthropic", "openrouter", "ollam
 /// the user did not type). These are the Rule 20 actions (delete / move /
 /// overwrite) that need the user's OK; `edit_note`/`append_to_note` stay
 /// offered because edits are versioned and recoverable (§36.5.1, §36.14 #5).
+/// `set_category` (#1226) is here because nobody is watching a job regroup the
+/// user's projects.
 /// Same two-layer shape as `MUTATE_EXISTING_TOOLS` under web taint
 /// (INVARIANTS §4.6): withheld from the offered set here, AND independently
 /// refused at dispatch time if the model names one anyway
 /// (`ai::chat::check_proactive_tool_policy`) — see that function's own doc
 /// comment for why the second layer is not decorative.
-pub(crate) const PROACTIVE_WITHHELD_TOOLS: [&str; 3] = ["delete_note", "move_note", "move_folder"];
+pub(crate) const PROACTIVE_WITHHELD_TOOLS: [&str; 4] = ["delete_note", "move_note", "move_folder", "set_category"];
 
 /// #3104 — every `chat_messages_local` row-projection `SELECT` (the 5 sites
 /// that carry/need `synthetic`/`continued`/`job_id`: `maybe_compact_thread`'s
@@ -1895,9 +1915,9 @@ mod runtime_gating_tests {
     }
 
     // §36.5.1/§36.5.4 — proactive-turn offer-time filter. Required test 1
-    // (§36.5.4): "Proactive turn: offered set lacks the three withheld tools."
+    // (§36.5.4): "Proactive turn: offered set lacks the withheld tools" (three then, four since #1226).
     #[test]
-    fn test_get_pane_tools_for_runtime_proactive_withholds_the_three() {
+    fn test_get_pane_tools_for_runtime_proactive_withholds_the_four() {
         for runtime in ["anthropic", "openrouter", "ollama", "venice", "openclaw"] {
             let tools = get_pane_tools_for_runtime(runtime, true, true, false);
             for name in PROACTIVE_WITHHELD_TOOLS {
@@ -1914,10 +1934,10 @@ mod runtime_gating_tests {
     // Required test 3 (§36.5.4): "Interactive turn, same session: offered set
     // includes them (no regression)." This is the direct pin for the task's
     // own named "quietest regression" (a wrong default on either call site's
-    // `proactive` argument silently withholding the three for the WRONG turn
+    // `proactive` argument silently withholding them for the WRONG turn
     // type) — run alongside, never instead of, the withholding test above.
     #[test]
-    fn test_get_pane_tools_for_runtime_interactive_includes_the_three() {
+    fn test_get_pane_tools_for_runtime_interactive_includes_the_four() {
         for runtime in ["anthropic", "openrouter", "ollama", "venice", "openclaw"] {
             let tools = get_pane_tools_for_runtime(runtime, false, true, false);
             for name in PROACTIVE_WITHHELD_TOOLS {
@@ -1932,13 +1952,13 @@ mod runtime_gating_tests {
     }
 
     #[test]
-    fn test_get_pane_tools_for_runtime_proactive_removes_exactly_three_tools() {
+    fn test_get_pane_tools_for_runtime_proactive_removes_exactly_four_tools() {
         let interactive = get_pane_tools_for_runtime("anthropic", false, true, false);
         let proactive = get_pane_tools_for_runtime("anthropic", true, true, false);
         assert_eq!(
             interactive.len(),
-            proactive.len() + 3,
-            "proactive=true must remove exactly the 3 PROACTIVE_WITHHELD_TOOLS, nothing else"
+            proactive.len() + 4,
+            "proactive=true must remove exactly the 4 PROACTIVE_WITHHELD_TOOLS, nothing else"
         );
     }
 
@@ -2002,7 +2022,8 @@ mod sheets_tool_schema_tests {
         // #907: -3 for navigate_kanban, navigate_calendar, and set_filter, bringing the total to 42.
         // #921: +1 for show_due_today, bringing the total to 43.
         // #927: +1 for navigate_jobs, bringing the total to 44.
-        assert_eq!(tools.len(), 44, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today + 1 navigate_jobs");
+        // #1226: +1 for set_category, bringing the total to 45.
+        assert_eq!(tools.len(), 45, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today + 1 navigate_jobs + 1 set_category");
     }
 
     // Test 2: each of the 8 sheet ToolDefs has the exact name string used in dispatch.
@@ -2595,19 +2616,6 @@ pub(crate) fn atomic_write_authorized(
 }
 
 
-fn system_relative_from_db_path(file_path: &str) -> Result<std::path::PathBuf, String> {
-    let path = std::path::Path::new(file_path);
-    PaneFs::validate_relative(path)
-        .map_err(|e| policy_error("Unsafe system file path in database", e))?;
-    let relative = path
-        .strip_prefix(std::path::Path::new(".pane/system"))
-        .map_err(|_| "System file path is outside .pane/system".to_string())?;
-    PaneFs::validate_relative(relative)
-        .map_err(|e| policy_error("Unsafe system-relative file path in database", e))?;
-    Ok(relative.to_path_buf())
-}
-
-
 pub(crate) fn read_runtime_project_memory(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -3054,9 +3062,223 @@ pub(crate) fn resolve_note_id(conn: &rusqlite::Connection, id_or_title: &str) ->
 }
 
 
-/// #1247: what a log line may show of a tool call's arguments.
-pub(crate) fn tool_args_for_log(_tool: &str, raw: &str) -> String {
-    raw.to_string()
+/// #1247: what a log line may show of a tool call's arguments. The text an agent
+/// writes to a note, which may be one of its own docs, is never logged: its size is.
+pub(crate) fn tool_args_for_log(tool: &str, raw: &str) -> String {
+    let text_key = match tool {
+        "edit_note" => "content",
+        "append_to_note" => "text",
+        _ => return raw.to_string(),
+    };
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut args) if args.is_object() => {
+            if let Some(text) = args.get_mut(text_key) {
+                *text = json!(format!("[{} bytes]", text.as_str().map_or(0, str::len)));
+            }
+            args.to_string()
+        }
+        _ => format!("[{} bytes, not shown]", raw.len()),
+    }
+}
+
+
+/// #1247: one of the five docs an agent may edit about itself.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OwnDoc {
+    pub file: &'static str,
+    pub name: &'static str,
+}
+
+/// Never Memory and never the daily logs: the memory pipeline writes those (INVARIANTS, Memory System).
+const OWN_DOCS: [OwnDoc; 5] = [
+    OwnDoc { file: "SOUL.md", name: "Soul" },
+    OwnDoc { file: "AGENTS.md", name: "Rules" },
+    OwnDoc { file: "IDENTITY.md", name: "Identity" },
+    OwnDoc { file: "USER.md", name: "User" },
+    OwnDoc { file: "TOOLS.md", name: "Tools" },
+];
+
+impl OwnDoc {
+    fn by_file(name: &str) -> Option<&'static OwnDoc> {
+        let name = if name.eq_ignore_ascii_case("RULES.md") { "AGENTS.md" } else { name };
+        OWN_DOCS.iter().find(|d| d.file.eq_ignore_ascii_case(name))
+    }
+
+    fn by_name(name: &str) -> Option<&'static OwnDoc> {
+        OWN_DOCS.iter().find(|d| d.name.eq_ignore_ascii_case(name))
+    }
+
+    fn label(&self) -> String {
+        format!("{} ({})", self.name, self.file)
+    }
+}
+
+const MEMORY_AND_LOGS_REFUSAL: &str = "Cannot append to Memory or Daily Log notes directly. Daily logs are written by the extraction pipeline. Memory notes are written by synthesis.";
+
+/// `MEMORY.md`, or a daily log's file name (`2026-12-20.md`), with or without its folder.
+fn is_memory_or_log_file(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.eq_ignore_ascii_case("MEMORY.md")
+        || base.strip_suffix(".md").is_some_and(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
+}
+
+/// #1247: what `edit_note`, `append_to_note`, and `read_note` act on.
+#[derive(Debug, PartialEq)]
+pub(crate) enum EditTarget {
+    /// A row in `notes`.
+    Note(String),
+    /// One of the acting agent's own docs, a file with no row.
+    OwnDoc { agent_id: String, doc: &'static OwnDoc },
+}
+
+/// #1247: the one place that decides what a `note_id` means to those tools, and to the
+/// project write guard, so the check and the write cannot disagree. In order: a note's
+/// ID; a doc's file name; a note's title; a doc's plain name, which any note of that
+/// title outside the Trash keeps for itself.
+///
+/// A doc is always the acting agent's own. A setup chat never gets one (its "Soul" is a
+/// draft, and the real one belongs to the default agent), and neither does a background
+/// job, which does not see the docs it would rewrite. Memory and daily logs are refused.
+pub(crate) fn resolve_edit_target(
+    conn: &rusqlite::Connection,
+    raw: &str,
+    context: &Option<serde_json::Value>,
+) -> Result<EditTarget, String> {
+    let name = raw.trim();
+    let is_id: bool = conn
+        .query_row("SELECT COUNT(*) > 0 FROM notes WHERE id = ?1", [raw], |row| row.get(0))
+        .map_err(|e| format!("Failed to look up note: {}", e))?;
+    if is_id {
+        return note_edit_target(conn, raw.to_string(), context);
+    }
+    if is_memory_or_log_file(name) {
+        return Err(MEMORY_AND_LOGS_REFUSAL.to_string());
+    }
+    let in_setup = is_workshop_session(conn, context);
+    if let Some(doc) = OwnDoc::by_file(name).filter(|_| !in_setup) {
+        return own_doc_target(conn, doc, context);
+    }
+    if let Some(doc) = OwnDoc::by_name(name).filter(|_| !in_setup) {
+        let taken: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM notes WHERE LOWER(title) = LOWER(?1) AND deleted_at IS NULL",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to look up note: {}", e))?;
+        if !taken {
+            return own_doc_target(conn, doc, context);
+        }
+    }
+    note_edit_target(conn, resolve_note_id(conn, raw)?, context)
+}
+
+fn own_doc_target(
+    conn: &rusqlite::Connection,
+    doc: &'static OwnDoc,
+    context: &Option<serde_json::Value>,
+) -> Result<EditTarget, String> {
+    // Every job turn's context carries its job's ID (`scheduler::build_job_context_clone`).
+    if context.as_ref().is_some_and(|c| c.get("ownJobId").is_some() || c.get("jobProjectId").is_some()) {
+        return Err("Your own docs can't be changed in a background job. Say what should change in your reply.".to_string());
+    }
+    Ok(EditTarget::OwnDoc { agent_id: resolve_acting_agent_id(conn, context)?, doc })
+}
+
+/// A row, unless it stands for a file under `.pane/system`. An old database can hold
+/// such rows: one for the acting agent's own doc means that doc, any other is refused.
+fn note_edit_target(
+    conn: &rusqlite::Connection,
+    note_id: String,
+    context: &Option<serde_json::Value>,
+) -> Result<EditTarget, String> {
+    let (note_type, file_path, project_id): (Option<String>, Option<String>, Option<String>) = conn
+        .query_row("SELECT note_type, file_path, project_id FROM notes WHERE id = ?1", [&note_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("Note not found: {}", e))?;
+    // A setup chat's own drafts may be tagged, and are its to edit (#2309).
+    if project_id.as_deref() == Some(crate::notes::WORKSHOP_SCOPE_ID) {
+        return Ok(EditTarget::Note(note_id));
+    }
+    if matches!(note_type.as_deref(), Some("memory") | Some("daily")) {
+        return Err(MEMORY_AND_LOGS_REFUSAL.to_string());
+    }
+    let path = file_path.unwrap_or_default();
+    let Some((_, in_system)) = path.split_once(".pane/system/") else {
+        return Ok(EditTarget::Note(note_id));
+    };
+    if is_memory_or_log_file(in_system) {
+        return Err(MEMORY_AND_LOGS_REFUSAL.to_string());
+    }
+    if let Some((folder, doc)) = in_system.split_once('/').and_then(|(f, file)| Some((f, OwnDoc::by_file(file)?))) {
+        if let EditTarget::OwnDoc { agent_id, doc } = own_doc_target(conn, doc, context)? {
+            let own: String = conn
+                .query_row("SELECT workspace_path FROM ai_agents WHERE id = ?1", [&agent_id], |row| row.get(0))
+                .map_err(|e| format!("Agent not found: {}", e))?;
+            if own == folder && !is_workshop_session(conn, context) {
+                return Ok(EditTarget::OwnDoc { agent_id, doc });
+            }
+        }
+    }
+    Err("That is an agent's system file, and not one of your own docs, so you can't change it.".to_string())
+}
+
+/// The content-loss rule for every system doc, a file or a row: an edit that removes
+/// more than half is refused. Off while onboarding runs, when the drafts are rewritten.
+fn content_loss_refusal(conn: &rusqlite::Connection, label: &str, current: &str, new: &str) -> Option<String> {
+    let onboarding_done = crate::database::get_ai_setting(conn, "onboarding_completed").as_deref() == Some("true");
+    let (old_len, new_len) = (current.trim().len(), new.trim().len());
+    if !onboarding_done || old_len <= 100 || new_len >= old_len * 50 / 100 {
+        return None;
+    }
+    let reduction_pct = ((old_len - new_len) * 100) / old_len;
+    eprintln!("[AI-EDIT] BLOCKED: system doc content reduction {}% ({} -> {} chars), doc={}", reduction_pct, old_len, new_len, label);
+    Some(format!(
+        "Edit rejected: this is a protected system doc ({}). The edit would remove {}% of it ({} -> {} chars), and one edit may not remove more than half. Send the whole doc with your change in it.",
+        label, reduction_pct, old_len, new_len
+    ))
+}
+
+/// The start of the result for a doc that was changed. A doc is no row in `notes`, so
+/// `tool_entity_change` announces nothing for it.
+const OWN_DOC_UPDATED: &str = "Updated your ";
+
+fn save_own_doc(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    doc: &OwnDoc,
+    content: &str,
+) -> Result<String, String> {
+    crate::notes::write_agent_system_file(conn, agent_id, doc.file, content)?;
+    eprintln!("[OWN-DOC] Saved: agent={} file={} ({} bytes)", agent_id, doc.file, content.len());
+    Ok(format!("{}{} doc. You use it from the next message.", OWN_DOC_UPDATED, doc.label()))
+}
+
+fn edit_own_doc(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    doc: &OwnDoc,
+    params: &serde_json::Value,
+) -> Result<String, String> {
+    if let Some(key) = ["title", "status", "due_date"].iter().find(|k| params.get(**k).is_some_and(|v| !v.is_null())) {
+        return Err(format!("{} is one of your own docs. It has no {}: only its content can be edited. Nothing was changed.", doc.label(), key));
+    }
+    let content = params["content"].as_str().ok_or("content required: the whole new text of the doc")?;
+    let current = crate::notes::read_agent_system_file(conn, agent_id, doc.file)?.unwrap_or_default();
+    if let Some(refusal) = content_loss_refusal(conn, &doc.label(), &current, content) {
+        return Ok(refusal);
+    }
+    save_own_doc(conn, agent_id, doc, content)
+}
+
+/// `text` after what is already there, with a blank line between.
+fn appended(current: &str, text: &str) -> String {
+    if current.trim().is_empty() {
+        text.to_string()
+    } else {
+        format!("{}\n\n{}", current.trim_end(), text)
+    }
 }
 
 
@@ -3211,15 +3433,22 @@ fn folder_fallback_suffix(folder_fallback_used: bool) -> &'static str {
 /// `is_main`/workspace lookup at all — every write here targets an already-resolved
 /// `file_path` (or is skipped for DB-only sentinel-scope notes per #2288/#2302). There is
 /// nothing for D7's session-scoped resolution rule to replace here, so this function keeps
-/// its original signature (no `context` param) — adding one would be a dead parameter.
-fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
+/// its write path. `context` (#1247) only goes to `resolve_edit_target`, which decides
+/// whether the name means a note or one of the acting agent's own docs.
+fn execute_edit_note(
+    params: &serde_json::Value,
+    db: &DbState,
+    context: &Option<serde_json::Value>,
+) -> Result<String, String> {
     use crate::database::write_note_content;
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
 
-    // Resolve note_id (title → UUID)
-    let note_id = resolve_note_id(&conn, note_id_raw)?;
+    let note_id = match resolve_edit_target(&conn, note_id_raw, context)? {
+        EditTarget::Note(id) => id,
+        EditTarget::OwnDoc { agent_id, doc } => return edit_own_doc(&conn, &agent_id, doc, params),
+    };
 
     // A set note_type marks a system doc, Soul and Rules included (#1238).
     let note_type: Option<String> = conn
@@ -3231,43 +3460,17 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
         .ok()
         .flatten();
 
-    // Check if onboarding is in progress — the content-loss guard is off during it
-    let onboarding_active = {
-        let val = crate::database::get_ai_setting(&conn, "onboarding_completed")
-            .unwrap_or_else(|| "false".to_string());
-        val != "true"
-    };
-
     // Content-loss guard for ALL system notes (any note with note_type set)
-    // Prevents AI from accidentally rewriting/summarizing system notes
-    let is_system_note = note_type.is_some();
-    if is_system_note && !onboarding_active {
-        if let Some(new_content) = params["content"].as_str() {
-            // Read current content from file
-            let current_content = conn
-                .query_row(
-                    "SELECT COALESCE(body, content_preview, '') FROM notes WHERE id = ?1",
-                    params![&note_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap_or_default();
-
-            let old_len = current_content.trim().len();
-            let new_len = new_content.trim().len();
-
-            // If old content exists and new content is significantly shorter (>50% reduction), block the edit
-            if old_len > 100 && new_len < (old_len * 50 / 100) {
-                let reduction_pct = ((old_len - new_len) * 100) / old_len;
-                eprintln!("[AI-EDIT] BLOCKED: system note content reduction {}% ({} → {} chars), note_type={:?}",
-                    reduction_pct, old_len, new_len, note_type);
-                return Ok(format!(
-                    "Edit rejected: this is a protected system note ({}). The proposed edit would remove {}% of the content ({} -> {} chars). System notes are append-only — add new information without removing existing content.",
-                    note_type.as_deref().unwrap_or("system"),
-                    reduction_pct,
-                    old_len,
-                    new_len
-                ));
-            }
+    if let (Some(note_type), Some(new_content)) = (note_type.as_deref(), params["content"].as_str()) {
+        let current_content = conn
+            .query_row(
+                "SELECT COALESCE(body, content_preview, '') FROM notes WHERE id = ?1",
+                params![&note_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default();
+        if let Some(refusal) = content_loss_refusal(&conn, note_type, &current_content, new_content) {
+            return Ok(refusal);
         }
     }
 
@@ -3351,11 +3554,6 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
                     &file_path,
                     content.len()
                 );
-                eprintln!(
-                    "[AI-EDIT] Content preview: {:?}",
-                    content.chars().take(100).collect::<String>()
-                );
-
                 write_note_content(&file_path, content, Some(&conn))?;
                 eprintln!(
                     "[AI-EDIT] Wrote content to file: {:?}, length: {}",
@@ -3411,10 +3609,8 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
 }
 
 
-/// ADR-0062 D7: session-scoped (the fallback branch below resolves "whose
-/// workspace does this orphaned system note belong to" from the calling session's
-/// bound agent). `context` matches `execute_create_note`'s existing precedent
-/// shape (`:2183-2187`).
+/// `context` goes to `resolve_edit_target` (#1247). No row resolved here stands for a
+/// file under `.pane/system`, so there is no second write to one.
 fn execute_append_to_note(
     params: &serde_json::Value,
     db: &DbState,
@@ -3426,10 +3622,15 @@ fn execute_append_to_note(
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
     let text = params["text"].as_str().ok_or("text required")?;
 
-    // Resolve note_id (title → UUID)
-    let note_id = resolve_note_id(&conn, note_id_raw)?;
+    let note_id = match resolve_edit_target(&conn, note_id_raw, context)? {
+        EditTarget::Note(id) => id,
+        EditTarget::OwnDoc { agent_id, doc } => {
+            let current = crate::notes::read_agent_system_file(&conn, &agent_id, doc.file)?.unwrap_or_default();
+            return save_own_doc(&conn, &agent_id, doc, &appended(&current, text));
+        }
+    };
 
-    // Guard: Memory and Daily Log notes are pipeline-only — reject AI appends
+    // Guard: a setup chat's draft tagged as Memory. `resolve_edit_target` refused the real ones.
     {
         let guard_note_type: Option<String> = conn
             .query_row(
@@ -3442,7 +3643,7 @@ fn execute_append_to_note(
         if let Some(ref nt) = guard_note_type {
             if nt == "memory" || nt == "daily" {
                 return Ok(serde_json::json!({
-                    "error": "Cannot append to Memory or Daily Log notes directly. Daily logs are written by the extraction pipeline. Memory notes are written by synthesis."
+                    "error": MEMORY_AND_LOGS_REFUSAL
                 }).to_string());
             }
         }
@@ -3466,11 +3667,7 @@ fn execute_append_to_note(
         .unwrap_or_default();
 
     // Append with blank line separator
-    let new_content = if current_content.trim().is_empty() {
-        text.to_string()
-    } else {
-        format!("{}\n\n{}", current_content.trim_end(), text)
-    };
+    let new_content = appended(&current_content, text);
 
     // Save version before overwriting
     if !current_content.trim().is_empty() {
@@ -3521,124 +3718,6 @@ fn execute_append_to_note(
             .unwrap_or_else(|_| (String::new(), 0));
 
         // FTS update happens automatically via trigger (§486)
-    }
-
-    // Flat-file write-back for system notes (especially daily logs)
-    let note_type: Option<String> = conn
-        .query_row(
-            "SELECT note_type FROM notes WHERE id = ?1",
-            rusqlite::params![note_id],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
-
-    // §24: Flat-file write-back for system notes (daily logs, agent files)
-    // Uses file_path from notes table to determine if this is a system note
-    if let Some(ref nt) = note_type {
-        let file_path: Option<String> = conn
-            .query_row(
-                "SELECT file_path FROM notes WHERE id = ?1",
-                rusqlite::params![note_id],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
-
-        // Check if this note's file_path points to .pane/system/ (agent-managed file)
-        let is_system_note = file_path
-            .as_ref()
-            .map(|fp| fp.contains(".pane/system/"))
-            .unwrap_or(false);
-
-        if is_system_note {
-            let is_daily = nt == "daily";
-            let daily_filename: Option<String> = if is_daily {
-                conn.query_row(
-                    "SELECT title FROM notes WHERE id = ?1",
-                    rusqlite::params![note_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-                .map(|t| format!("{}.md", t))
-            } else {
-                None
-            };
-            let filename: Option<&str> = match nt.as_str() {
-                "soul" => Some("SOUL.md"),
-                "memory" => Some("MEMORY.md"),
-                "rules" => Some("AGENTS.md"),
-                "identity" => Some("IDENTITY.md"),
-                "user" => Some("USER.md"),
-                "tools" => Some("TOOLS.md"),
-                "daily" => daily_filename.as_deref(),
-                _ => None,
-            };
-            if let Some(fname) = filename {
-                PaneFs::validate_name(fname)
-                    .map_err(|e| policy_error("Unsafe system note filename", e))?;
-                let pane_fs =
-                    PaneFs::for_runtime().map_err(|e| policy_error("Filesystem policy", e))?;
-                let relative = if let Some(ref fp) = file_path {
-                    let db_relative = system_relative_from_db_path(fp)?;
-                    let parent = db_relative
-                        .parent()
-                        .ok_or("System note path in database has no parent")?;
-                    let relative = parent.join(fname);
-                    PaneFs::validate_relative(&relative)
-                        .map_err(|e| policy_error("Unsafe system note path", e))?;
-                    relative
-                } else {
-                    // ADR-0062 D7: session-scoped resolution instead of the old
-                    // ambient is_main lookup — resolve the acting agent from context
-                    // (session in scope) or the designated default otherwise.
-                    let acting_agent_id = resolve_acting_agent_id(&conn, context)?;
-                    let workspace: String = conn
-                        .query_row(
-                            "SELECT workspace_path FROM ai_agents WHERE id = ?1",
-                            rusqlite::params![&acting_agent_id],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| format!("Resolved agent workspace not found: {}", e))?;
-                    PaneFs::validate_name(&workspace)
-                        .map_err(|e| policy_error("Unsafe agent workspace path in database", e))?;
-                    if is_daily {
-                        PaneFs::relative_from_names([workspace.as_str(), "logs", fname])
-                    } else {
-                        PaneFs::relative_from_names([workspace.as_str(), fname])
-                    }
-                    .map_err(|e| policy_error("Unsafe system note path", e))?
-                };
-                let parent = relative.parent().ok_or("System note path has no parent")?;
-                pane_fs
-                    .create_dir_all(PaneRoot::System, parent)
-                    .map_err(|e| policy_error("Failed to create system note directory", e))?;
-                let flat_path = pane_fs
-                    .authorize_write(PaneRoot::System, &relative)
-                    .map_err(|e| policy_error("Unsafe system note destination", e))?;
-
-                let should_write = if flat_path.as_path().exists() {
-                    match std::fs::metadata(flat_path.as_path()) {
-                        Ok(meta) => match meta.modified() {
-                            Ok(file_mtime) => {
-                                let note_updated: chrono::DateTime<chrono::Utc> =
-                                    now.parse().unwrap_or_else(|_| chrono::Utc::now());
-                                let file_time: chrono::DateTime<chrono::Utc> = file_mtime.into();
-                                note_updated >= file_time
-                            }
-                            Err(_) => true,
-                        },
-                        Err(_) => true,
-                    }
-                } else {
-                    true
-                };
-                if should_write {
-                    atomic_write(flat_path.as_path(), &new_content)?;
-                    eprintln!("[flat-sync] Synced {} to {:?}", fname, flat_path.as_path());
-                }
-            }
-        }
     }
 
     Ok(format!(
@@ -3710,7 +3789,6 @@ fn execute_create_project(
 ) -> Result<String, String> {
     let name = params["name"].as_str().ok_or("name required")?;
     let description = params["description"].as_str().map(|s| s.to_string());
-    let color = params["color"].as_str().map(|s| s.to_string());
 
     let agent_id = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -3722,7 +3800,8 @@ fn execute_create_project(
     let request = CreateProjectRequest {
         name: name.to_string(),
         description,
-        color,
+        // Reserved, and shown nowhere (categories.md 1.3): the colour is the category's.
+        color: None,
         category: params["category"].as_str().map(|s| s.to_string()),
         first_folder_name: params["first_folder_name"].as_str().map(|s| s.to_string()),
         is_favorite: None,
@@ -8663,7 +8742,7 @@ mod stage1_backend_emit_tests {
 
         // Call 5: edit_note — edits the note create_note just made, last in the turn.
         let edit_params = serde_json::json!({ "note_id": note_id, "content": "edited within the same turn" });
-        let edit_result = execute_edit_note(&edit_params, &db_ref)
+        let edit_result = execute_edit_note(&edit_params, &db_ref, &None)
             .expect("execute_edit_note should succeed");
         emit_entity_change_for_tool(app.handle(), "edit_note", &edit_params, &edit_result, &db_ref);
 
@@ -8854,7 +8933,7 @@ mod item_e_agent_event_resolution_tests {
         // The agent passes the TITLE, not the UUID — resolve_note_id's
         // documented, supported calling convention.
         let params = serde_json::json!({ "note_id": "Unique Title For Edit", "content": "edited via title" });
-        let result = execute_edit_note(&params, &db_ref).expect("execute_edit_note should succeed");
+        let result = execute_edit_note(&params, &db_ref, &None).expect("execute_edit_note should succeed");
         emit_entity_change_for_tool(app.handle(), "edit_note", &params, &result, &db_ref);
 
         let events = capture.events();
@@ -9099,7 +9178,7 @@ mod item_e_agent_event_resolution_tests {
                 "edit_note" => {
                     let note_id = make_note(&db_ref, &project.id, &format!("RW target for {}", name));
                     let params = serde_json::json!({ "note_id": note_id, "content": "rw edited" });
-                    let result = execute_edit_note(&params, &db_ref).expect("edit_note should succeed");
+                    let result = execute_edit_note(&params, &db_ref, &None).expect("edit_note should succeed");
                     (params, result)
                 }
                 "append_to_note" => {
@@ -9139,6 +9218,11 @@ mod item_e_agent_event_resolution_tests {
                 "star_project" => {
                     let params = serde_json::json!({ "project_id": project.id });
                     let result = execute_star_project(&params, &db_ref).expect("star_project should succeed");
+                    (params, result)
+                }
+                "set_category" => {
+                    let params = serde_json::json!({ "category": "RW category", "project_id": project.id });
+                    let result = execute_set_category(&params, &db_ref, None).expect("set_category should succeed");
                     (params, result)
                 }
                 "move_note" => {
@@ -9763,6 +9847,32 @@ pub(crate) fn execute_star_project(
 }
 
 
+/// #1226: `set_category`. The write guard has already refused another project, or none,
+/// from a project's chat. What is left to that chat is a category other projects share:
+/// it may use one, and not recolour it.
+fn execute_set_category(
+    params: &serde_json::Value,
+    db: &DbState,
+    session_project_id: Option<&str>,
+) -> Result<String, String> {
+    let category = params["category"].as_str().ok_or("category required (empty takes the project out of its category)")?;
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let project_id = match params["project_id"].as_str().filter(|p| !p.trim().is_empty()) {
+        Some(raw) => Some(resolve_project_id(&conn, raw)?),
+        None => None,
+    };
+    eprintln!("[set_category] Called: category={:?} project={:?} color={:?}", category, project_id, params["color"].as_str());
+    let change = crate::projects::assign_category(
+        &conn,
+        category,
+        params["color"].as_str(),
+        project_id.as_deref(),
+        session_project_id.is_none(),
+    )?;
+    serde_json::to_string(&change).map_err(|e| format!("Failed to describe the change: {}", e))
+}
+
+
 fn execute_set_priority(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
@@ -9788,9 +9898,21 @@ fn execute_set_priority(params: &serde_json::Value, db: &DbState) -> Result<Stri
 }
 
 
-fn execute_read_note(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
+fn execute_read_note(
+    params: &serde_json::Value,
+    db: &DbState,
+    context: &Option<serde_json::Value>,
+) -> Result<String, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
+
+    // #1247: the agent's own doc, by the names it edits it by. Reading is otherwise as it was:
+    // what an edit refuses can still be looked up below.
+    if let Ok(EditTarget::OwnDoc { agent_id, doc }) = resolve_edit_target(&conn, note_id_raw, context) {
+        return Ok(crate::notes::read_agent_system_file(&conn, &agent_id, doc.file)?
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| format!("(your {} doc is empty)", doc.label())));
+    }
 
     // Resolve note_id, optionally scoped by project
     let note_id = if let Ok(id) =
@@ -10285,7 +10407,9 @@ pub(crate) fn check_cross_project_write_permission(
         // covers. Added here rather than a new arm since the validation is
         // identical: absent project_id rejected, mismatched project_id
         // rejected.
-        "create_note" | "create_folder" | "create_sheet" | "star_project" => {
+        // #1226: set_category is the same shape. With no project_id it would act on a
+        // category every project shares, which is Home's to do.
+        "create_note" | "create_folder" | "create_sheet" | "star_project" | "set_category" => {
             match params.get("project_id").and_then(|v| v.as_str()) {
                 None => Err(format!(
                     "project_id is required for {}; use the session project ID",
@@ -10513,7 +10637,7 @@ fn check_home_only_tool_permission(
 /// NOTE: see `project_scoped_tools()` above for the full comparison between
 /// this constant and that function's set — they must never be merged into
 /// one.
-pub(crate) const MUTATE_EXISTING_TOOLS: [&str; 23] = [
+pub(crate) const MUTATE_EXISTING_TOOLS: [&str; 24] = [
     "edit_note",
     "append_to_note",
     // #3161 PR 1: when `note_id` is given, generate_image inserts a new
@@ -10532,6 +10656,8 @@ pub(crate) const MUTATE_EXISTING_TOOLS: [&str; 23] = [
     "set_status",
     "set_priority",
     "star_project",
+    // #1226: changes a project's row, or a colour other projects share.
+    "set_category",
     // #2339 PR 16: mutate an existing sheet's cells/structure — same class as
     // edit_note/create_subtask (create_sheet stays OUT, same ADR-0064 D4
     // rationale as create_note: new content has bounded blast radius).
@@ -10968,6 +11094,10 @@ fn tool_entity_change(
     if result_msg.starts_with("REFUSED:") || result_msg.starts_with("Edit rejected:") {
         return None;
     }
+    // #1247: the agent's own doc, not a note that happens to share its name.
+    if matches!(name, "edit_note" | "append_to_note") && result_msg.starts_with(OWN_DOC_UPDATED) {
+        return None;
+    }
 
     match name {
         "create_sheet" => sheet_note_id(result_msg).map(|id| (id, ENTITY_SHEET, REASON_CREATED)),
@@ -11066,24 +11196,40 @@ pub(crate) fn emit_entity_change_for_tool<R: tauri::Runtime>(
             return;
         }
         if let Some(project_id) = id_suffix(result_msg) {
-            let default_folder_id: Option<String> = db
+            let (default_folder_id, category): (Option<String>, Option<String>) = db
                 .0
                 .lock()
                 .ok()
                 .and_then(|conn| {
                     conn.query_row(
-                        "SELECT default_folder_id FROM projects WHERE id = ?1",
+                        "SELECT default_folder_id, category FROM projects WHERE id = ?1",
                         rusqlite::params![&project_id],
-                        |row| row.get::<_, Option<String>>(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .ok()
                 })
-                .flatten();
+                .unwrap_or_default();
             crate::projects::emit_project_created_events(
                 app,
                 &project_id,
                 default_folder_id.as_deref(),
+                category.as_deref(),
             );
+        }
+        return;
+    }
+
+    // #1226: one call, up to two events: the category, and the project that moved.
+    if name == "set_category" {
+        match serde_json::from_str::<crate::projects::CategoryChange>(result_msg) {
+            Ok(change) => {
+                let reason = if change.category_created { REASON_CREATED } else { REASON_EDITED };
+                emit_data_changed(app, &change.category, crate::refresh_event::ENTITY_CATEGORY, reason);
+                if let Some(project_id) = &change.changed_project_id {
+                    emit_data_changed(app, project_id, ENTITY_PROJECT, REASON_EDITED);
+                }
+            }
+            Err(e) => eprintln!("[set_category] Changed a category but could not say so: {}", e),
         }
         return;
     }
@@ -13936,7 +14082,18 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
             // project_id directly — absent rejected, mismatched rejected.
             // note_id/folder_id tools: owning project resolved from DB, mismatched rejected.
             // FAIL CLOSED — unresolvable IDs / absent project_id are rejected, not skipped.
-            check_cross_project_write_permission(&conn, name, params, session_pid)?;
+            //
+            // #1247: what an edit lands on is decided by the resolver the executor
+            // uses. The agent's own doc belongs to no project; a note is checked as before.
+            let edits_own_doc = match (name, params["note_id"].as_str()) {
+                ("edit_note" | "append_to_note", Some(raw)) => {
+                    matches!(resolve_edit_target(&conn, raw, context)?, EditTarget::OwnDoc { .. })
+                }
+                _ => false,
+            };
+            if !edits_own_doc {
+                check_cross_project_write_permission(&conn, name, params, session_pid)?;
+            }
         }
     }
     // If session_project_id is None → Home chat → allow cross-project access.
@@ -13951,7 +14108,7 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
     match name {
         "create_note" => execute_create_note(params, db, context),
         "edit_note" => {
-            let result = execute_edit_note(params, db);
+            let result = execute_edit_note(params, db, context);
             // #2068 fix: fire due-date watcher after AI edits due_date.
             // Mirrors the companion-clear + check pattern in notes.rs update_note.
             if result.is_ok() {
@@ -13991,8 +14148,9 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "create_subtask" => execute_create_subtask(params, db),
         "delete_note" => execute_delete_note(params, db),
         "star_project" => execute_star_project(params, db),
+        "set_category" => execute_set_category(params, db, session_project_id),
         "read_project_memory" => execute_read_project_memory(params, db),
-        "read_note" => execute_read_note(params, db),
+        "read_note" => execute_read_note(params, db, context),
         "read_project_chat" => execute_read_project_chat(params, db),
         "navigate" => Ok("Navigation handled separately".to_string()),
         "show_view" => Ok("View navigation handled separately".to_string()),
@@ -14617,6 +14775,7 @@ mod edit_append_note_fts5_tests {
                 word_count INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'active',
                 note_type TEXT,
+                project_id TEXT,
                 deleted_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -14675,7 +14834,7 @@ mod edit_append_note_fts5_tests {
             "content": "Updated content with new keywords elephants and zebras."
         });
 
-        let result = execute_edit_note(&edit_params, &db_state);
+        let result = execute_edit_note(&edit_params, &db_state, &None);
         assert!(result.is_ok(), "Edit should succeed: {:?}", result);
 
         // Re-acquire connection
@@ -14721,6 +14880,7 @@ mod edit_append_note_fts5_tests {
                 file_path TEXT,
                 word_count INTEGER DEFAULT 0,
                 note_type TEXT,
+                project_id TEXT,
                 deleted_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -18969,7 +19129,7 @@ mod workshop_sentinel_scope_tests {
 
         // Must not error (specifically must not fail trying to resolve a
         // filesystem path for an empty file_path).
-        let result = execute_edit_note(&params, &db);
+        let result = execute_edit_note(&params, &db, &None);
         assert!(
             result.is_ok(),
             "execute_edit_note must succeed for a DB-only note, got: {:?}",
@@ -19018,7 +19178,7 @@ mod workshop_sentinel_scope_tests {
             "status": "todo"
         });
 
-        let result = execute_edit_note(&params, &db);
+        let result = execute_edit_note(&params, &db, &None);
         assert!(result.is_ok(), "metadata-only edit must succeed: {:?}", result.err());
 
         let conn = db.0.lock().unwrap();
@@ -19054,7 +19214,7 @@ mod workshop_sentinel_scope_tests {
             "content": "revised by create-agent AI"
         });
 
-        let result = execute_edit_note(&params, &db);
+        let result = execute_edit_note(&params, &db, &None);
         assert!(
             result.is_ok(),
             "create-agent context edit must succeed (no approval diversion): {:?}",
@@ -19116,7 +19276,7 @@ mod workshop_sentinel_scope_tests {
             let db = DbState::new(conn);
             let params = serde_json::json!({ "note_id": "doc-1", "content": "the new text" });
 
-            let result = execute_edit_note(&params, &db).expect("edit_note must succeed");
+            let result = execute_edit_note(&params, &db, &None).expect("edit_note must succeed");
 
             assert_eq!(result, "Note updated successfully.", "{note_type}");
             let (body, versions) = body_and_versions(&db, "doc-1");
@@ -19139,7 +19299,7 @@ mod workshop_sentinel_scope_tests {
             let db = DbState::new(conn);
             let params = serde_json::json!({ "note_id": "doc-1", "content": "short" });
 
-            let result = execute_edit_note(&params, &db).expect("a rejection is a tool result");
+            let result = execute_edit_note(&params, &db, &None).expect("a rejection is a tool result");
 
             assert!(result.starts_with("Edit rejected:"), "{note_type}: got {result}");
             let (body, versions) = body_and_versions(&db, "doc-1");
@@ -19239,7 +19399,7 @@ mod workshop_sentinel_scope_tests {
             "note_id": meta.id,
             "content": "revised by AI mid-workshop"
         });
-        let result = execute_edit_note(&edit_params, &db);
+        let result = execute_edit_note(&edit_params, &db, &None);
         assert!(
             result.is_ok(),
             "execute_edit_note must succeed for a fresh-install sentinel note, got: {:?}",
@@ -20942,7 +21102,7 @@ mod tests_3036_read_tools_and_write_guard {
         // demonstrates "a project agent can read another project's note"
         // end to end: the executor can, and the dispatcher never stops it.
         let params = serde_json::json!({ "note_id": note_in_b });
-        let result = execute_read_note(&params, &db_state);
+        let result = execute_read_note(&params, &db_state, &None);
         assert!(
             result.is_ok(),
             "reading a note from a DIFFERENT project must succeed — reads are never \
@@ -21075,7 +21235,7 @@ mod tests_3036_read_tools_and_write_guard {
         // actually runs once the guard is skipped) has no project
         // restriction baked in:
         let params = serde_json::json!({ "note_id": note_in_a, "content": "edited by home" });
-        let result = execute_edit_note(&params, &db_state);
+        let result = execute_edit_note(&params, &db_state, &None);
         assert!(
             result.is_ok(),
             "the executor itself must have no project restriction, so Home chat (which skips \
@@ -21991,9 +22151,11 @@ mod tests_3036_followup_guard_restructure_and_schema_fixes {
             .and_then(|p| p.as_object())
             .map(|o| o.keys().map(|k| k.as_str()).collect())
             .unwrap_or_default();
-        for expected in ["name", "description", "color", "category", "first_folder_name"] {
+        for expected in ["name", "description", "category", "first_folder_name"] {
             assert!(props.contains(&expected), "create_project schema must declare '{}', got {:?}", expected, props);
         }
+        // #1226: `projects.color` is shown nowhere, so the agent is not offered it.
+        assert!(!props.contains(&"color"), "got {:?}", props);
     }
 
     /// `star_project`'s schema must now declare `unstar` (docs/audits/
@@ -25800,10 +25962,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 46, "aebd37618b9d78dfddfb26a2eb560a5f349fafec59a0d5d9c0251cff252fcb05"),
-            ("anthropic", true, 47, "16386f169a8b1ff37ca2ad6b267504836baf0667e8a91c6d5fb4249a71f62771"),
-            ("openclaw", false, 43, "8c8d03ad7d10b4ee0e596bed604bad90b23f2b553a0e39170b3bc0f309965e68"),
-            ("openclaw", true, 44, "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96"),
+            ("anthropic", false, 47, "ad39bac63e815063ccd537afbe7df81e42cda4b537569888c7029c13cec64d1c"),
+            ("anthropic", true, 48, "fedb26d68e2cd8642c2a6a5febe41ae1092d9208b360c84b93e7f0c348afd4a0"),
+            ("openclaw", false, 44, "652fbe525b6338599348f337ae4d9a9eb445138bdc8717476002e951da3ffbde"),
+            ("openclaw", true, 45, "328d8f418e0aca09c13e233e8a344fbd423d3fb154f50becfd162cd4f8076218"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25843,6 +26005,7 @@ mod tests_1030_drop_tools_section {
         "create_subtask",
         "delete_note",
         "star_project",
+        "set_category",
         "show_view",
         "navigate_home",
         "navigate_all_projects",
