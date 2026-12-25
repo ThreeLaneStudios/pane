@@ -6479,7 +6479,8 @@ for (const side of SIDES) {
       const pill = row.querySelector('.st') as HTMLElement;
       return {
         words: (pill.textContent ?? '').replace(/\s+/g, ' ').trim(), pill: getComputedStyle(pill).color,
-        edge: getComputedStyle(row).borderLeftColor, edgeWidth: parseFloat(getComputedStyle(row).borderLeftWidth),
+        // #1242: the edge is the stripe in the page's side room (::before), no longer a border on the row.
+        edge: getComputedStyle(row, '::before').backgroundColor, edgeWidth: parseFloat(getComputedStyle(row, '::before').width),
         accent: token('--accent'), warning: token('--status-warning'), review: !!row.querySelector('button.review'),
       };
     }, id);
