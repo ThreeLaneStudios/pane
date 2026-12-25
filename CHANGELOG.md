@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Messages under the chat header now fade into the chat's background, with no lighter band. (#1261)
+- All Projects, All Tasks, Settings, and notes now match the rest of the Desk, and Jobs rows line up with the page. (#1242)
+
 ## [1.0.108] - 2026-12-24
 
 - The closed left menu shows only your categories, close together, with a ring on the one you are in. (#1244)
