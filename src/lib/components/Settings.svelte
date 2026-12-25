@@ -345,14 +345,10 @@
   
   // === MEMORIES TAB ===
   let memoryEnabled = $state(true);
-  let synthesisEnabled = $state(true);
-  let dailyLogEnabled = $state(true);
   let showMemoryToasts = $state(true); // §5.4B: Controls memory extraction toast (#641)
   let memoryCount = $state(0);
-  let lastSynthesisTime = $state('2 hours ago');
   
   // Memory search settings
-  let searchFuseBothSources = $state(true);
   let searchKeywordWeight = $state(0.3);
   let searchTemporalHalfLife = $state(7);
   let searchLlmRerankEnabled = $state(false);
@@ -2131,16 +2127,15 @@
   function loadMemorySettings() {
     if (typeof localStorage === 'undefined') return;
     memoryEnabled = localStorage.getItem('pane_memory_enabled') !== 'false';
-    synthesisEnabled = localStorage.getItem('pane_synthesis_enabled') !== 'false';
-    dailyLogEnabled = localStorage.getItem('pane_daily_log_enabled') !== 'false';
+    // #1263: keys of two removed switches that nothing read.
+    localStorage.removeItem('pane_synthesis_enabled');
+    localStorage.removeItem('pane_daily_log_enabled');
     showMemoryToasts = localStorage.getItem('pane_memory_toasts') !== 'false'; // §5.4B (#641)
   }
   
   function saveMemorySettings() {
     if (typeof localStorage === 'undefined') return;
     localStorage.setItem('pane_memory_enabled', String(memoryEnabled));
-    localStorage.setItem('pane_synthesis_enabled', String(synthesisEnabled));
-    localStorage.setItem('pane_daily_log_enabled', String(dailyLogEnabled));
     localStorage.setItem('pane_memory_toasts', String(showMemoryToasts)); // §5.4B (#641)
   }
   
@@ -2157,9 +2152,6 @@
   
   async function loadMemorySearchSettings() {
     try {
-      const fuseBoth = await invoke('get_ai_setting', { key: 'memory_search_fuse_both_sources' }) as string | null;
-      if (fuseBoth !== null) searchFuseBothSources = fuseBoth === 'true';
-      
       const keywordWeight = await invoke('get_ai_setting', { key: 'memory_search_keyword_weight' }) as string | null;
       if (keywordWeight !== null) searchKeywordWeight = parseFloat(keywordWeight);
       
@@ -4046,24 +4038,6 @@
                 <div class="toggle" class:on={memoryEnabled} onclick={() => { memoryEnabled = !memoryEnabled; saveMemorySettings(); }}></div>
               </div>
             </div>
-            <div class="form-row">
-              <div class="form-row-left">
-                <div class="form-row-label">Synthesis</div>
-                <div class="form-row-sublabel">Periodically synthesize and consolidate memories</div>
-              </div>
-              <div class="form-row-right">
-                <div class="toggle" class:on={synthesisEnabled} onclick={() => { synthesisEnabled = !synthesisEnabled; saveMemorySettings(); }}></div>
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-row-left">
-                <div class="form-row-label">Daily Log</div>
-                <div class="form-row-sublabel">Maintain a running daily activity log</div>
-              </div>
-              <div class="form-row-right">
-                <div class="toggle" class:on={dailyLogEnabled} onclick={() => { dailyLogEnabled = !dailyLogEnabled; saveMemorySettings(); }}></div>
-              </div>
-            </div>
             <!-- §5.4B: Memory extraction toast toggle (#641) -->
             <div class="form-row">
               <div class="form-row-left">
@@ -4081,14 +4055,6 @@
           <div class="section-title">MEMORY HEALTH</div>
           <div class="section-card">
             <div class="stat-row">
-              <span class="stat-label">Extraction</span>
-              <span class="stat-value">Active <span class="stat-check">&#10003;</span></span>
-            </div>
-            <div class="stat-row">
-              <span class="stat-label">Last synthesis</span>
-              <span class="stat-value">{lastSynthesisTime}</span>
-            </div>
-            <div class="stat-row">
               <span class="stat-label">Facts stored</span>
               <span class="stat-value">{memoryCount}</span>
             </div>
@@ -4098,19 +4064,6 @@
         <div class="section">
           <div class="section-title">MEMORY SEARCH</div>
           <div class="section-card">
-            <div class="form-row">
-              <div class="form-row-left">
-                <div class="form-row-label">Include raw conversations in search</div>
-                <div class="form-row-sublabel">Search both extracted facts and original chat messages.</div>
-              </div>
-              <div class="form-row-right">
-                <div class="toggle" class:on={searchFuseBothSources} onclick={async () => {
-                  searchFuseBothSources = !searchFuseBothSources;
-                  await saveMemorySearchSetting('memory_search_fuse_both_sources', String(searchFuseBothSources));
-                }}></div>
-              </div>
-            </div>
-            
             <div class="form-row">
               <div class="form-row-left">
                 <div class="form-row-label">Keyword match importance</div>
@@ -5602,10 +5555,6 @@
     color: #e8e8ed;
     font-weight: 500;
     margin-left: auto;
-  }
-  
-  .stat-check {
-    color: #34C759;
   }
   
   /* Placeholder box */
