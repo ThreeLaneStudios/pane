@@ -110,6 +110,14 @@ The Calendar page is removed (#908), so this navigation no longer starts from a 
   - **Save:** written immediately on toggle click via `invoke('set_ai_setting', ...)` — a discrete click, no debounce needed.
   - **Cleanup on project deletion:** deliberately **not** added. Project deletion already hard-deletes the whole project tree; the handful of leftover `kanban:{projectId}:*:collapsed` rows are the same class of harmless, bounded, per-device orphan the retired folder view's own `folder:{id}:*:collapsed` rows now are (left in place and never read, #920). Adding cleanup here would be new, untracked scope beyond Matt's ruling.
 
+#### Chosen columns (#1262)
+
+Separate from collapse: a column that is not chosen is not drawn at all (`home-views.md` §42.4).
+
+- **Key:** `kanban:{projectId}:shown` in `ai_settings`, per project, per device, never synced. No migration.
+- **Value:** the shown statuses, comma separated, in board order. A missing or unreadable value, or one with no known status in it, means all five.
+- **Writers:** the board's "Columns" control, and `show_view`'s `columns` in Rust (`home-views.md` §42.7). A column that becomes shown also gets its collapse key set to `'false'`.
+
 ---
 
 ## 3.4 Wiki Links and Note Creation
