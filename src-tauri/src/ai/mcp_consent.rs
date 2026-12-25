@@ -2233,6 +2233,52 @@ mod tests {
         assert!(events.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the page and the cards are told");
     }
 
+    /// Dismiss, through the command the page calls, on a job that failed: its
+    /// mark goes and its status and its strikes stay, so the row reads Failed
+    /// on Done, and a repeating job still stops at its third failure. Another
+    /// job's mark stays. Mutation: clear the strikes too, or drop the job
+    /// filter, and this reddens.
+    #[test]
+    fn dismiss_moves_a_failed_job_to_done_1219() {
+        let conn = setup_db();
+        seed_job(&conn, "once", "once", "failed", "One");
+        seed_job(&conn, "daily", "recurring", "pending", "Two");
+        seed_job(&conn, "other", "once", "failed", "Three");
+        conn.execute("UPDATE agent_jobs SET last_error = 'reason', consecutive_failures = 2, last_failed_at = '2026-01-01 00:00:00'", []).unwrap();
+        let app = app_with(conn);
+        let events = event_counter(&app);
+        let mark = |id: &str| -> (String, Option<String>, i64, Option<String>) {
+            with_conn(&app, |c| {
+                c.query_row("SELECT status, last_error, consecutive_failures, last_failed_at FROM agent_jobs WHERE id = ?1", params![id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .unwrap()
+            })
+        };
+        let since = Some("2026-01-01 00:00:00".to_string());
+        for (id, status) in [("once", "failed"), ("daily", "pending")] {
+            consent_dismiss_blocked(app.handle().clone(), id.to_string(), app.state::<DbState>()).expect("dismiss");
+            assert_eq!(mark(id), (status.to_string(), None, 2, since.clone()), "{}", id);
+        }
+        assert_eq!(mark("other").1.as_deref(), Some("reason"), "another job's mark stays");
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2, "the page is told each time");
+    }
+
+    /// Both writes of a Dismiss or neither: when the mark cannot be cleared,
+    /// the blocked request stays open too, and only the fixed line comes back.
+    #[test]
+    fn a_dismiss_that_fails_halfway_changes_nothing_1219() {
+        let conn = setup_db();
+        seed_job(&conn, "job-1", "once", "failed", "One");
+        conn.execute("UPDATE agent_jobs SET last_error = 'reason'", []).unwrap();
+        let blocked = delete_request_of(&conn, "run-1", "job-1");
+        conn.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON agent_jobs BEGIN SELECT RAISE(ABORT, 'secret driver text'); END;").unwrap();
+        let app = app_with(conn);
+        let err = consent_dismiss_blocked(app.handle().clone(), "job-1".to_string(), app.state::<DbState>()).expect_err("the write is refused");
+        assert_only(&err, LINE_ACTION_FAILED);
+        with_conn(&app, |c| assert_eq!(state_of(c, &blocked), (None, None), "the request stays open"));
+    }
+
     /// A failed Dismiss returns the fixed line, never lock or database text.
     #[test]
     fn a_failed_dismiss_returns_only_the_fixed_line_1219() {

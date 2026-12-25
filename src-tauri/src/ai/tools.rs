@@ -13470,13 +13470,15 @@ mod update_job_tests_3134_c26 {
         assert_ne!(after, before, "next_run_at must be recomputed against the NEW cron, not left stale");
     }
 
-    /// #1219, through the command the page calls: saving an edit makes a
-    /// one-time job that is waiting on the user runnable again and closes its
-    /// blocked request. Any other finished job keeps its status, whatever else
-    /// the edit changes. Mutation: re-arm every finished job, or none, and this
-    /// reddens.
+    /// #1219, through the command the page calls: saving an edit makes a job
+    /// that is waiting on the user runnable again, closes its blocked request,
+    /// and starts its count of failures again. That includes a job that failed
+    /// and a repeating one that stopped after three failures. Any other
+    /// finished job keeps its status, whatever else the edit changes. Every
+    /// save clears the mark of the last failure. Mutation: re-arm every
+    /// finished job, or none, and this reddens.
     #[test]
-    fn saving_an_edit_rearms_a_waiting_once_job_and_no_other_finished_job_1219() {
+    fn saving_an_edit_rearms_a_waiting_job_and_no_other_finished_job_1219() {
         use crate::ai::mcp_consent::{insert_consent_request, REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tauri::Listener;
@@ -13502,18 +13504,19 @@ mod update_job_tests_3134_c26 {
             ("blocked and failed", "once", "failed", Some(REASON_DELETES_IN_JOB), "pending", false),
             ("needs an OK", "once", "done", Some(REASON_JOBS_MAY_ACT_OFF), "pending", true),
             ("nothing open", "once", "done", None, "done", false),
-            ("failed, nothing open", "once", "failed", None, "failed", false),
+            ("failed, nothing open", "once", "failed", None, "pending", false),
+            ("failed and dismissed", "once", "failed", None, "failed", false),
             ("deleted", "once", "cancelled", Some(REASON_DELETES_IN_JOB), "cancelled", true),
             ("stopped", "once", "stopped", Some(REASON_DELETES_IN_JOB), "stopped", true),
-            ("repeating, stopped after three failures", "recurring", "failed", Some(REASON_JOBS_MAY_ACT_OFF), "failed", true),
+            ("repeating, stopped after three failures", "recurring", "failed", Some(REASON_JOBS_MAY_ACT_OFF), "pending", true),
             ("paused", "once", "paused", Some(REASON_DELETES_IN_JOB), "paused", true),
         ] {
             let job_id = seed_once_job(&db, "2026-12-01 09:00:00", status);
             {
                 let conn = db.0.lock().unwrap();
                 conn.execute(
-                    "UPDATE agent_jobs SET kind = ?1, archived_at = datetime('now'), last_error = 'boom' WHERE id = ?2",
-                    rusqlite::params![kind, job_id],
+                    "UPDATE agent_jobs SET kind = ?1, archived_at = datetime('now'), last_error = ?3, consecutive_failures = 3 WHERE id = ?2",
+                    rusqlite::params![kind, job_id, (label != "failed and dismissed").then_some("boom")],
                 )
                 .unwrap();
                 if let Some(reason) = reason {
@@ -13528,18 +13531,18 @@ mod update_job_tests_3134_c26 {
             .unwrap_or_else(|e| panic!("{}: {}", label, e));
 
             let conn = db.0.lock().unwrap();
-            let (now, archived, last_error, title): (String, bool, Option<String>, String) = conn
+            let (now, archived, last_error, title, strikes): (String, bool, Option<String>, String, i64) = conn
                 .query_row(
-                    "SELECT status, archived_at IS NOT NULL, last_error, title FROM agent_jobs WHERE id = ?1",
+                    "SELECT status, archived_at IS NOT NULL, last_error, title, consecutive_failures FROM agent_jobs WHERE id = ?1",
                     rusqlite::params![job_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .unwrap();
             let rearmed = after == "pending";
             assert_eq!(title, "New title", "{}: the edit itself is saved", label);
             assert_eq!(now, after, "{}", label);
             assert_eq!(archived, !rearmed, "{}: only a job made runnable again leaves the archive", label);
-            assert_eq!(last_error.is_none(), rearmed, "{}: only a job made runnable again drops its old failure", label);
+            assert_eq!((last_error, strikes), (None, 0), "{}: every save drops the old failure", label);
             let open_now: i64 = conn
                 .query_row("SELECT COUNT(*) FROM connection_consent_requests WHERE job_id = ?1 AND resolved_at IS NULL", rusqlite::params![job_id], |r| r.get(0))
                 .unwrap();
@@ -13547,7 +13550,7 @@ mod update_job_tests_3134_c26 {
             let superseded: i64 = conn
                 .query_row("SELECT COUNT(*) FROM connection_consent_requests WHERE job_id = ?1 AND resolution = 'superseded'", rusqlite::params![job_id], |r| r.get(0))
                 .unwrap();
-            assert_eq!(superseded == 1, rearmed && !open, "{}", label);
+            assert_eq!(superseded == 1, rearmed && !open && reason.is_some(), "{}", label);
             assert_eq!(events.load(Ordering::SeqCst) > before, rearmed, "{}: the page and the card are told", label);
         }
     }
@@ -23084,6 +23087,211 @@ mod schedule_family_tests_3050_pr4 {
         let all_rows: serde_json::Value = serde_json::from_str(&all_rows_str).unwrap();
         assert_eq!(all_rows.as_array().unwrap().len(), 2, "Home's scope='all' must see every job");
         teardown();
+    }
+
+    // ─── #1231: job times in local time, and reading one job ───────────────
+
+    /// Runs `test` again in a process of its own with New York's clock rules,
+    /// so the machine's zone and the other tests' threads play no part. True
+    /// in that process, where the test goes on to its checks.
+    fn in_new_york_1231(test: &str) -> bool {
+        const CHILD: &str = "PANE_TEST_ZONE_CHILD_1231";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let name = format!("{}::{}", module_path!().split_once("::").expect("crate name").1, test);
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([name.as_str(), "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            .output()
+            .expect("run the test again");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{}", text);
+        false
+    }
+
+    fn call_1231(app: &tauri::App<tauri::test::MockRuntime>, tool: &str, params: serde_json::Value, context: serde_json::Value) -> Result<serde_json::Value, String> {
+        let db = app.state::<DbState>();
+        execute_single_tool(tool, &params, &db, &Some(context), app.handle()).map(|out| serde_json::from_str(&out).expect("json"))
+    }
+
+    /// 14:55 in New York is 19:55 UTC in winter and 18:55 in summer. The agent
+    /// used to get the UTC time with no zone, and read it as local. Mutation:
+    /// drop the zone, or use today's offset for every date, and this reddens.
+    #[test]
+    #[serial]
+    fn agent_reads_job_times_in_local_time_with_the_offset_1231() {
+        if !in_new_york_1231("agent_reads_job_times_in_local_time_with_the_offset_1231") {
+            return;
+        }
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let home = serde_json::json!({ "dispatchAgentId": "captain" });
+        for (run_at, stored, told) in [
+            ("2027-01-22T14:55:00", "2027-01-22 19:55:00", "2027-01-22 14:55 (local time, UTC-05:00)"),
+            ("2027-07-22T14:55:00", "2027-07-22 18:55:00", "2027-07-22 14:55 (local time, UTC-04:00)"),
+        ] {
+            let made = call_1231(&app, "schedule_job", serde_json::json!({ "brief": "b", "kind": "job", "run_at": run_at }), home.clone()).unwrap();
+            assert_eq!(made["next_run_at"], told, "schedule_job");
+            let id = made["job_id"].as_str().expect("job id").to_string();
+            let in_db: String =
+                db.0.lock().unwrap().query_row("SELECT next_run_at FROM agent_jobs WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+            assert_eq!(in_db, stored, "storage is unchanged");
+            for scope in ["project", "all"] {
+                let rows = call_1231(&app, "list_jobs", serde_json::json!({ "scope": scope }), home.clone()).unwrap();
+                let row = rows.as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).expect("row").clone();
+                assert_eq!(row["next_run_at"], told, "list_jobs {}", scope);
+                assert!(row.get("run_at").is_none(), "the typed time is not given: {}", row);
+            }
+            db.0.lock().unwrap().execute("UPDATE agent_jobs SET status = 'done', started_at = ?1, finished_at = ?1 WHERE id = ?2", [stored, &id]).unwrap();
+            let one = call_1231(&app, "list_jobs", serde_json::json!({ "job_id": id }), home.clone()).unwrap();
+            assert_eq!((&one["next_run_at"], &one["last_run"]["at"]), (&serde_json::json!(told), &serde_json::json!(told)), "{}", one);
+        }
+    }
+
+    /// Control: the Jobs page makes a job through the same function and turns
+    /// the stored UTC time into local time itself.
+    #[test]
+    #[serial]
+    fn the_jobs_page_still_gets_utc_from_create_scheduled_job_1231() {
+        if !in_new_york_1231("the_jobs_page_still_gets_utc_from_create_scheduled_job_1231") {
+            return;
+        }
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let made = create_scheduled_job_impl(
+            "b".to_string(), "captain".to_string(), None, None, Some("2027-01-22T14:55".to_string()), None, None, &db, app.handle(),
+        )
+        .expect("made");
+        assert_eq!(made["next_run_at"], "2027-01-22 19:55:00");
+    }
+
+    fn add_row_1231(db: &State<DbState>, id: &str, session: &str, role: &str, content: &str, job_id: Option<&str>, at: &str) {
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, job_id) VALUES (?1, 'workspace', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, session, role, content, at, job_id],
+            )
+            .expect("row");
+    }
+
+    /// One job, with its brief and its newest own result. A later chat reply in
+    /// the job's session, the brief's own row, a request's card, and another
+    /// job's line are not its result. Long text is cut with a mark.
+    #[test]
+    #[serial]
+    fn list_jobs_job_id_returns_brief_and_last_result_1231() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let job = seed_job(&db, "Morning brief", "captain", "workspace");
+        let session: String =
+            db.0.lock().unwrap().query_row("SELECT session_id FROM agent_jobs WHERE id = ?1", [&job], |r| r.get(0)).unwrap();
+        let read = || call_1231(&app, "list_jobs", serde_json::json!({ "job_id": job }), serde_json::json!({})).unwrap();
+
+        let fresh = read();
+        assert_eq!((&fresh["id"], &fresh["title"], &fresh["brief"]), (&serde_json::json!(job), &serde_json::json!("Morning brief"), &serde_json::json!("brief")), "{}", fresh);
+        assert!(fresh["last_run"].is_null() && fresh["last_result"].is_null() && fresh["failure"].is_null(), "never run: {}", fresh);
+
+        add_row_1231(&db, "m1", &session, "assistant", "yesterday's report", Some(&job), "2026-01-01 07:00:00");
+        add_row_1231(&db, "m2", &session, "user", "the brief", Some(&job), "2026-01-02 07:00:00");
+        add_row_1231(&db, "m3", &session, "assistant", "today's report", Some(&job), "2026-01-02 07:00:01");
+        add_row_1231(&db, "m4", &session, "assistant", "a chat reply", None, "2026-01-02 08:00:00");
+        add_row_1231(&db, "m5", &session, "assistant", "Scheduled: another", Some("another-job"), "2026-01-02 08:00:01");
+        seed_ok_request(&db, &job);
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, synthetic, job_id, consent_request_id) \
+                 SELECT 'card', 'workspace', ?1, 'assistant', 'the card', '2026-01-02 09:00:00', 1, ?2, id FROM connection_consent_requests LIMIT 1",
+                [&session, &job],
+            )
+            .expect("card");
+        db.0.lock().unwrap().execute("UPDATE agent_jobs SET status = 'done', finished_at = '2026-01-02 07:00:01' WHERE id = ?1", [&job]).unwrap();
+        let ran = read();
+        assert_eq!(ran["last_result"], "today's report", "{}", ran);
+        assert_eq!(ran["last_run"]["outcome"], "finished", "{}", ran);
+        assert_eq!(ran["needs_ok"], serde_json::json!(true), "the row's own fields are there: {}", ran);
+
+        add_row_1231(&db, "m6", &session, "assistant", &"é".repeat(9_000), Some(&job), "2026-01-03 07:00:00");
+        db.0.lock().unwrap().execute("UPDATE agent_jobs SET brief = ?1 WHERE id = ?2", [&"b".repeat(9_000), &job]).unwrap();
+        let long = read();
+        for field in ["brief", "last_result"] {
+            let text = long[field].as_str().unwrap();
+            assert!(text.chars().count() < 9_000 && text.ends_with("characters]"), "{} is cut with a mark: {:?}", field, &text[text.len() - 30..]);
+        }
+
+        let missing = call_1231(&app, "list_jobs", serde_json::json!({ "job_id": "nope" }), serde_json::json!({})).unwrap_err();
+        assert_eq!(missing, "Job not found: nope");
+    }
+
+    /// Who may read which job. A project's chat and a project's background job
+    /// see that project's jobs only; Home and a Home job see any. A project's
+    /// job used to list Home's jobs by default, and every project's with `all`.
+    /// Mutation: read `projectId` alone and the job rows redden.
+    #[test]
+    #[serial]
+    fn a_project_job_cannot_list_or_read_another_projects_job_1231() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "agent-x", "anthropic");
+        let mine = make_project(&db, "Mine", "agent-x");
+        let other = make_project(&db, "Other", "agent-x");
+        let my_job = seed_job(&db, "My job", "agent-x", &mine);
+        let other_job = seed_job(&db, "Secret title", "agent-x", &other);
+        let home_job = seed_job(&db, "Home title", "agent-x", "workspace");
+        let read = |context: &serde_json::Value, params: serde_json::Value| call_1231(&app, "list_jobs", params, context.clone());
+
+        for (label, context) in [
+            ("a project's chat", serde_json::json!({ "projectId": mine })),
+            ("a project's job", serde_json::json!({ "jobProjectId": mine, "ownJobId": "x" })),
+        ] {
+            let rows = read(&context, serde_json::json!({})).unwrap();
+            let ids: Vec<&str> = rows.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, [my_job.as_str()], "{}: its own jobs only", label);
+            assert_eq!(read(&context, serde_json::json!({ "scope": "all" })).unwrap_err(), "list_jobs(scope='all') is only available from Home.", "{}", label);
+            assert_eq!(read(&context, serde_json::json!({ "job_id": my_job })).unwrap()["title"], "My job", "{}", label);
+            for id in [&other_job, &home_job] {
+                assert_eq!(
+                    read(&context, serde_json::json!({ "job_id": id })).unwrap_err(),
+                    "That job belongs to another project. Ask from that project's session or from Home.",
+                    "{}",
+                    label
+                );
+            }
+        }
+        for (label, context) in [
+            ("a Home chat", serde_json::json!({})),
+            ("a Home job", serde_json::json!({ "jobProjectId": "workspace", "ownJobId": "x" })),
+        ] {
+            assert_eq!(read(&context, serde_json::json!({ "scope": "all" })).unwrap().as_array().unwrap().len(), 3, "{}", label);
+            assert_eq!(read(&context, serde_json::json!({ "job_id": other_job })).unwrap()["title"], "Secret title", "{}", label);
+        }
+    }
+
+    /// The agent gets one fixed line for a failure, never the stored text,
+    /// which can hold ids and a service's own words.
+    #[test]
+    #[serial]
+    fn list_jobs_never_returns_raw_last_error_1231() {
+        let (app, _fs) = setup();
+        let db = app.state::<DbState>();
+        seed_agent(&db, "captain", "api");
+        let job = seed_job(&db, "Breaks", "captain", "workspace");
+        db.0.lock()
+            .unwrap()
+            .execute("UPDATE agent_jobs SET status = 'failed', finished_at = datetime('now'), last_error = 'job 41f2: RAW-TEXT for agent secret-id' WHERE id = ?1", [&job])
+            .unwrap();
+        for params in [serde_json::json!({}), serde_json::json!({ "scope": "all" }), serde_json::json!({ "job_id": job })] {
+            let out = call_1231(&app, "list_jobs", params.clone(), serde_json::json!({})).unwrap();
+            assert!(!out.to_string().contains("RAW-TEXT") && !out.to_string().contains("last_error"), "{}: {}", params, out);
+        }
+        let one = call_1231(&app, "list_jobs", serde_json::json!({ "job_id": job }), serde_json::json!({})).unwrap();
+        assert_eq!((&one["failure"], &one["last_run"]["outcome"]), (&serde_json::json!("Pane could not run this job."), &serde_json::json!("failed")), "{}", one);
     }
 
     /// Flagged addition (not in the task's named list, logically required by
