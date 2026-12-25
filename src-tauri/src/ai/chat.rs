@@ -11538,10 +11538,9 @@ fn insert_continuation_messages(
 /// ruling): this turn's coarse outcome, for `agent_jobs.status`/
 /// `finished_at` (the scheduler's post-completion hook, `ai::scheduler::
 /// scheduler_tick`) and for deciding whether report-back content should
-/// read as success or failure. `Ceiling`/`NoProgressTimeout` remain
-/// folded into `Done` (the model produced SOME real output, the turn
-/// just ran out of budget/progress — not a user action, not a hard
-/// error). `Stopped` is now its OWN variant, split out of `Done`:
+/// read as success or failure. `Ceiling`/`NoProgressTimeout` were folded
+/// into `Done` until #1219 (Matt, Dec 22): they are `NotDone` now, except in
+/// a wake-up. `Stopped` is its OWN variant, split out of `Done`:
 /// Reed's PR 8 scope audit §10 found `agent_jobs.status` NEVER wrote
 /// `'stopped'` in production — a job-bound turn the user stopped via the
 /// Stop button fell through to `Done`, indistinguishable from a real
@@ -11557,6 +11556,56 @@ pub(crate) enum JobOutcome {
     /// Maps to `agent_jobs.status = 'stopped'` — a real terminal state,
     /// distinct from both `Done` (success) and `Failed` (provider error).
     Stopped,
+    /// #1219: the run ended without doing its work, and no provider error
+    /// ended it. A one-time job ends `failed` and waits for the user; a
+    /// repeating one is marked and runs again. Never a strike.
+    NotDone(NotDoneReason),
+}
+
+/// #1219: why a run did not do its work, when no provider error ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotDoneReason {
+    TimedOut,
+    Limit,
+    AgentSaidSo,
+    Empty,
+}
+
+/// #1219: what is known about a run when it ends. Every field but
+/// `reported_not_done` is Pane's own fact.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RunFacts {
+    pub stopped: bool,
+    pub provider_error: bool,
+    pub timed_out: bool,
+    pub at_limit: bool,
+    pub reported_not_done: bool,
+    /// No reply and no tool calls.
+    pub empty: bool,
+}
+
+/// #1219: the one place a run's end becomes its outcome. Pane's own facts come
+/// first, so the agent's report can only turn a run that would read `Done` into
+/// one that was not done; it can never raise an outcome or hide a fact. A
+/// wake-up (`wake`) is a turn in the user's own chat and keeps the old mapping.
+pub(crate) fn resolve_job_outcome(facts: RunFacts, wake: bool) -> JobOutcome {
+    if facts.stopped {
+        JobOutcome::Stopped
+    } else if facts.provider_error {
+        JobOutcome::Failed
+    } else if wake {
+        JobOutcome::Done
+    } else if facts.timed_out {
+        JobOutcome::NotDone(NotDoneReason::TimedOut)
+    } else if facts.at_limit {
+        JobOutcome::NotDone(NotDoneReason::Limit)
+    } else if facts.reported_not_done {
+        JobOutcome::NotDone(NotDoneReason::AgentSaidSo)
+    } else if facts.empty {
+        JobOutcome::NotDone(NotDoneReason::Empty)
+    } else {
+        JobOutcome::Done
+    }
 }
 
 /// §5/§6 (#3050 PR 5): `run_agent_loop`'s return value — grew from a bare
@@ -11776,6 +11825,10 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
         // for "the turn ended in a hard provider error" vs. any other exit.
         // Read at the function's own return to build `AgentLoopResult.outcome`.
         let mut had_provider_error = false;
+        // #1219: the agent called `report_job_not_done`, and: the run ended
+        // with no reply and no tool calls. Read with the flag above.
+        let mut reported_not_done = false;
+        let mut ended_empty = false;
         // §36.2.1 (#3050 PR 3) — set at reset-2 (the only site reachable when
         // this iteration's `tool_calls` was non-empty; see that site's own
         // comment). Read by the auto-continue branch below: per Reed's scope
@@ -12547,6 +12600,7 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             // the genuinely-unusual case where that text is
                             // empty — it never overwrites real model output.
                             if accumulated_text.trim().is_empty() {
+                                ended_empty = all_tool_calls.is_empty();
                                 let names = completed_tool_names(&all_tool_calls);
                                 accumulated_text.push_str(&build_stop_fallback_message(
                                     &AgentExitKind::CleanCompletion,
@@ -12764,6 +12818,18 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                             );
                             tool_results_log.push("⚠️ Not available in a background job.".to_string());
                             tool_results_for_provider.push("Not available in a background job.".to_string());
+                            continue;
+                        }
+
+                        // #1219: a job's agent says the job was not done. It takes no
+                        // text and writes nothing: one flag, read when the run ends.
+                        // Only a job is ever offered it, so in a chat the dispatch
+                        // gate above has already refused the call.
+                        if tool_policy.proactive && tool_call.name == crate::ai::tools::REPORT_JOB_NOT_DONE {
+                            eprintln!("[JOB-OUTCOME] the agent reported that its job was not done");
+                            reported_not_done = true;
+                            tool_results_log.push("⚠️ Reported that this job was not done.".to_string());
+                            tool_results_for_provider.push("Noted. Say why in your final reply.".to_string());
                             continue;
                         }
 
@@ -14479,13 +14545,17 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
             // provider error that happens to race with a Stop click is
             // still a Stop from the user's point of view) — checked
             // first, same ordering.
-            outcome: if matches!(loop_exit_kind, Some(AgentExitKind::Stopped { .. })) {
-                JobOutcome::Stopped
-            } else if had_provider_error {
-                JobOutcome::Failed
-            } else {
-                JobOutcome::Done
-            },
+            outcome: resolve_job_outcome(
+                RunFacts {
+                    stopped: matches!(loop_exit_kind, Some(AgentExitKind::Stopped { .. })),
+                    provider_error: had_provider_error,
+                    timed_out: matches!(loop_exit_kind, Some(AgentExitKind::NoProgressTimeout { .. })),
+                    at_limit: matches!(loop_exit_kind, Some(AgentExitKind::Ceiling { .. })),
+                    reported_not_done,
+                    empty: ended_empty,
+                },
+                context_clone.as_ref().is_some_and(|c| c["jobKind"] == "wake"),
+            ),
         }
 }
 
@@ -25702,8 +25772,8 @@ mod tests_1030_prompt_parts {
 
     /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
     /// measured with Pane's Claude ratio. Measured figure and ceiling are named
-    /// in the PR body: measured 7,567 tokens (#1104; 7,479 before it added
-    /// `show_view`'s `folder_id`), ceiling 7,813 (same small-headroom
+    /// in the PR body: measured 7,786 tokens (#1231; 7,762 before it added
+    /// `list_jobs`'s `job_id`), ceiling 7,813 (same small-headroom
     /// convention as the prompt guard).
     const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_813;
 
@@ -26227,7 +26297,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "5f8874246db36f159af52374ef2f4e0fc7018af5af750d74155767d2cc1aefb9",
+            "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -29022,5 +29092,48 @@ mod tests_1215_place {
             assert!(src.contains(&from), "sanity: {}", from);
             assert_ne!(unchecked_views(&src.replacen(&from, &to, 1)), Vec::<String>::new(), "{} -> {}", from, to);
         }
+    }
+}
+
+/// #1219: what a run's end becomes, and who may say so.
+#[cfg(test)]
+mod tests_1219_job_outcome {
+    use super::*;
+
+    /// Pane's own facts come first, in this order, and the agent's report can
+    /// only turn a run that would read Done into one that was not done. A
+    /// wake-up keeps today's mapping. Mutation: move any line and this reddens.
+    #[test]
+    fn resolve_job_outcome_order_1219() {
+        let all = RunFacts { stopped: true, provider_error: true, timed_out: true, at_limit: true, reported_not_done: true, empty: true };
+        let not_done = JobOutcome::NotDone;
+        let steps: [(RunFacts, JobOutcome, JobOutcome); 7] = [
+            (all, JobOutcome::Stopped, JobOutcome::Stopped),
+            (RunFacts { stopped: false, ..all }, JobOutcome::Failed, JobOutcome::Failed),
+            (RunFacts { stopped: false, provider_error: false, ..all }, not_done(NotDoneReason::TimedOut), JobOutcome::Done),
+            (RunFacts { at_limit: true, reported_not_done: true, empty: true, ..RunFacts::default() }, not_done(NotDoneReason::Limit), JobOutcome::Done),
+            (RunFacts { reported_not_done: true, empty: true, ..RunFacts::default() }, not_done(NotDoneReason::AgentSaidSo), JobOutcome::Done),
+            (RunFacts { empty: true, ..RunFacts::default() }, not_done(NotDoneReason::Empty), JobOutcome::Done),
+            (RunFacts::default(), JobOutcome::Done, JobOutcome::Done),
+        ];
+        for (facts, job, wake) in steps {
+            assert_eq!(resolve_job_outcome(facts, false), job, "{:?}", facts);
+            assert_eq!(resolve_job_outcome(facts, true), wake, "wake: {:?}", facts);
+        }
+    }
+
+    /// Control: in a chat the tool is not offered, so a call to it is refused
+    /// at the one gate every call passes, and the dispatcher does not know it.
+    #[test]
+    fn report_job_not_done_is_refused_in_a_chat_1219() {
+        for runtime in ["anthropic", "openrouter", "venice", "ollama", "openclaw"] {
+            let offered: std::collections::HashSet<String> =
+                get_pane_tools_for_runtime(runtime, false, true, false).into_iter().map(|t| t.name).collect();
+            assert!(check_tool_offered(&offered, "report_job_not_done").is_err(), "{}", runtime);
+        }
+        let app = tauri::test::mock_app();
+        let db = DbState::new_empty_for_test();
+        let refused = execute_single_tool("report_job_not_done", &serde_json::json!({}), &db, &None, app.handle()).expect_err("no such tool");
+        assert!(refused.starts_with("Unknown tool"), "{}", refused);
     }
 }

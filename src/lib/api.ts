@@ -544,8 +544,8 @@ export async function consentRequestDismiss(requestId: string): Promise<void> {
   return invoke('consent_request_dismiss', { requestId });
 }
 
-/** "Dismiss" on a blocked job's row (#1219, §41.9): closes that job's open blocked requests, so the
- *  job moves to Done. Never answers a request for an OK. */
+/** "Dismiss" on a blocked or failed job's row (#1219, §41.9): closes that job's open blocked requests
+ *  and clears its failure, so a finished job moves to Done. Never answers a request for an OK. */
 export async function consentDismissBlocked(jobId: string): Promise<void> {
   return invoke('consent_dismiss_blocked', { jobId });
 }

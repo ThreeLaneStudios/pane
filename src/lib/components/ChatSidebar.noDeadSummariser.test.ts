@@ -24,3 +24,11 @@ describe('#1002 T2: ChatSidebar.svelte has no dead summariser code', () => {
     expect(source).toContain('getMemoryContext');
   });
 });
+
+// #1251: the memory review window could never open (nothing set its state), so no render test can fail on it.
+describe('#1251: ChatSidebar.svelte has no unreachable memory review window', () => {
+  const source = readFileSync(resolve(__dirname, 'ChatSidebar.svelte'), 'utf8');
+  it.each(['pendingSynthesis', 'showSynthesisReview', 'Memory Synthesis Review', 'modal-overlay'])('does not mention %s', (needle) => {
+    expect(source).not.toContain(needle);
+  });
+});

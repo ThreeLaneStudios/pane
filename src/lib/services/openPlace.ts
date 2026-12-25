@@ -21,6 +21,7 @@ import { canvasState, type CanvasState } from '$lib/stores/canvas';
 import { activeChatThreadId, activeSessionOrigin, activeSessionProjectId, jobSessionBackTarget, projects } from '$lib/stores/app';
 import { HOME_PROJECT_ID, placeOf } from '$lib/stores/sessionGroups';
 import { deskItemKey, navigateTo, type NavigateOptions } from '$lib/services/navigation';
+import { withoutClaim } from '$lib/services/deskClaim';
 import { openSessionInChat } from '$lib/services/openInChat';
 import { isJobSessionOrigin, projectGone } from '$lib/services/openSession';
 import { deskProjectForStamp } from '$lib/utils/deskStamp';
@@ -124,7 +125,7 @@ let agentIsOpening = false;
 export function openedByAgent<T>(run: () => T): T {
   agentIsOpening = true;
   try {
-    return run();
+    return withoutClaim(run);
   } finally {
     agentIsOpening = false;
   }

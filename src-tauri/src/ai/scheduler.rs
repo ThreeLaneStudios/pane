@@ -4018,7 +4018,7 @@ mod get_embeddings_counts_tests {
 use crate::ai::chat::{
     build_messages_with_context_for_runtime, create_session_internal, default_system_prompt,
     resolve_model_for_message, run_agent_loop, AgentLoopInputs,
-    ContinuePolicy, JobOutcome, TurnOrigin,
+    ContinuePolicy, JobOutcome, NotDoneReason, TurnOrigin,
 };
 use crate::ai::provider::ChatMessage;
 use crate::ai::runtime_constants::{
@@ -4497,6 +4497,20 @@ fn parse_stored_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
 }
 
+/// #1231: the one way a job time reaches an agent: local wall-clock time with
+/// the offset of that date, so it is right across a clock change. Takes a stored
+/// UTC time only, never the `run_at` the user typed. `None` for text that is not
+/// a stored time.
+pub(crate) fn job_time_for_agent(stored_utc: &str) -> Option<String> {
+    match parse_stored_datetime(stored_utc) {
+        Ok(at) => Some(at.with_timezone(&Local).format("%Y-%m-%d %H:%M (local time, UTC%:z)").to_string()),
+        Err(e) => {
+            eprintln!("[SCHEDULER] job_time_for_agent: {}", e);
+            None
+        }
+    }
+}
+
 /// Pure form of the "missed" decision in `recompute_recurrence` (#785): true
 /// when the first firing of `cron` after `old_next` is already due at `now`,
 /// meaning at least one scheduled firing was skipped. A cron that cannot be
@@ -4969,20 +4983,42 @@ fn sql_list(words: &[&str]) -> String {
 }
 
 /// #939, #1216, #1219 (spec runtime.md 36.3.8, mcp-and-secrets.md 41.9): the
-/// SQL for "this finished job is waiting on the user": it ended `done` or
-/// `failed`, it does not run again on its own, and it has an open request of
-/// either reason. The job's status is not changed, so it is never claimed; the
-/// open request alone keeps it in Active. `alias` is the job's table or alias
-/// in the query, never user input. One definition for the page's
-/// `waiting_on_you` field, the archive, Run now, and Edit.
+/// SQL for "this finished job is waiting on the user", for one of two reasons.
+/// It ended `done` or `failed`, does not run again on its own, and has an open
+/// request of either reason. Or it ended `failed` and the user has not dealt
+/// with the failure yet (`last_error`), which includes a repeating job that
+/// stopped after three failures (Matt, Dec 25) and never a helper or wake-up.
+/// The job's status is not changed, so it is never claimed. `alias` is the
+/// job's table or alias in the query, never user input. One definition for the
+/// page's `waiting_on_you` field, the archive, Run now, and Edit.
 pub(crate) fn waiting_on_you_sql(alias: &str) -> String {
     let id = format!("{}.id", alias);
     format!(
-        "({alias}.status IN ('done', 'failed') AND {alias}.kind NOT IN ({}) AND ({} OR {}))",
+        "(({alias}.status IN ('done', 'failed') AND {alias}.kind NOT IN ({}) AND ({} OR {})) \
+          OR ({alias}.status = 'failed' AND {alias}.last_error IS NOT NULL AND {alias}.kind NOT IN ({})))",
         sql_list(&REPEATING_KINDS),
         needs_ok_sql(&id),
-        blocked_sql(&id)
+        blocked_sql(&id),
+        sql_list(&HELPER_KINDS)
     )
+}
+
+/// #1219: the SQL for "Run now or a saved Edit makes this finished job runnable
+/// again": it waits on the user and is not a helper or wake-up job.
+pub(crate) fn rearmable_sql(alias: &str) -> String {
+    format!("({} AND {alias}.kind NOT IN ({}))", waiting_on_you_sql(alias), sql_list(&HELPER_KINDS))
+}
+
+/// #1219: Dismiss on a failed job. Clears the mark of its last failure and
+/// nothing else, so a finished job leaves Active for Done and a repeating one
+/// keeps its strikes. Nothing to clear is not an error.
+pub(crate) fn clear_last_failure(conn: &rusqlite::Connection, job_id: &str) -> Result<(), rusqlite::Error> {
+    let cleared = conn.execute(
+        "UPDATE agent_jobs SET last_error = NULL, updated_at = datetime('now') WHERE id = ?1 AND last_error IS NOT NULL",
+        params![job_id],
+    )?;
+    eprintln!("[clear_last_failure] job_id={} cleared={}", job_id, cleared);
+    Ok(())
 }
 
 /// Matt's addition (not in Reed's scope — a direct ask, PR 5): "chips show
@@ -5056,6 +5092,7 @@ pub(crate) fn job_run_outcome_for(outcome: JobOutcome) -> &'static str {
         JobOutcome::Done => "finished",
         JobOutcome::Failed => "failed",
         JobOutcome::Stopped => "stopped",
+        JobOutcome::NotDone(_) => "failed",
     }
 }
 
@@ -5376,6 +5413,9 @@ fn read_scheduled_jobs(conn: &rusqlite::Connection) -> Result<Vec<serde_json::Va
                 "waiting_on_you": row.get::<_, bool>(19)?,
                 // #1219: it called a tool no background job can use.
                 "blocked": row.get::<_, bool>(20)?,
+                // #1219: why its last run did not do its work, as a code. The
+                // page's words come from this, never from the stored text.
+                "failure": row.get::<_, Option<String>>(11)?.map(|text| RunFailure::from_stored(&text).code()),
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -5562,8 +5602,8 @@ fn sweep_archivable_jobs(conn: &rusqlite::Connection) {
 /// `done`, `failed`, `cancelled`, `sent`) is left alone — same
 /// "no meaning" status-guard shape `pause_job`/`resume_job`
 /// (`ai/tools.rs::execute_pause_job`/`execute_resume_job`) already use.
-/// #1219: one exception, a finished one-time job that waits only because it
-/// was blocked. #1204: a helper or wake-up job is refused, as the page offers
+/// #1219: one exception, a finished job that waits because it was blocked or
+/// failed, and needs no OK. #1204: a helper or wake-up job is refused, as the page offers
 /// no Run now for one.
 ///
 /// #820: after the update succeeds (and the DB lock is released), it wakes
@@ -5588,13 +5628,13 @@ pub fn run_job_now(job_id: String, db: State<DbState>, wake: State<SchedulerWake
     Ok(())
 }
 
-/// Whether the job finished and waits on the user only because it was blocked
-/// (#1219). One that also needs an OK is not: it would only be refused again.
-fn waits_only_on_a_block(conn: &rusqlite::Connection, job_id: &str) -> Result<bool, String> {
+/// Whether the job finished, waits on the user, and needs no OK: it was blocked
+/// or it failed (#1219). One that needs an OK would only be refused again.
+fn waits_and_needs_no_ok(conn: &rusqlite::Connection, job_id: &str) -> Result<bool, String> {
     conn.query_row(
         &format!(
-            "SELECT COUNT(*) FROM agent_jobs WHERE id = ?1 AND kind = 'once' AND {} AND NOT {}",
-            waiting_on_you_sql("agent_jobs"),
+            "SELECT COUNT(*) FROM agent_jobs WHERE id = ?1 AND {} AND NOT {}",
+            rearmable_sql("agent_jobs"),
             needs_ok_sql("agent_jobs.id")
         ),
         params![job_id],
@@ -5604,17 +5644,21 @@ fn waits_only_on_a_block(conn: &rusqlite::Connection, job_id: &str) -> Result<bo
     .map_err(|e| format!("run_job_now: lookup failed for {}: {}", job_id, e))
 }
 
-/// Make a one-time job that ended on its own runnable again: `pending`, due
-/// now, and out of the archive. The one re-arm, shared by Run now on a blocked
-/// job (#1219) and Run job again (§41.7). Its open blocked request is closed by
-/// the claim, as at every run's start.
-fn rearm_finished_once_job(conn: &rusqlite::Connection, job_id: &str) -> Result<(), String> {
+/// Make a job that ended on its own runnable again: `pending`, due now, out of
+/// the archive, and with no failure mark and no strikes, so a repeating job
+/// that stopped after three failures starts a new count. The one re-arm, shared
+/// by Run now on a blocked or failed job (#1219) and Run job again (§41.7),
+/// which decide which jobs it is for. Its open blocked request is closed by the
+/// claim, as at every run's start.
+fn rearm_finished_job(conn: &rusqlite::Connection, job_id: &str) -> Result<(), String> {
     let updated = conn
         .execute(
             &format!(
                 "UPDATE agent_jobs SET status = 'pending', next_run_at = datetime('now'), \
+                        last_error = NULL, consecutive_failures = 0, last_failed_at = NULL, \
                         archived_at = NULL, updated_at = datetime('now') \
-                 WHERE id = ?1 AND kind = 'once' AND status IN ({})",
+                 WHERE id = ?1 AND kind NOT IN ({}) AND status IN ({})",
+                sql_list(&HELPER_KINDS),
                 sql_list(&RUN_ONCE_MORE_REARM_STATUSES)
             ),
             params![job_id],
@@ -5623,7 +5667,7 @@ fn rearm_finished_once_job(conn: &rusqlite::Connection, job_id: &str) -> Result<
     if updated == 0 {
         return Err(format!("job {} changed while it was being re-armed", job_id));
     }
-    eprintln!("[rearm_finished_once_job] job_id={} pending and due now", job_id);
+    eprintln!("[rearm_finished_job] job_id={} pending and due now", job_id);
     Ok(())
 }
 
@@ -5644,8 +5688,8 @@ pub(crate) fn run_job_now_on(conn: &rusqlite::Connection, job_id: &str) -> Resul
         )
         .map_err(|e| format!("run_job_now failed for {}: {}", job_id, e))?;
     if updated == 0 {
-        if waits_only_on_a_block(conn, job_id)? {
-            return rearm_finished_once_job(conn, job_id);
+        if waits_and_needs_no_ok(conn, job_id)? {
+            return rearm_finished_job(conn, job_id);
         }
         let exists: bool = conn
             .query_row("SELECT COUNT(*) FROM agent_jobs WHERE id = ?1", params![job_id], |row| row.get::<_, i64>(0))
@@ -5717,7 +5761,7 @@ pub(crate) fn run_job_once_more(conn: &rusqlite::Connection, job_id: &str) -> Re
         eprintln!("[run_job_once_more] job_id={} is '{}', not re-armed", job_id, status);
         return Err(format!("This job was {}, so it can't be run again from here.", status));
     }
-    rearm_finished_once_job(conn, job_id).map_err(|e| format!("run_job_once_more: {}", e))?;
+    rearm_finished_job(conn, job_id).map_err(|e| format!("run_job_once_more: {}", e))?;
     eprintln!("[run_job_once_more] job_id={} re-armed from '{}' and due now", job_id, status);
     Ok(RunOnceMoreOutcome::Started)
 }
@@ -5849,6 +5893,90 @@ pub(crate) async fn wait_for_running_job_to_stop_with(
 const JOB_FAILED_ERROR_TEXT: &str =
     "provider error — see the job's own transcript/report-back text for detail";
 
+/// #1219: why a job's last run did not do its work. The one list of reasons:
+/// what is stored in `agent_jobs.last_error` (`text`), the code the Jobs page
+/// gets (`code`, whose words are in `scheduledPanel.ts`), and the line the agent
+/// gets (`line`). The mark is set when a run did not do its work and cleared
+/// when the user deals with it or a later run does its work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunFailure {
+    ProviderError,
+    NotDone,
+    TimedOut,
+    Limit,
+    Empty,
+    EndedUnexpectedly,
+    LeftRunning,
+    /// The job could not start, or any text Pane does not know. The stored text
+    /// is the reason itself, which can hold ids, so it is never passed on.
+    CouldNotRun,
+}
+
+impl RunFailure {
+    /// Every reason stored as one fixed text.
+    const FIXED: [RunFailure; 7] = [
+        RunFailure::ProviderError,
+        RunFailure::NotDone,
+        RunFailure::TimedOut,
+        RunFailure::Limit,
+        RunFailure::Empty,
+        RunFailure::EndedUnexpectedly,
+        RunFailure::LeftRunning,
+    ];
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            RunFailure::ProviderError => JOB_FAILED_ERROR_TEXT,
+            RunFailure::NotDone => "the agent reported that the job was not done",
+            RunFailure::TimedOut => "the run stopped after no progress",
+            RunFailure::Limit => "the run reached its tool-call limit",
+            RunFailure::Empty => "the run ended with no reply and no tool calls",
+            RunFailure::EndedUnexpectedly => RUN_ENDED_UNEXPECTEDLY_TEXT,
+            RunFailure::LeftRunning => JOB_LEFT_RUNNING_AT_CLOSE_TEXT,
+            RunFailure::CouldNotRun => "the job could not start",
+        }
+    }
+
+    pub(crate) fn from_stored(text: &str) -> Self {
+        Self::FIXED.into_iter().find(|f| f.text() == text).unwrap_or(RunFailure::CouldNotRun)
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            RunFailure::ProviderError => "failed",
+            RunFailure::NotDone => "not_done",
+            RunFailure::TimedOut => "timed_out",
+            RunFailure::Limit => "limit",
+            RunFailure::Empty => "empty",
+            RunFailure::EndedUnexpectedly | RunFailure::LeftRunning => "interrupted",
+            RunFailure::CouldNotRun => "could_not_run",
+        }
+    }
+
+    pub(crate) fn line(self) -> &'static str {
+        match self {
+            RunFailure::ProviderError => "The run failed. Open the session to see why.",
+            RunFailure::NotDone => "The agent said it could not do this. Open the session to see why.",
+            RunFailure::TimedOut => "The run stopped because nothing happened for too long.",
+            RunFailure::Limit => "The run reached its limit of tool calls before it finished.",
+            RunFailure::Empty => "The run ended without doing anything.",
+            RunFailure::EndedUnexpectedly | RunFailure::LeftRunning => "The run was cut off before it finished.",
+            RunFailure::CouldNotRun => "Pane could not run this job.",
+        }
+    }
+}
+
+impl From<NotDoneReason> for RunFailure {
+    fn from(reason: NotDoneReason) -> Self {
+        match reason {
+            NotDoneReason::TimedOut => RunFailure::TimedOut,
+            NotDoneReason::Limit => RunFailure::Limit,
+            NotDoneReason::AgentSaidSo => RunFailure::NotDone,
+            NotDoneReason::Empty => RunFailure::Empty,
+        }
+    }
+}
+
 /// §6 (#3050 PR 5); §36.3.4 Matt's ruling (#3050 PR 8): the ONE place an
 /// API-runtime job turn's `JobOutcome` becomes `agent_jobs.status` —
 /// extracted out of `scheduler_tick`'s post-completion bookkeeping block
@@ -5887,6 +6015,8 @@ pub(crate) fn write_job_terminal_status_with_reason(
         // terminal state, no longer silently folded into `'done'` (Reed's
         // PR 8 scope audit §10's named gap).
         JobOutcome::Stopped => ("stopped", None),
+        // #1219: a run that did not do its work ends `failed`, with why.
+        JobOutcome::NotDone(reason) => ("failed", Some(RunFailure::from(reason).text())),
     };
     if let Err(e) = conn.execute(
         "UPDATE agent_jobs SET status = ?1, finished_at = datetime('now'), updated_at = datetime('now'), last_error = ?2 WHERE id = ?3",
@@ -5941,8 +6071,13 @@ pub(crate) fn write_job_terminal_status_with_reason(
 /// - `Stopped`: not part of the ladder (a user-initiated Stop is not a
 ///   transport failure) — passed straight through to
 ///   `write_job_terminal_status`, unchanged.
-/// - #833: the row is `running` for the whole run, so `Done` and a strike
-///   below the third also return it to `pending` (`END_REPEATING_RUN_SQL`).
+/// - `NotDone` (#1219): not a strike, so an agent's word can never stop a
+///   repeating job. The count and its start stay as they are.
+/// - #833: the row is `running` for the whole run, so `Done`, `NotDone`, and a
+///   strike below the third also return it to `pending`
+///   (`END_REPEATING_RUN_SQL`).
+/// - #1219: every one of these writes `last_error` in its one UPDATE: `Done`
+///   clears it, the others say why.
 ///
 /// Returns `(status_word, Option<(attempt, max_attempts, terminal,
 /// streak_started_at)>)`. The second element is `Some` only on a `Failed`
@@ -5971,8 +6106,8 @@ pub(crate) fn settle_recurring_job_outcome(
 const END_REPEATING_RUN_SQL: &str =
     "status = CASE WHEN status = 'running' THEN 'pending' ELSE status END, finished_at = datetime('now')";
 
-/// #772: `settle_recurring_job_outcome`, with the reason stored in
-/// `last_error` if this failure is the terminal strike. `None` stores
+/// #772: `settle_recurring_job_outcome`, with the reason a `Failed` run stores
+/// in `last_error`, on every strike (#1219). `None` stores
 /// `JOB_FAILED_ERROR_TEXT`.
 pub(crate) fn settle_recurring_job_outcome_with_reason(
     conn: &rusqlite::Connection,
@@ -5982,9 +6117,18 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
 ) -> (&'static str, Option<(i64, i64, bool, String)>) {
     match outcome {
         JobOutcome::Stopped => (write_job_terminal_status(conn, job_id, outcome), None),
+        JobOutcome::NotDone(reason) => {
+            if let Err(e) = conn.execute(
+                &format!("UPDATE agent_jobs SET {}, last_error = ?1, updated_at = datetime('now') WHERE id = ?2", END_REPEATING_RUN_SQL),
+                params![RunFailure::from(reason).text(), job_id],
+            ) {
+                eprintln!("[SCHEDULER] job {}: failed to record a run that was not done: {}", job_id, e);
+            }
+            ("pending", None)
+        }
         JobOutcome::Done => {
             if let Err(e) = conn.execute(
-                &format!("UPDATE agent_jobs SET {}, consecutive_failures = 0, last_failed_at = NULL, updated_at = datetime('now') WHERE id = ?1", END_REPEATING_RUN_SQL),
+                &format!("UPDATE agent_jobs SET {}, consecutive_failures = 0, last_failed_at = NULL, last_error = NULL, updated_at = datetime('now') WHERE id = ?1", END_REPEATING_RUN_SQL),
                 params![job_id],
             ) {
                 eprintln!(
@@ -6015,24 +6159,25 @@ pub(crate) fn settle_recurring_job_outcome_with_reason(
                 prior_last_failed_at.unwrap_or_else(|| now.clone())
             };
             let terminal = new_count >= RUNTIME_MAX_CONSECUTIVE_FAILURES;
+            let reason = failed_reason.unwrap_or(JOB_FAILED_ERROR_TEXT);
 
             let write_result = if terminal {
                 conn.execute(
                     "UPDATE agent_jobs SET status = 'failed', consecutive_failures = ?1, finished_at = datetime('now'), updated_at = datetime('now'), last_error = ?2 WHERE id = ?3",
-                    params![new_count, failed_reason.unwrap_or(JOB_FAILED_ERROR_TEXT), job_id],
+                    params![new_count, reason, job_id],
                 )
             } else if prior_count == 0 {
                 // First failure of a new streak — set last_failed_at too.
                 conn.execute(
-                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, last_failed_at = ?2, updated_at = datetime('now') WHERE id = ?3", END_REPEATING_RUN_SQL),
-                    params![new_count, streak_started_at, job_id],
+                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, last_failed_at = ?2, last_error = ?3, updated_at = datetime('now') WHERE id = ?4", END_REPEATING_RUN_SQL),
+                    params![new_count, streak_started_at, reason, job_id],
                 )
             } else {
                 // 2nd/3rd-of-3 failure of an ONGOING streak — count only,
                 // last_failed_at deliberately untouched (see above).
                 conn.execute(
-                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, updated_at = datetime('now') WHERE id = ?2", END_REPEATING_RUN_SQL),
-                    params![new_count, job_id],
+                    &format!("UPDATE agent_jobs SET {}, consecutive_failures = ?1, last_error = ?2, updated_at = datetime('now') WHERE id = ?3", END_REPEATING_RUN_SQL),
+                    params![new_count, reason, job_id],
                 )
             };
             if let Err(e) = write_result {
@@ -6085,6 +6230,8 @@ pub(crate) fn is_idle_heartbeat_reply(reply: &str) -> bool {
 /// job's own session.
 ///
 /// - `Failed`: always the failure bell, for every kind, as before.
+/// - `NotDone` (#1219): the failure bell too, except when this run raised a
+///   consent request, whose bell already says why it could not go on.
 /// - `Stopped`: none; the user stopped it.
 /// - `Done`: `Finished`, except none for a `wake` run (the agent resuming
 ///   its own chat), none when the job's own session is on screen
@@ -6101,6 +6248,7 @@ pub(crate) fn decide_job_run_notification(
     match outcome {
         JobOutcome::Failed => Some(JobRunBell::Failed),
         JobOutcome::Stopped => None,
+        JobOutcome::NotDone(_) => (!consent_raised).then_some(JobRunBell::Failed),
         JobOutcome::Done => {
             if kind == "wake" || session_open || consent_raised {
                 return None;
@@ -6236,9 +6384,10 @@ fn dispatch_failure_reason(error: &str) -> String {
 /// run uses: a `once`/`spawn`/`wake` job ends `failed`; a `recurring` or
 /// `heartbeat` job takes one strike on the three-strike ladder and stays
 /// scheduled. The bell is the existing `job_failed` one: keyed
-/// `job_failed:{job_id}:dispatch` for a single-shot job, or the streak's own
-/// key for a repeating one. Its text is `DISPATCH_FAILURE_BELL_BODY`; the real
-/// reason is kept in the job's `last_error` (terminal case) and the log.
+/// `job_failed:{job_id}:{run_id}` for a single-shot job, so a second failure
+/// rings again (#1219), or the streak's own key for a repeating one. Its text is
+/// `DISPATCH_FAILURE_BELL_BODY`; the real reason is kept in the job's
+/// `last_error` and the log.
 fn record_dispatch_failure<R: tauri::Runtime>(
     db: &Arc<Mutex<DbConn>>,
     app: &tauri::AppHandle<R>,
@@ -6279,7 +6428,7 @@ fn record_dispatch_failure<R: tauri::Runtime>(
 
     emit_chip_changed(app, &job.id, chip_target, status);
     let (attempt, max_attempts, terminal, streak_key) =
-        ladder_failure.unwrap_or_else(|| (1, 1, true, "dispatch".to_string()));
+        ladder_failure.unwrap_or_else(|| (1, 1, true, job.run_id.clone()));
     crate::notifications::emit_or_update_job_failed_notification(
         app,
         &DbState(db.clone()),
@@ -7818,7 +7967,7 @@ pub(crate) fn allowed_since_last_run_note(names: &[String]) -> Option<String> {
 
 /// #940: the model-only statement that a job turn is a background job run.
 /// Private on purpose: `chat.rs` must not be able to reference it.
-const JOB_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now.";
+const JOB_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now. If you could not do what the brief asks, or did only part of it, call report_job_not_done once before your final reply, and say why in that reply.";
 const WAKE_RUN_STATEMENT_940: &str = "This turn is a background job run. Pane started it because one or more jobs from this chat finished. The last message holds their results, not a message typed in chat.";
 
 /// #1041: the fixed label a job's kind prints under. A kind outside the known
@@ -7986,6 +8135,11 @@ async fn prepare_job_dispatch<R: tauri::Runtime>(
         if crate::ai::tools::any_connection_available(&conn) {
             tools.extend(crate::ai::tools::connection_tool_defs());
         }
+    }
+    // #1219: every kind that gets `JOB_RUN_STATEMENT_940`, which names this
+    // tool. A wake-up is a turn in the user's own chat and does not.
+    if job.kind != "wake" {
+        tools.push(crate::ai::tools::report_job_not_done_tool_def());
     }
     let offered_tool_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
 
@@ -8382,6 +8536,8 @@ fn build_job_context_clone(job: &ClaimedJob) -> serde_json::Value {
         "ownRunId": job.run_id.clone(),
         "parentJobId": job.parent_job_id.clone(),
         "jobProjectId": job.project_id.clone(),
+        // #1219: a wake-up's outcome is decided the way a chat turn's is.
+        "jobKind": job.kind.clone(),
     })
 }
 
@@ -8766,9 +8922,10 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // §1 (#3050 PR 6, Ruling 1) / Matt's Ruling 3 (#3133):
                     // once/spawn/wake get ONE notification, immediately
                     // terminal (`ladder_failure` is `None` for those kinds,
-                    // so the fallback below reproduces the exact prior
-                    // behavior: `job.id` alone as the singleton streak key,
-                    // attempt 1 of 1, terminal). Recurring/heartbeat under
+                    // so the fallback below applies: attempt 1 of 1, terminal,
+                    // keyed on this run's id, so a job that fails again after a
+                    // re-run rings again (#1219). A repeating job's run that was
+                    // not done is no strike and gets the same). Recurring/heartbeat under
                     // the ladder get a real per-firing notification — attempt
                     // N of `RUNTIME_MAX_CONSECUTIVE_FAILURES`, keyed on the
                     // streak's own stable `last_failed_at` (PR 6's dedupe
@@ -8777,7 +8934,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                     // strikes 1 and 2 under the ladder, by design above).
                     if run_bell == Some(JobRunBell::Failed) {
                         let (attempt, max_attempts, terminal, streak_key) = ladder_failure
-                            .unwrap_or_else(|| (1, 1, true, job_id_for_bookkeeping.clone()));
+                            .unwrap_or_else(|| (1, 1, true, job_run_id_for_report.clone()));
                         crate::notifications::emit_or_update_job_failed_notification(
                             &app_for_report,
                             &DbState(db_for_bookkeeping.clone()),
@@ -8787,7 +8944,10 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                             attempt,
                             max_attempts,
                             terminal,
-                            JOB_FAILED_ERROR_TEXT,
+                            match result.outcome {
+                                JobOutcome::NotDone(reason) => RunFailure::from(reason).line(),
+                                _ => JOB_FAILED_ERROR_TEXT,
+                            },
                             // Matt, Dec 22: the job's own session, like the
                             // other two job bells.
                             &job_session_id_for_report,
@@ -8827,6 +8987,7 @@ pub async fn scheduler_tick<R: tauri::Runtime>(db: Arc<Mutex<DbConn>>, app: taur
                         JobOutcome::Done => "done",
                         JobOutcome::Failed => "failed",
                         JobOutcome::Stopped => "stopped",
+                        JobOutcome::NotDone(_) => "failed",
                     };
 
                     // C18 (§36.4.5/§36.7.1, #3120 PR 1) — the wake turn's
@@ -15295,8 +15456,8 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     }
 
     /// A one-time or helper job that asked and then failed waits like one that
-    /// finished. A repeating job that stopped after three failures, a stopped
-    /// job, and a deleted job do not. Mutation: read `done` only, or drop the
+    /// finished. A repeating job that stopped after three failures and was
+    /// dismissed (#1219), a stopped job, and a deleted job do not. Mutation: read `done` only, or drop the
     /// kind check, and this reddens.
     #[test]
     fn a_failed_once_job_with_an_open_request_waits_1216() {
@@ -15366,11 +15527,13 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     }
 
     /// Run now, through the command the page calls: it makes a finished
-    /// one-time job runnable again only when a block is all it waits on. Any
-    /// other finished job is refused, unchanged, and wakes nothing. Mutation:
-    /// drop any one condition and its case reddens.
+    /// one-time job runnable again only when it waits on the user and needs no
+    /// OK. Any other finished job is refused, unchanged, and wakes nothing. No
+    /// row here has a failure mark, so a failed one reads as dismissed; a
+    /// marked one is `run_now_and_edit_rearm_a_failed_once_job_and_clear_the_mark_1219`.
+    /// Mutation: drop any one condition and its case reddens.
     #[test]
-    fn run_job_now_rearms_only_a_blocked_finished_once_job_1219() {
+    fn run_job_now_rearms_only_a_job_that_waits_and_needs_no_ok_1219() {
         use crate::ai::mcp_consent::{REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF};
         // (label, kind, status, the open requests' reasons, runs again)
         let cases: [(&str, &str, &str, &[&str], bool); 9] = [
@@ -15379,10 +15542,10 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             ("needs an OK", "once", "done", &[REASON_JOBS_MAY_ACT_OFF], false),
             ("blocked and needs an OK", "once", "done", &[REASON_DELETES_IN_JOB, REASON_JOBS_MAY_ACT_OFF], false),
             ("nothing open", "once", "done", &[], false),
-            ("failed, nothing open", "once", "failed", &[], false),
+            ("failed and dismissed", "once", "failed", &[], false),
             ("deleted", "once", "cancelled", &[REASON_DELETES_IN_JOB], false),
             ("stopped", "once", "stopped", &[REASON_DELETES_IN_JOB], false),
-            ("repeating, stopped after three failures", "recurring", "failed", &[REASON_DELETES_IN_JOB], false),
+            ("repeating, stopped after three failures, and dismissed", "recurring", "failed", &[REASON_DELETES_IN_JOB], false),
         ];
         for (label, kind, status, reasons, runs) in cases {
             let conn = make_conn();
@@ -15410,6 +15573,422 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
                 assert_eq!(now, status, "{}: the row is unchanged", label);
             }
         }
+    }
+
+    // ─── #1219: a job that did not do its work stays in Active, and says why ───
+
+    const REPLY_1219: &str = r#"{"model":"test-model","message":{"role":"assistant","content":"I could not find the page."},"done":true}"#;
+    const EMPTY_REPLY_1219: &str = r#"{"model":"test-model","message":{"role":"assistant","content":""},"done":true}"#;
+    const LIST_CALL_1219: &str = r#"{"model":"test-model","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"list_jobs","arguments":{}}}]},"done":true}"#;
+    const NOT_DONE_CALL_1219: &str = r#"{"model":"test-model","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"report_job_not_done","arguments":{}}}]},"done":true}"#;
+
+    /// A mocked model that gives `replies` in order, then the last one again.
+    async fn model_1219(status: usize, replies: &'static [&'static str]) -> (mockito::ServerGuard, mockito::Mock) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(status)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| {
+                let i = calls.fetch_add(1, Ordering::SeqCst).min(replies.len() - 1);
+                w.write_all(replies[i].as_bytes())?;
+                w.write_all(b"\n")
+            })
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        (server, mock)
+    }
+
+    /// One due job of `kind`, made the way the New job form makes it.
+    fn seed_due_job_1219(conn: &Connection, kind: &str) -> String {
+        seed_agent(conn, "agent-1219", "ollama", None);
+        create_job(
+            conn,
+            NewJobParams {
+                kind,
+                title: "Read the page",
+                brief: "Read the page and sum it up",
+                agent_id: "agent-1219",
+                project_id: "workspace",
+                cron: (kind == "recurring").then_some("0 9 * * *"),
+                run_at: (kind == "once").then_some("2026-12-22T14:12"),
+                next_run_at: &format_stored_datetime(&(Utc::now() - chrono::Duration::seconds(5))),
+                origin_session_id: None,
+                origin_message_id: None,
+                parent_job_id: None,
+                root_job_id: None,
+                chain_depth: 0,
+                wake_origin: false,
+            },
+        )
+        .unwrap()
+    }
+
+    fn app_with_bells_1219(conn: Connection) -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_notification::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with notification plugin must build");
+        app.manage(DbState::new(conn));
+        app.manage(SchedulerWake::new());
+        app
+    }
+
+    /// Runs one job through the real `scheduler_tick` to its end. The model
+    /// answers as told; `settings` are written first.
+    async fn run_job_1219(
+        kind: &str,
+        status: usize,
+        replies: &'static [&'static str],
+        settings: &[(&str, &str)],
+    ) -> (tauri::App<tauri::test::MockRuntime>, String) {
+        let conn = make_conn();
+        let (server, mock) = model_1219(status, replies).await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+        for (key, value) in settings {
+            crate::database::set_ai_setting(&conn, key, value).unwrap();
+        }
+        let job_id = seed_due_job_1219(&conn, kind);
+        let app = app_with_bells_1219(conn);
+        let db = app.state::<DbState>().0.clone();
+        scheduler_tick(db.clone(), app.handle().clone()).await;
+        wait_for_job_to_settle_833(&db, &job_id).await;
+        mock.assert_async().await;
+        (app, job_id)
+    }
+
+    fn assert_failed_in_active_1219(app: &tauri::App<tauri::test::MockRuntime>, job_id: &str, code: &str) {
+        let row = listed_row_1216(app, job_id);
+        assert_eq!(row["status"], "failed", "{}", row);
+        assert_eq!(row["waiting_on_you"], serde_json::json!(true), "it stays in Active: {}", row);
+        assert_eq!(row["failure"], code, "and says why: {}", row);
+    }
+
+    /// The run used up its tool calls. It used to end "Completed".
+    #[tokio::test]
+    async fn a_job_at_its_tool_limit_stays_active_1219() {
+        let (app, job) =
+            run_job_1219("once", 200, &[LIST_CALL_1219, REPLY_1219], &[("max_tool_iterations", "1"), ("job_ceiling_tool_calls", "1")]).await;
+        assert_failed_in_active_1219(&app, &job, "limit");
+    }
+
+    #[tokio::test]
+    async fn a_provider_failure_stays_active_1219() {
+        let (app, job) = run_job_1219("once", 500, &["provider is down"], &[]).await;
+        assert_failed_in_active_1219(&app, &job, "failed");
+    }
+
+    /// The agent says so itself, with the tool only a job has.
+    #[tokio::test]
+    async fn a_job_that_reports_not_done_stays_active_1219() {
+        let (app, job) = run_job_1219("once", 200, &[NOT_DONE_CALL_1219, REPLY_1219], &[]).await;
+        assert_failed_in_active_1219(&app, &job, "not_done");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_did_nothing_stays_active_1219() {
+        let (app, job) = run_job_1219("once", 200, &[EMPTY_REPLY_1219], &[]).await;
+        assert_failed_in_active_1219(&app, &job, "empty");
+    }
+
+    /// Control: a job that did its work still ends "Completed", on Done. Pane
+    /// does not guess from the reply's words.
+    #[tokio::test]
+    async fn a_job_that_replies_is_still_completed_1219() {
+        let (app, job) = run_job_1219("once", 200, &[LIST_CALL_1219, REPLY_1219], &[]).await;
+        let row = listed_row_1216(&app, &job);
+        assert_eq!((&row["status"], &row["waiting_on_you"]), (&serde_json::json!("done"), &serde_json::json!(false)), "{}", row);
+        assert!(row["failure"].is_null(), "{}", row);
+    }
+
+    /// Ends one real run with no time left. The smallest limit the setting
+    /// takes is 30 seconds, so the run is prepared by the scheduler's own
+    /// function and only its limit is changed.
+    async fn run_out_of_time_1219(kind: &str) -> JobOutcome {
+        let conn = make_conn();
+        let (server, mock) = model_1219(200, &[REPLY_1219]).await;
+        crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+        let job_id = seed_due_job_1219(&conn, kind);
+        let job = claim_due_jobs(&conn, 1).unwrap().pop().expect("claimed");
+        assert_eq!(job.id, job_id);
+        let app = app_with_bells_1219(conn);
+        let db = app.state::<DbState>().0.clone();
+        let prep = prepare_job_dispatch(&db, app.handle(), &job).await.expect("prepared");
+        let result = run_agent_loop(AgentLoopInputs {
+            app_handle: prep.app_handle,
+            sid: prep.sid,
+            db_clone: prep.db_clone,
+            context_clone: Some(build_job_context_clone(&job)),
+            provider_for_streaming: prep.provider_for_streaming,
+            has_override: false,
+            primary_provider: prep.primary_provider,
+            model: prep.model,
+            api_key: prep.api_key,
+            openclaw_base_url: prep.openclaw_base_url,
+            thread_id: prep.thread_id,
+            is_compaction: false,
+            dispatch_runtime_ref: prep.dispatch_runtime_ref,
+            dispatch_runtime_type: prep.dispatch_runtime_type,
+            dispatch_agent_id_for_writeback: prep.dispatch_agent_id_for_writeback,
+            dispatch_agent_id_for_done: prep.dispatch_agent_id_for_done,
+            dispatch_agent_name_for_done: None,
+            offered_tool_names: prep.offered_tool_names,
+            max_tool_iterations: prep.max_tool_iterations,
+            idle_timeout_seconds: 0,
+            full_messages: prep.full_messages,
+            tools: prep.tools,
+            own_turn_session_id: prep.own_turn_session_id,
+            own_turn_is_openclaw: false,
+            turn_origin: TurnOrigin::Job,
+            continue_policy: Some(ContinuePolicy { ceiling_remaining: prep.job_ceiling_tool_calls }),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+        .await;
+        mock.assert_async().await;
+        result.outcome
+    }
+
+    /// A timeout used to end "Completed" too.
+    #[tokio::test]
+    async fn a_timed_out_once_job_stays_active_1219() {
+        let outcome = run_out_of_time_1219("once").await;
+        let conn = make_conn();
+        let job = seed_due_job_1219(&conn, "once");
+        write_job_terminal_status(&conn, &job, outcome);
+        assert_failed_in_active_1219(&app_with_bells_1219(conn), &job, "timed_out");
+    }
+
+    /// Control: a wake-up is a turn in the user's own chat, so its mapping is
+    /// today's.
+    #[tokio::test]
+    async fn a_timed_out_wake_run_is_unchanged_1219() {
+        assert_eq!(run_out_of_time_1219("wake").await, JobOutcome::Done);
+    }
+
+    /// `(status, last_error, strikes)` of a job's row.
+    fn mark_of_1219(conn: &Connection, job_id: &str) -> (String, Option<String>, i64) {
+        conn.query_row("SELECT status, last_error, consecutive_failures FROM agent_jobs WHERE id = ?1", params![job_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+    }
+
+    /// The first two failures of a repeating job left no mark at all.
+    #[test]
+    fn strikes_1_and_2_write_last_error_1219() {
+        for kind in ["recurring", "heartbeat"] {
+            let conn = make_conn();
+            seed_agent(&conn, "agent-833", "ollama", None);
+            seed_due_repeating_833(&conn, "job", kind);
+            for strike in 1..=2 {
+                set_status_1216(&conn, "job", "running");
+                settle_recurring_job_outcome(&conn, "job", JobOutcome::Failed);
+                let (status, mark, strikes) = mark_of_1219(&conn, "job");
+                assert_eq!((status.as_str(), strikes), ("pending", strike), "{}", kind);
+                assert!(mark.is_some(), "{} strike {}: the page has nothing to show", kind, strike);
+            }
+            let row = listed_row_1216(&app_over_1216(conn), "job");
+            assert_eq!((&row["failure"], &row["waiting_on_you"]), (&serde_json::json!("failed"), &serde_json::json!(false)), "{}", row);
+        }
+    }
+
+    /// An agent's word marks the row and is never a strike, so it can never
+    /// stop a repeating job. The strikes it already has stay. Mutation: count
+    /// it, or clear the count, and this reddens.
+    #[test]
+    fn a_not_done_repeating_run_is_marked_and_is_not_a_strike_1219() {
+        use crate::ai::chat::NotDoneReason;
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "ollama", None);
+        seed_due_repeating_833(&conn, "job", "recurring");
+        set_status_1216(&conn, "job", "running");
+        settle_recurring_job_outcome(&conn, "job", JobOutcome::Failed);
+        for reason in [NotDoneReason::AgentSaidSo, NotDoneReason::TimedOut, NotDoneReason::Limit, NotDoneReason::Empty, NotDoneReason::AgentSaidSo] {
+            set_status_1216(&conn, "job", "running");
+            let (word, ladder) = settle_recurring_job_outcome(&conn, "job", JobOutcome::NotDone(reason));
+            assert_eq!((word, ladder), ("pending", None), "{:?}", reason);
+            let (status, mark, strikes) = mark_of_1219(&conn, "job");
+            assert_eq!((status.as_str(), strikes), ("pending", 1), "{:?}: it runs again, and its one strike stays", reason);
+            assert!(mark.is_some(), "{:?}: the row is marked", reason);
+        }
+        assert_eq!(listed_row_1216(&app_over_1216(conn), "job")["failure"], "not_done");
+    }
+
+    #[test]
+    fn a_good_run_clears_the_mark_1219() {
+        let conn = make_conn();
+        seed_agent(&conn, "agent-833", "ollama", None);
+        seed_due_repeating_833(&conn, "job", "recurring");
+        conn.execute("UPDATE agent_jobs SET status = 'running', last_error = 'x', consecutive_failures = 1 WHERE id = 'job'", []).unwrap();
+        settle_recurring_job_outcome(&conn, "job", JobOutcome::Done);
+        assert_eq!(mark_of_1219(&conn, "job"), ("pending".to_string(), None, 0));
+    }
+
+    /// Every stored reason reads as one code on the page. Text Pane does not
+    /// know, such as the raw reason a job could not start, is never passed on.
+    #[test]
+    fn the_page_gets_a_code_for_every_stored_reason_1219() {
+        let cases = [
+            (JOB_FAILED_ERROR_TEXT, "failed"),
+            (JOB_LEFT_RUNNING_AT_CLOSE_TEXT, "interrupted"),
+            (RUN_ENDED_UNEXPECTEDLY_TEXT, "interrupted"),
+            ("job 41f2: no provider configured for agent secret-id", "could_not_run"),
+        ];
+        for (stored, code) in cases {
+            let conn = make_conn();
+            seed_agent(&conn, "agent-833", "ollama", None);
+            seed_due_repeating_833(&conn, "job", "recurring");
+            conn.execute("UPDATE agent_jobs SET last_error = ?1 WHERE id = 'job'", params![stored]).unwrap();
+            assert_eq!(listed_row_1216(&app_over_1216(conn), "job")["failure"], code, "{}", stored);
+        }
+    }
+
+    /// One failed job of `kind`, 40 days old, with the mark a real failure
+    /// leaves.
+    fn seed_failed_job_1219(conn: &Connection, job_id: &str, kind: &str) {
+        seed_agent(conn, &format!("agent-{}", job_id), "ollama", None);
+        let session = seed_job_session(conn, &format!("agent-{}", job_id), "schedule");
+        let cron = REPEATING_KINDS.contains(&kind).then_some("0 9 * * *");
+        seed_job_row(conn, job_id, kind, &format!("agent-{}", job_id), &session, cron, "2020-01-01 00:00:00", 0);
+        conn.execute(
+            "UPDATE agent_jobs SET status = 'failed', last_error = ?1, finished_at = datetime('now', '-40 days'), \
+                    consecutive_failures = ?2, last_failed_at = CASE WHEN ?2 = 0 THEN NULL ELSE '2020-01-01 00:00:00' END WHERE id = ?3",
+            params![JOB_FAILED_ERROR_TEXT, if cron.is_some() { RUNTIME_MAX_CONSECUTIVE_FAILURES } else { 0 }, job_id],
+        )
+        .unwrap();
+    }
+
+    /// Clear done and the 30-day sweep leave a failed job alone until Dismiss,
+    /// a repeating one that stopped after three failures included. A helper
+    /// that failed, a stopped job, and a deleted one are archived as before.
+    #[test]
+    fn a_failed_job_is_kept_until_it_is_dismissed_1219() {
+        for max_age in [None, Some(30)] {
+            let conn = make_conn();
+            for kind in ["once", "reminder", "recurring", "heartbeat", "spawn", "wake"] {
+                seed_failed_job_1219(&conn, kind, kind);
+            }
+            let app = app_over_1216(conn);
+            let db = app.state::<DbState>();
+            let kept = ["once", "reminder", "recurring", "heartbeat"];
+            assert_eq!(archive_terminal_jobs(&db.0.lock().unwrap(), max_age).unwrap(), 2, "{:?}: only the two helpers", max_age);
+            for id in kept {
+                assert_eq!(listed_row_1216(&app, id)["waiting_on_you"], serde_json::json!(true), "{:?} {}", max_age, id);
+                crate::ai::mcp_consent::consent_dismiss_blocked(app.handle().clone(), id.to_string(), app.state::<DbState>()).expect("dismiss");
+                let row = listed_row_1216(&app, id);
+                assert_eq!((&row["status"], &row["waiting_on_you"]), (&serde_json::json!("failed"), &serde_json::json!(false)), "{:?} {}", max_age, row);
+            }
+            assert_eq!(archive_terminal_jobs(&db.0.lock().unwrap(), max_age).unwrap(), kept.len(), "{:?}: then as usual", max_age);
+        }
+    }
+
+    /// Run now, through the command the page calls, on a failed job of each
+    /// kind the page shows. The new run starts with no mark and no strikes.
+    /// Edit is `saving_an_edit_rearms_a_waiting_job_and_no_other_finished_job_1219`.
+    #[test]
+    fn run_now_and_edit_rearm_a_failed_once_job_and_clear_the_mark_1219() {
+        for kind in ["once", "reminder", "recurring", "heartbeat"] {
+            let conn = make_conn();
+            seed_failed_job_1219(&conn, "job", kind);
+            let app = app_over_1216(conn);
+            run_job_now("job".to_string(), app.state::<DbState>(), app.state::<SchedulerWake>()).unwrap_or_else(|e| panic!("{}: {}", kind, e));
+            assert!(app.state::<SchedulerWake>().take_pending_signal(), "{}: it starts at once", kind);
+            let db = app.state::<DbState>();
+            let conn = db.0.lock().unwrap();
+            assert_eq!(mark_of_1219(&conn, "job"), ("pending".to_string(), None, 0), "{}", kind);
+            let since: Option<String> = conn.query_row("SELECT last_failed_at FROM agent_jobs WHERE id = 'job'", [], |r| r.get(0)).unwrap();
+            assert_eq!(since, None, "{}: the next failure starts a new count", kind);
+            assert_eq!(claim_due_jobs(&conn, 10).unwrap().len(), 1, "{}: due now", kind);
+        }
+    }
+
+    fn open_failed_bells_1219(app: &tauri::App<tauri::test::MockRuntime>) -> i64 {
+        let db = app.state::<DbState>();
+        let conn = db.0.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM notifications WHERE type = 'job_failed' AND dismissed_at IS NULL", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A job that fails, is run again, and fails again rings again, also when
+    /// the first bell was dismissed, for a run that failed, one the agent
+    /// reported, and one that could not start.
+    #[tokio::test]
+    async fn a_second_failure_after_a_rerun_rings_again_1219() {
+        for (label, status, replies) in [
+            ("failed", 500, &["provider is down"][..]),
+            ("reported", 200, &[NOT_DONE_CALL_1219, REPLY_1219, NOT_DONE_CALL_1219, REPLY_1219][..]),
+        ] {
+            let conn = make_conn();
+            let (server, _mock) = model_1219(status, replies).await;
+            crate::database::set_ai_setting(&conn, "ollama_endpoint", &server.url()).unwrap();
+            let job = seed_due_job_1219(&conn, "once");
+            let app = app_with_bells_1219(conn);
+            let db = app.state::<DbState>().0.clone();
+            for run in 1..=2 {
+                scheduler_tick(db.clone(), app.handle().clone()).await;
+                wait_for_job_to_settle_833(&db, &job).await;
+                poll_until(|| async { open_failed_bells_1219(&app) == 1 }, &format!("{} run {}: one open bell", label, run)).await;
+                let conn = db.lock().unwrap();
+                conn.execute("UPDATE notifications SET dismissed_at = datetime('now')", []).unwrap();
+                conn.execute("UPDATE agent_jobs SET status = 'pending', next_run_at = '2020-01-01 00:00:00' WHERE id = ?1", params![job]).unwrap();
+            }
+        }
+
+        let conn = make_conn();
+        let job = seed_due_job_1219(&conn, "once");
+        let app = app_with_bells_1219(conn);
+        let db = app.state::<DbState>().0.clone();
+        for run in 1..=2 {
+            // No endpoint is set, so the run cannot start.
+            scheduler_tick(db.clone(), app.handle().clone()).await;
+            assert_eq!(open_failed_bells_1219(&app), 1, "could not start, run {}", run);
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE notifications SET dismissed_at = datetime('now')", []).unwrap();
+            conn.execute("UPDATE agent_jobs SET status = 'pending', next_run_at = '2020-01-01 00:00:00' WHERE id = ?1", params![job]).unwrap();
+        }
+    }
+
+    /// Which bell a run that did not do its work rings: the failure bell, for
+    /// every kind, also with its session open. A run that already rang for an
+    /// OK or a block keeps that one bell.
+    #[test]
+    fn a_not_done_run_rings_the_failure_bell_once_1219() {
+        use crate::ai::chat::NotDoneReason;
+        let not_done = JobOutcome::NotDone(NotDoneReason::AgentSaidSo);
+        for kind in ["once", "recurring", "heartbeat", "spawn"] {
+            for open in [false, true] {
+                assert_eq!(decide_job_run_notification(kind, not_done, open, false, "Nothing needed."), Some(JobRunBell::Failed), "{}", kind);
+            }
+        }
+        assert_eq!(decide_job_run_notification("once", not_done, false, true, "I could not."), None);
+        assert_eq!(job_run_outcome_for(not_done), "failed", "the receipt says failed");
+    }
+
+    /// Offered to the four kinds that run a brief, on every runtime. Never to
+    /// a wake-up, which is a turn in the user's own chat, and never in the
+    /// list chats are built from, so the wire budget does not pay for it.
+    #[tokio::test]
+    #[serial(keychain_override)]
+    async fn report_job_not_done_is_offered_to_jobs_only_1219() {
+        let _kc = KeychainGuard::set();
+        store_keys_1041();
+        for runtime in ["anthropic", "ollama", "openclaw"] {
+            for (kind, offered) in [("once", true), ("recurring", true), ("heartbeat", true), ("spawn", true), ("wake", false)] {
+                let conn = make_conn();
+                let mut job = claim_for_runtime_1041(&conn, runtime, "once", false);
+                job.kind = kind.to_string();
+                let prep = prepare_937(conn, &job).await.0;
+                let sent = prep.tools.iter().filter(|t| t.name == "report_job_not_done").count();
+                assert_eq!(sent, usize::from(offered), "{} {}", runtime, kind);
+                assert_eq!(prep.offered_tool_names.contains("report_job_not_done"), offered, "{} {}", runtime, kind);
+            }
+            for proactive in [false, true] {
+                let names: Vec<String> = get_pane_tools_for_runtime(runtime, proactive, true, false).into_iter().map(|t| t.name).collect();
+                assert!(!names.iter().any(|n| n == "report_job_not_done"), "{}", runtime);
+            }
+        }
+        assert!(!crate::ai::tools::get_pane_tools().iter().any(|t| t.name == "report_job_not_done"));
     }
 
     /// #1204: the command refuses the kinds the page hides Run now for. The
@@ -15729,7 +16308,10 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
         assert_eq!(body, DISPATCH_FAILURE_BELL_BODY_772, "the bell is a plain sentence");
         assert!(!body.contains(&job_id) && !body.contains("no-endpoint-agent-772"), "no internal id in the bell: {:?}", body);
         assert_eq!(target_id, Some(job_session_id));
-        assert_eq!(idem_key, Some(format!("job_failed:{}:dispatch", job_id)));
+        // #1219: keyed on the run, so a second failure to start rings again.
+        let key = idem_key.expect("the bell has a key");
+        let run_id = key.strip_prefix(&format!("job_failed:{}:", job_id)).expect("keyed on the job and the run");
+        assert!(uuid::Uuid::parse_str(run_id).is_ok(), "{}", key);
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0)).unwrap();
         assert_eq!(total, 1, "one bell, nothing else");
     }
@@ -17627,7 +18209,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
 
     /// The approved wording (Matt, 2026-12-14), spelled out here so changing
     /// the production sentences fails these tests.
-    const STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now.";
+    const STATEMENT_940: &str = "This turn is a background job run. Pane started it from a saved job, so the last message is that job's saved brief, not a message typed in chat just now. If you could not do what the brief asks, or did only part of it, call report_job_not_done once before your final reply, and say why in that reply.";
     const WAKE_STATEMENT_940: &str = "This turn is a background job run. Pane started it because one or more jobs from this chat finished. The last message holds their results, not a message typed in chat.";
     const TYPED_940: &str = "TYPED_IN_CHAT_940";
     const EARLIER_REPORT_940: &str = "EARLIER_REPORT_940";
@@ -18244,6 +18826,7 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
     /// tool list, so the literals did not change when `openclaw` joined it.
     /// The literals changed on purpose in #907, which removed three native tools. They changed again in #909, which reworded the
     /// navigation tool descriptions and removed `tab` from `show_view`. They changed again in #1104, which added `folder_id` to `show_view` and pointed `navigate` at it. They changed again on purpose in #1215, which reworded `navigate_home`.
+    /// They changed again on purpose in #1219 and #1231, which gave jobs `report_job_not_done` and `list_jobs` its `job_id`.
     #[tokio::test]
     #[serial(keychain_override)]
     async fn job_wire_tool_list_is_unchanged() {
@@ -18259,16 +18842,16 @@ let inserted_for_wake = events.lock().unwrap().iter().any(|e| e["job_id"] == wak
             }
         }
         let expected: [(&str, &str); 10] = [
-            ("anthropic/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
-            ("anthropic/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
-            ("openrouter/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
-            ("openrouter/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
-            ("venice/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
-            ("venice/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
-            ("ollama/crew=false", "54c26bfb2bcd2a6e808714d7245c1961c970872a102835e0aff3ca9e299afbd8"),
-            ("ollama/crew=true", "398ccffbec0d80bc5311e62d52670318bbbc3216e12c16132bbec87adb68ab19"),
-            ("openclaw/crew=false", "3912f1a5aaf1803d40dbbed9dceb38b24ecae972dbc332d2467c4c0ac54c8312"),
-            ("openclaw/crew=true", "05271043a77b363759b374986886b95e8f288ce0b25dc54f6708f82335cb4a39"),
+            ("anthropic/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
+            ("anthropic/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
+            ("openrouter/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
+            ("openrouter/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
+            ("venice/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
+            ("venice/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
+            ("ollama/crew=false", "cd5f6a1a9d817aa068472835b2220a5e54b3d33ec5cd5c3251be0aac74c82d6e"),
+            ("ollama/crew=true", "fe01bc102849d9af515635501b50db7ecb23d85b87cbf64b2c2bf1e3c8a54e4e"),
+            ("openclaw/crew=false", "2ef9ad4fce95d65336dbb5e9dae2ca2bca9641b801ca5779c96bdcf0f1996d9f"),
+            ("openclaw/crew=true", "8af64c2cb421ddaf129600c7a85e70cae28a36ce8644b24d04c9b29ac14a2294"),
         ];
         let expected: Vec<(String, String)> = expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, expected, "the job wire tool list changed");

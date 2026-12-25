@@ -26,6 +26,7 @@
   import { editorSavePromise, whenEditorSaved } from '$lib/stores/editorSave';
   import { canvasState } from '$lib/stores/canvas';
   import { navigateTo } from '$lib/services/navigation';
+  import { claimDesk } from '$lib/services/deskClaim';
   import { rememberBoardReturn, clearBoardReturn, takeBoardScroll, type BoardScroll, type PendingBoardScroll } from '$lib/stores/boardReturn';
   import { applyMoveToTasks } from '$lib/utils/moveTargets';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
@@ -486,14 +487,15 @@
    * It waits for a save still in flight (as `selectNote` does), then checks the
    * board is still the view for this project: a create that finished after the
    * user went elsewhere must not pull them back. If the navigation throws, the
-   * record is cleared so a failed open leaves nothing behind.
+   * record is cleared so a failed open leaves nothing behind. `isNewest` is the
+   * claim taken at the click (#1250); a create takes it before it starts.
    */
-  async function openCardOnDesk(noteId: string, projectId: string, folderId: string | null): Promise<void> {
+  async function openCardOnDesk(noteId: string, projectId: string, folderId: string | null, isNewest = claimDesk()): Promise<void> {
     console.log('[KANBAN] Open on the Desk:', noteId, 'folder:', folderId ?? 'all');
     await editorSavePromise;
     const now = get(canvasState);
-    if (now.view !== 'kanban' || now.context.projectId !== projectId) {
-      console.log('[KANBAN] Not opening', noteId, ': the board is no longer the view for', projectId);
+    if (!isNewest() || now.view !== 'kanban' || now.context.projectId !== projectId) {
+      console.log('[KANBAN] Not opening', noteId, ': something newer happened, or the board is no longer the view for', projectId);
       return;
     }
     rememberThisBoard(projectId, folderId);
@@ -796,11 +798,12 @@
       // read once, before the create, so the record names the folder the note
       // went into even if the user switches tabs while it is created.
       const folderId = effectiveFolderId;
+      const isNewest = claimDesk();
       const newNoteMeta = await api.createNoteInProject(projectId, folderId ?? undefined, 'Untitled', 'cabinet');
 
       // #917: open the new note on the Desk. The board unmounts and reloads on
       // return, so there is no loadTasks() here.
-      await openCardOnDesk(newNoteMeta.id, projectId, folderId);
+      await openCardOnDesk(newNoteMeta.id, projectId, folderId, isNewest);
     } catch (e) {
       console.error('Failed to create new task:', e);
     }
@@ -820,13 +823,14 @@
       }
       // #911: the folder on a folder tab; on All cards the key is absent (#2377).
       const folderId = effectiveFolderId;
+      const isNewest = claimDesk();
       const sheetData = await api.createSheet({
         project_id: projectId,
         title: 'Untitled Sheet',
         status: 'cabinet',
         ...(folderId ? { folder_id: folderId } : {}),
       });
-      await openCardOnDesk(sheetData.note_meta.id, projectId, folderId);
+      await openCardOnDesk(sheetData.note_meta.id, projectId, folderId, isNewest);
     } catch (e) {
       console.error('Failed to create new sheet:', e);
     } finally {
