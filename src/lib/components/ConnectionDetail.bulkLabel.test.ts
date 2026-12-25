@@ -175,6 +175,7 @@ describe('ConnectionDetail: set the label of the ticked tools', () => {
       'Wipe shelf wipe_shelf Deletes to Acts',
     ]);
     expect(text(s.dialog())).toContain('Make 4 tools less strict?');
+    expect(text(s.dialog())).toContain('The other 4 selected tools get this label too.');
 
     await fireEvent.click(button(s, 'Set to Acts'));
     await vi.waitFor(() => expect(writes()).toHaveLength(1));
@@ -222,7 +223,7 @@ describe('ConnectionDetail: a label that could not be changed says so on the pag
   it('for many', async () => {
     failure = 'No label was changed.';
     const s = await mount();
-    await s.tick('move_shelf', 'tidy_shelf');
+    await s.tick('count_shelves', 'move_shelf');
     await s.set('deletes');
     const line = await s.view.findByTestId('tool-label-error');
     expect(line.getAttribute('role')).toBe('alert');

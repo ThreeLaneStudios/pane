@@ -57,14 +57,15 @@ pub const MAX_PENDING_REQUESTS_PER_CONNECTION: i64 = 20;
 /// The stored tool name is cut to this many characters (§41.2).
 pub const TOOL_NAME_MAX_CHARS: usize = 64;
 
-/// The tool's own name as the service calls it, reduced to `A-Z a-z 0-9 _ -`
-/// and cut to 64 characters (§41.2, §41.9). The service picks this name, so
+/// The tool's own name as the service calls it, reduced to `A-Z a-z 0-9 _ - .`
+/// and cut to 64 characters (§41.2, §41.9). MCP allows the dot in a name, and
+/// `a.b` and `ab` must not read the same (#1220). The service picks this name, so
 /// it is untrusted: markup, bidi controls, control characters, and spaces
 /// are dropped, not replaced. Used for the stored `tool_name` and for the
 /// tool name in the job gate's refusal text, so the two always agree.
 pub fn sanitize_tool_name(raw: &str) -> String {
     raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         .take(TOOL_NAME_MAX_CHARS)
         .collect()
 }

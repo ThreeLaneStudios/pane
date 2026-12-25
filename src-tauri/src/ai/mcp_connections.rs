@@ -3058,23 +3058,44 @@ where
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
 
-/// The one statement a user's label is written with (§41.6, §41.8, #1220).
+/// The one writer of a label the user chose (§41.6, §41.8, #1220): every
+/// named tool of the connection, or none. A name that matches no row is an
+/// error, and dropping the transaction undoes the rows before it.
 fn set_tool_labels(conn: &Connection, connection_id: &str, pane_names: &[String], label: Label) -> Result<(), String> {
-    for pane_name in pane_names {
-        conn.execute(
-            "UPDATE connection_tools SET label = ?1, label_source = 'user', updated_at = datetime('now')
-             WHERE connection_id = ?2 AND pane_name = ?3",
-            params![label.as_db_str(), connection_id, pane_name],
-        )
-        .map_err(|e| format!("set_tool_labels: update failed: {}", e))?;
+    let not_saved = |step: &str, e: rusqlite::Error| {
+        eprintln!("[CONNECTIONS] set_tool_labels: {} failed for {}: {}", step, connection_id, e);
+        "Pane couldn't save it. No label was changed. Try again.".to_string()
+    };
+    if pane_names.is_empty() {
+        return Err("No tool was selected. No label was changed.".to_string());
     }
-    Ok(())
+    let tx = conn.unchecked_transaction().map_err(|e| not_saved("begin", e))?;
+    for pane_name in pane_names {
+        let rows = tx
+            .execute(
+                "UPDATE connection_tools SET label = ?1, label_source = 'user', updated_at = datetime('now')
+                 WHERE connection_id = ?2 AND pane_name = ?3",
+                params![label.as_db_str(), connection_id, pane_name],
+            )
+            .map_err(|e| not_saved("update", e))?;
+        if rows == 0 {
+            eprintln!("[CONNECTIONS] set_tool_labels: {} has no tool {}, nothing written", connection_id, pane_name);
+            return Err("Pane couldn't find one of these tools. No label was changed. Open this connection again and try once more.".to_string());
+        }
+    }
+    tx.commit().map_err(|e| not_saved("commit", e))
 }
 
+/// Sets one label on one tool or many (§41.8, #1220). Frontend-invoked only:
+/// the dropdown sends one name, "Set label" sends the ticked ones.
 #[tauri::command]
 pub fn connection_set_tool_labels(connection_id: String, pane_names: Vec<String>, label: String, db: State<DbState>) -> Result<(), String> {
+    eprintln!("[CONNECTIONS] connection_set_tool_labels: id={}, tools={}, label={:?}", connection_id, pane_names.len(), label);
     let label = Label::from_db_str(&label).ok_or_else(|| "Not a valid label.".to_string())?;
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
+    let conn = db.0.lock().map_err(|e| {
+        eprintln!("[CONNECTIONS] connection_set_tool_labels: DB lock error: {}", e);
+        "Pane couldn't save it. No label was changed. Try again.".to_string()
+    })?;
     set_tool_labels(&conn, &connection_id, &pane_names, label)
 }
 

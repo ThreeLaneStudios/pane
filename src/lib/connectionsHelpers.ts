@@ -191,7 +191,8 @@ export function activityTimeLabel(iso: string, now: Date = new Date()): string {
 export type QuickFilter = 'all' | 'reads' | 'acts' | 'deletes' | 'off' | 'changed';
 
 /** Ruling 19: text filter plus quick filters All/Reads/Acts/Deletes/
- *  Off/Changed — deliberately no bulk on/off control, so this file has
+ *  Off/Changed — deliberately no bulk on/off control (#1220 added bulk
+ *  LABELS only), so this file has
  *  no "set all tools' enabled" function at all (not merely unexposed in
  *  the UI — there is nothing here to call). */
 export function toolMatchesQuickFilter(tool: ConnectionToolRow, filter: QuickFilter): boolean {
@@ -211,11 +212,55 @@ export function toolMatchesQuickFilter(tool: ConnectionToolRow, filter: QuickFil
   }
 }
 
-/** §41.8 v21 (Matt's ruling 2, #811): Settings lists a tool by its own
- *  name, the service's `remote_name`. The prefixed `pane_name` is the name
- *  the agent uses and is not shown here. */
-export function toolDisplayName(tool: ConnectionToolRow): string {
-  return tool.remote_name;
+/** Printable ASCII only. Any other character can hide or look like another. */
+const PLAIN_TOOL_NAME = /^[\x20-\x7e]*$/;
+
+/** A tool's own identifier as Pane shows it: exactly what the service calls
+ *  it, with every character outside printable ASCII escaped (`\u{202e}`), so
+ *  a hidden or look-alike character is always seen. */
+export function shownRawToolName(raw: string): string {
+  if (PLAIN_TOOL_NAME.test(raw)) return raw;
+  return Array.from(raw, (c) => (PLAIN_TOOL_NAME.test(c) ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`)).join('');
+}
+
+/** §41.8 (#1220): the name Pane shows for a tool, made from the tool's own
+ *  identifier and nothing else, never from a title or description the service
+ *  sends. Two identifiers can read the same, so it is always shown with
+ *  `shownRawToolName` beside it. No word list: the only rules are where words
+ *  split and which letters are capitals. */
+export function readableToolName(raw: string): string {
+  if (!PLAIN_TOOL_NAME.test(raw)) return shownRawToolName(raw);
+  const words = (/[a-z]/.test(raw) ? raw : raw.toLowerCase())
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .split(/[_\-./: ]+/)
+    .filter((w) => w.length > 0)
+    // A word all in capitals is an abbreviation in a mixed-case name, and stays.
+    .map((w) => (/[a-z]/.test(w) ? w.toLowerCase() : w));
+  if (words.length === 0) return raw;
+  const sentence = words.join(' ');
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+}
+
+/** Both names in one line, for a control's spoken label. */
+export function toolNameWithRaw(raw: string): string {
+  return `${readableToolName(raw)} (${shownRawToolName(raw)})`;
+}
+
+const LABEL_WORDS: Record<string, string> = { reads: 'Reads', acts: 'Acts', deletes: 'Deletes' };
+
+export function labelWord(label: string): string | null {
+  return LABEL_WORDS[label] ?? null;
+}
+
+/** The labels from the least strict to the strictest. */
+export const TOOL_LABELS = ['reads', 'acts', 'deletes'];
+
+/** #1220: whether giving `tool` this label makes it less strict. A stored
+ *  label Pane does not know is refused in a job, so it counts as the strictest. */
+export function loosensLabel(tool: ConnectionToolRow, label: string): boolean {
+  const current = TOOL_LABELS.indexOf(tool.label);
+  return current === -1 || TOOL_LABELS.indexOf(label) < current;
 }
 
 export function filterTools(tools: ConnectionToolRow[], query: string, filter: QuickFilter): ConnectionToolRow[] {
@@ -225,6 +270,7 @@ export function filterTools(tools: ConnectionToolRow[], query: string, filter: Q
     if (q.length === 0) return true;
     return (
       t.remote_name.toLowerCase().includes(q) ||
+      readableToolName(t.remote_name).toLowerCase().includes(q) ||
       t.pane_name.toLowerCase().includes(q) ||
       t.description.toLowerCase().includes(q)
     );
