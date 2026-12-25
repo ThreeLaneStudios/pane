@@ -386,8 +386,8 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    right: calc(100% + var(--trash-stripe-gap));
-    width: var(--trash-stripe);
+    right: calc(100% + var(--page-stripe-gap));
+    width: var(--page-stripe);
     background: var(--status-danger);
   }
 

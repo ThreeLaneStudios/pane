@@ -2948,7 +2948,6 @@
     height: 100%;
     overflow: hidden;
     position: relative;
-    background: #0a0a0f;
     color: #E4E4E7;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
     -webkit-font-smoothing: antialiased;
@@ -3265,12 +3264,10 @@
     flex: 1;
     overflow-y: auto;
     padding: 20px var(--note-pad-x);
-    background: #0a0a0f;
   }
 
   .backlinks-container {
     padding: 0 var(--note-pad-x) 16px;
-    background: #0a0a0f;
   }
 
   .editor-container :global(.pane-editor) {

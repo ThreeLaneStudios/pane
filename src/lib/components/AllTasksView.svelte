@@ -687,7 +687,6 @@
     height: 100%;
     display: flex;
     flex-direction: column;
-    background: #0a0a0f;
     color: #e0e0e0;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
   }
@@ -748,7 +747,7 @@
   }
   .column-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
   .column-title { font-size: 13px; font-weight: 600; color: #e0e0e0; }
-  .column-count { font-size: 12px; color: #666666; margin-left: auto; }
+  .column-count { font-size: 12px; color: var(--fg-2); margin-left: auto; }
   .collapse-indicator {
     display: flex;
     align-items: center;
@@ -768,15 +767,14 @@
 
   .empty-column {
     display: flex; align-items: center; justify-content: center;
-    padding: 32px 16px; color: #666666; font-size: 13px;
+    padding: 32px 16px; color: var(--fg-2); font-size: 13px;
     border: 1px dashed rgba(255,255,255,0.06); border-radius: 4px;
   }
-  .loading-state { display: flex; align-items: center; justify-content: center; height: 100%; color: #666666; }
+  .loading-state { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--fg-2); }
 
   .editor-panel {
     flex-shrink: 0;
     display: flex; flex-direction: column; overflow: hidden;
-    background: #0a0a0f;
     border-left: 1px solid rgba(255,255,255,0.06);
     position: relative; /* Anchor for drag handle */
   }

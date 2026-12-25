@@ -84,9 +84,10 @@
   --page-row-pad-y: clamp(10px, 6.7px + 0.37cqi, 14px);
   --board-pad-x: 32px;                            /* #1221: the board's, its folder tabs', and All Tasks' side room */
   --folder-tab-pad-x: 14px;                       /* a folder tab's own side; the row takes it off, so the words line up with the columns */
-  /* #1203: Trash's stripe on a row about to expire, in the page's side room, left of the title. */
-  --trash-stripe: 3px;
-  --trash-stripe-gap: 6px;
+  /* #1203, #1242: a row's status stripe (Trash about to expire, a job running, missed, or failed), in the
+     page's side room, left of the title. */
+  --page-stripe: 3px;
+  --page-stripe-gap: 6px;
   /* #927: the Jobs page (frame L) and its New job window (frame M). */
   --jobs-row-gap: 20px;
   --jobs-row-pad-y: 16px;
@@ -95,7 +96,6 @@
   --jobs-gap: 10px;
   --jobs-gap-sm: 6px;
   --jobs-gap-xs: 3px;
-  --jobs-stripe: 3px;
   --jobs-tab-height: 44px;
   --jobs-tab-line: 2px;
   --jobs-font-meta: 12.5px;
