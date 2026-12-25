@@ -1729,7 +1729,7 @@
     top: 0;
     left: var(--desk-frame-gap);
     right: var(--desk-frame-gap);
-    background: linear-gradient(var(--desk-frame-bg), transparent);
+    background: linear-gradient(var(--chat-ground), transparent);
     pointer-events: none;
   }
 

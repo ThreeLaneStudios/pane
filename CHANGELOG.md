@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Messages under the chat header now fade into the chat's background, with no lighter band. (#1261)
+- All Projects, All Tasks, Settings, and notes now match the rest of the Desk, and Jobs rows line up with the page. (#1242)
 - A job that failed, ran out of time, or could not do its work now stays in Active, in amber, and says why. You can change it, run it again, or dismiss it. (#1219)
 - A repeating job whose last run failed now says so, and one that Pane stopped after three failures stays in Active too. (#1219)
 - The agent now gives job times in your local time. (#1231)

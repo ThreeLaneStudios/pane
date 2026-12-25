@@ -350,7 +350,8 @@
   /**
    * #913: the gear. Records the board being left (the effective folder tab,
    * never the raw context value) and opens the project's settings. No
-   * `sessionId`: the open chat keeps its session while the Desk changes.
+   * `sessionId`: these are the open board's own project settings, so the chat
+   * does not move (§42.2).
    */
   function handleOpenProjectSettings() {
     const projectId = boardProjectId;

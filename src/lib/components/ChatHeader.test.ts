@@ -237,7 +237,9 @@ describe('messages fade out under the header (#1253)', () => {
 
   it('#1253 the fade has no typed colour or size', () => {
     const css = fadeCss();
-    expect(css, 'it paints from the header\'s own ground').toContain('linear-gradient(var(--desk-frame-bg), transparent)');
+    expect(css, 'it paints from the chat\'s own ground (#1261)').toContain('linear-gradient(var(--chat-ground), transparent)');
+    const chat = (panel().match(/\.chat-panel \{[^}]*\}/) ?? [''])[0];
+    expect(chat, 'and that is what the chat is painted with').toContain('background: var(--chat-ground);');
     expect(typedIn(css)).toEqual([]);
     for (const bad of ['.chat-fade { height: 16px; }', '.chat-fade { background: #0a0a0f; }']) {
       expect(typedIn(css + bad), `injection proof: ${bad}`).toHaveLength(1);

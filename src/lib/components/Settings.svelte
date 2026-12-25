@@ -4766,7 +4766,6 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    background: #0a0a0f;
     color: #e8e8ed;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
   }
@@ -6373,7 +6372,7 @@
     margin-bottom: 6px;
   }
   .tpl-set-lede { font-size: 13px; color: #A0A0A0; line-height: 1.5; margin: 0; max-width: 520px; }
-  .tpl-set-count { font-size: 12.5px; color: #5A5A5E; flex-shrink: 0; white-space: nowrap; }
+  .tpl-set-count { font-size: 12.5px; color: var(--fg-2); flex-shrink: 0; white-space: nowrap; }
 
   .tpl-set-list {
     display: flex;
@@ -6415,7 +6414,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .tpl-srow__meta { display: block; font-size: 12px; color: #5A5A5E; margin-top: 2px; }
+  .tpl-srow__meta { display: block; font-size: 12px; color: var(--fg-2); margin-top: 2px; }
   .tpl-srow__actions {
     display: flex;
     align-items: center;

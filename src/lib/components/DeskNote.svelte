@@ -247,8 +247,6 @@
     overflow: hidden;
   }
 
-  .desk-note__body :global(.editor-wrapper),
-  .desk-note__body :global(.editor-container),
   .desk-note__body :global(.editor-header) {
     background: transparent;
   }

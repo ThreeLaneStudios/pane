@@ -1015,7 +1015,7 @@
     left: 0;
     right: 0;
     padding: 20px 0;
-    background: linear-gradient(to top, #0a0a0f 80%, transparent);
+    background: linear-gradient(to top, var(--desk-frame-bg) 80%, transparent);
     margin-top: 32px;
   }
 

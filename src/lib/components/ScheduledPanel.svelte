@@ -1486,19 +1486,31 @@
      The status stripes of §36.3.8 stay: teal running, amber missed and failed (#1219);
      paused rows dim. */
   .sc {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     column-gap: var(--jobs-row-gap);
     row-gap: var(--jobs-gap);
-    padding: var(--jobs-row-pad-y) var(--jobs-gap-sm);
+    /* #1242: no side padding, so a row's title starts on the column's edge. */
+    padding: var(--jobs-row-pad-y) 0;
     border-bottom: 1px solid var(--border-faint);
-    border-left: var(--jobs-stripe) solid transparent;
     cursor: pointer;
   }
   .sc:hover { background: var(--surface-1); }
-  .sc.k-run { border-left-color: var(--accent); }
-  .sc.k-miss, .sc.k-fail { border-left-color: var(--status-warning); }
+  /* The status stripe, in the page's side room, as on Trash. */
+  .sc.k-run::before,
+  .sc.k-miss::before,
+  .sc.k-fail::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: calc(100% + var(--page-stripe-gap));
+    width: var(--page-stripe);
+  }
+  .sc.k-run::before { background: var(--accent); }
+  .sc.k-miss::before, .sc.k-fail::before { background: var(--status-warning); }
   .sc.k-pause { opacity: var(--jobs-paused-opacity); }
   /* #1217: the row the page has just moved to fades from a light tint to its
      own background, once. No fill or outline stays. */
