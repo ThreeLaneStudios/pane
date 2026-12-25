@@ -624,8 +624,9 @@ export async function connectionOauthSignInSubmitPastedClientId(
   return invoke('connection_oauth_sign_in_submit_pasted_client_id', { connectionId, clientId, clientSecret });
 }
 
-export async function connectionSetToolLabel(connectionId: string, paneName: string, label: string): Promise<void> {
-  return invoke('connection_set_tool_label', { connectionId, paneName, label });
+/** One tool or many, all or none (#1220): an unknown name changes nothing. */
+export async function connectionSetToolLabels(connectionId: string, paneNames: string[], label: string): Promise<void> {
+  return invoke('connection_set_tool_labels', { connectionId, paneNames, label });
 }
 
 export async function connectionSetToolEnabled(

@@ -6,7 +6,8 @@
   is set, and passes nothing but that id. Every word below is plain Svelte
   text (no `{@html}`, no markdown), and the job title, connection name, and
   tool name are read through `consent_card_get`. The tool name is the stored,
-  filtered name (`A-Z a-z 0-9 _ -`, 64 characters at most).
+  filtered name (`A-Z a-z 0-9 _ - .`, 64 characters at most). It is shown as a
+  readable name Pane makes from it, always with the stored name after it (#1220).
 
   Five states, each matching an approved frame in
   `docs/design/connections/consent-design.html`:
@@ -29,6 +30,7 @@
   import type { ConsentCardData } from '$lib/types';
   import { requestConnectionScreen } from '$lib/stores/settingsDeepLink';
   import { navigateTo } from '$lib/services/navigation';
+  import { readableToolName, shownRawToolName } from '$lib/connectionsHelpers';
 
   interface Props {
     requestId: string;
@@ -52,7 +54,8 @@
 
   let job = $derived(card?.job_title?.trim() || FALLBACK_JOB);
   let name = $derived(card?.connection_name?.trim() || FALLBACK_CONNECTION);
-  let tool = $derived(card?.tool_name?.trim() || FALLBACK_TOOL);
+  let rawTool = $derived(shownRawToolName(card?.tool_name?.trim() ?? ''));
+  let tool = $derived(rawTool ? readableToolName(rawTool) : FALLBACK_TOOL);
   let isDelete = $derived(card?.reason === 'deletes_in_job');
 
   // #1219: a delete request has no OK to give, so it never says that it needs one.
@@ -144,6 +147,8 @@
   }
 </script>
 
+{#snippet ownName()}{#if rawTool}{' '}<span class="cc-tool-raw">({rawTool})</span>{/if}{/snippet}
+
 {#if card}
   <div
     class="consent-card"
@@ -169,13 +174,13 @@
           Not now. {job} has already run and will not run again on its own.
         {/if}
       {:else if isDelete}
-        {tool} can remove or overwrite things on {name}, so background jobs can't use it. To go ahead, ask your agent for it here.
+        {tool}{@render ownName()} can remove or overwrite things on {name}, so background jobs can't use it. To go ahead, ask your agent for it here.
         <div class="cc-second" data-testid="consent-card-second-line">
-          If {tool} only adds or changes things, you can change its label in
+          If {tool}{@render ownName()} only adds or changes things, you can change its label in
           <a href="#settings-connections" class="cc-link" data-testid="consent-card-settings-link" onclick={openConnectionSettings}>Settings › Connections</a>.
         </div>
       {:else}
-        {job} tried to use <b class="cc-tool">{tool}</b> on {name}. Background jobs are not allowed to act there yet.
+        {job} tried to use <b class="cc-tool">{tool}</b>{@render ownName()} on {name}. Background jobs are not allowed to act there yet.
         <div class="cc-second" data-testid="consent-card-second-line">
           Allow lets all background jobs use the {name} tools you've left on. Review them in
           <a href="#settings-connections" class="cc-link" data-testid="consent-card-settings-link" onclick={openConnectionSettings}>Settings › Connections</a>.
@@ -274,6 +279,11 @@
   .cc-tool {
     color: #e8e8ed;
     font-weight: 600;
+  }
+
+  .cc-tool-raw {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
   }
 
   .cc-second {
