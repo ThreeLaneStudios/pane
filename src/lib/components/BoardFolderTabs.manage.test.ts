@@ -146,7 +146,8 @@ describe('#912 the "+" in the row', () => {
     expect(plus.closest('[role="tablist"]')).toBeNull();
     expect(list.compareDocumentPosition(plus) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // The tablist and the "+" are both inside the one measured row.
-    expect(list.parentElement).toBe(plus.closest('[data-fit-row]'));
+    expect(list.closest('[data-fit-row]')).toBe(plus.closest('[data-fit-row]'));
+    expect(list.closest('[data-fit-row]')).not.toBeNull();
     // One tab stop in the tablist (the selected tab), then the "+" as a normal stop.
     const stops = tabs(container).filter(t => t.tabIndex === 0);
     expect(stops).toEqual([tabByName(container, 'All cards')]);
