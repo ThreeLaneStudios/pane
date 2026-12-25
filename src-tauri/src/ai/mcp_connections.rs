@@ -9896,6 +9896,9 @@ mod tests {
             add_keyless_1264(&conn, "a", "Acme", "connected");
             add_keyless_1264(&conn, "b", "Birch", "connected");
             upsert_discovered_tools(&conn, "a", &[sample_tool("tidy_shelf", Label::Acts)], true, None).unwrap();
+            // Test would replace this value on success, so it also shows that a
+            // good launch read leaves the connection's own row alone.
+            conn.execute("UPDATE connections SET protocol_version = 'stored before launch'", []).unwrap();
             let db = DbState::new(conn);
             let before = both_tables_1264(&db);
             let runtime = ConnectionRuntimeState::default();
