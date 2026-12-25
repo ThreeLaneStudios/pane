@@ -206,10 +206,11 @@ const CONNECTIONS_SETTINGS_SEED = `
         return summaryFor(c);
       }
 
-      if (cmd === 'connection_set_tool_label') {
+      if (cmd === 'connection_set_tool_labels') {
         const tools = t.toolsByConnection[args.connectionId] || [];
-        const tool = tools.find((x) => x.pane_name === args.paneName);
-        if (tool) { tool.label = args.label; tool.label_source = 'user'; }
+        const named = args.paneNames.map((name) => tools.find((x) => x.pane_name === name));
+        if (named.length === 0 || named.includes(undefined)) throw 'No label was changed.';
+        for (const tool of named) { tool.label = args.label; tool.label_source = 'user'; }
         return null;
       }
 

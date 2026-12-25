@@ -19,6 +19,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - internal: removed a memory review window that could never open. (#1251)
 - If a connected service changes a tool that you had given a looser label, Pane puts the stricter label back. (#1220)
 - A tool's row shows what the service says about it when your label differs. (#1220)
+- Connection tools have readable names, with the service's own name underneath. (#1220)
+- You can select many tools and change their label at once. Pane asks first before making any of them less strict. (#1220)
 
 ## [1.0.108] - 2026-12-24
 
