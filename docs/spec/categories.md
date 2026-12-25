@@ -155,6 +155,17 @@ When the menu is closed (`.sidebar` without `.expanded`) and grouping is active,
 | `set_project_category` | `(project_id, Option<String>) → ()` | Set or clear category on a single project |
 | `update_project_settings` | `(..., category: Option<String>, ...) → ()` | `Some("")` = clear, `Some(v)` = set, `None` = skip |
 
+### 6.1 The agent's writer (BUILT, #1226)
+
+The agent's `set_category` tool (`ai-integration.md` §4.1) goes through `assign_category`, and `create_project` through the same `ensure_category`, both in `projects.rs`:
+
+- A name that differs only by case is the same category, under its stored name.
+- No category is left without a colour. With none asked for, it gets the palette colour the fewest categories use, the first on a tie, so an unused one always goes first.
+- Colours are the names in `src/lib/constants/categoryPalette.json`: teal, red, green, yellow, blue, gray, orange, and purple. Settings' picker reads the same file. A typed colour is refused with the list.
+- Only a project can be in a category: a folder and a system project are refused.
+- Everything is checked first and written in one transaction. Each success announces the category, and the project when its category changed.
+- There is no rename or delete tool. Those stay in Settings.
+
 ---
 
 ## 7. Sync Behavior

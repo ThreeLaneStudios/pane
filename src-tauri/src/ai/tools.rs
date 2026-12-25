@@ -289,7 +289,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "append_to_note".to_string(),
-            description: "Append text to the end of a note — use instead of edit_note for Memory, Soul, or other system notes; the backend handles existing content, you only provide the addition.".to_string(),
+            description: "Append text to the end of a note or system doc; you only provide the addition.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -351,10 +351,6 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     "description": {
                         "type": "string",
                         "description": "Optional description of the project"
-                    },
-                    "color": {
-                        "type": "string",
-                        "description": "Optional color for the project (as stored/displayed by the UI)"
                     },
                     "category": {
                         "type": "string",
@@ -571,6 +567,28 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     }
                 },
                 "required": ["project_id"]
+            }),
+            access: ToolAccess::Write,
+        },
+        // #1226. The colour names come from the one palette Settings reads too. The text is
+        // short on purpose: 9 tokens of the wire budget are left after it.
+        ToolDef {
+            name: "set_category".to_string(),
+            description: "Create a category, or put a project in one (new or existing).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Name. Empty takes the project out"
+                    },
+                    "project_id": { "type": "string" },
+                    "color": {
+                        "type": "string",
+                        "enum": crate::projects::category_palette().iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+                    }
+                },
+                "required": ["category"]
             }),
             access: ToolAccess::Write,
         },
@@ -1057,7 +1075,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                         // fallback for a provider that doesn't strictly
                         // enforce `required`).
                         "enum": ["job", "reminder"],
-                        "description": "Required. Set to 'job' for a normal scheduled/recurring job that should actually DO something when it fires. Set to 'reminder' for a one-off reminder (requires run_at, not cron) that posts its brief directly with no provider call."
+                        "description": "'job' does work when it fires. 'reminder' (needs run_at) only posts its brief."
                     }
                 },
                 "required": ["brief", "kind"]
@@ -1218,12 +1236,14 @@ const WEB_TOOL_RUNTIME_ALLOWLIST: [&str; 4] = ["anthropic", "openrouter", "ollam
 /// the user did not type). These are the Rule 20 actions (delete / move /
 /// overwrite) that need the user's OK; `edit_note`/`append_to_note` stay
 /// offered because edits are versioned and recoverable (§36.5.1, §36.14 #5).
+/// `set_category` (#1226) is here because nobody is watching a job regroup the
+/// user's projects.
 /// Same two-layer shape as `MUTATE_EXISTING_TOOLS` under web taint
 /// (INVARIANTS §4.6): withheld from the offered set here, AND independently
 /// refused at dispatch time if the model names one anyway
 /// (`ai::chat::check_proactive_tool_policy`) — see that function's own doc
 /// comment for why the second layer is not decorative.
-pub(crate) const PROACTIVE_WITHHELD_TOOLS: [&str; 3] = ["delete_note", "move_note", "move_folder"];
+pub(crate) const PROACTIVE_WITHHELD_TOOLS: [&str; 4] = ["delete_note", "move_note", "move_folder", "set_category"];
 
 /// #3104 — every `chat_messages_local` row-projection `SELECT` (the 5 sites
 /// that carry/need `synthetic`/`continued`/`job_id`: `maybe_compact_thread`'s
@@ -1895,9 +1915,9 @@ mod runtime_gating_tests {
     }
 
     // §36.5.1/§36.5.4 — proactive-turn offer-time filter. Required test 1
-    // (§36.5.4): "Proactive turn: offered set lacks the three withheld tools."
+    // (§36.5.4): "Proactive turn: offered set lacks the withheld tools" (three then, four since #1226).
     #[test]
-    fn test_get_pane_tools_for_runtime_proactive_withholds_the_three() {
+    fn test_get_pane_tools_for_runtime_proactive_withholds_the_four() {
         for runtime in ["anthropic", "openrouter", "ollama", "venice", "openclaw"] {
             let tools = get_pane_tools_for_runtime(runtime, true, true, false);
             for name in PROACTIVE_WITHHELD_TOOLS {
@@ -1914,10 +1934,10 @@ mod runtime_gating_tests {
     // Required test 3 (§36.5.4): "Interactive turn, same session: offered set
     // includes them (no regression)." This is the direct pin for the task's
     // own named "quietest regression" (a wrong default on either call site's
-    // `proactive` argument silently withholding the three for the WRONG turn
+    // `proactive` argument silently withholding them for the WRONG turn
     // type) — run alongside, never instead of, the withholding test above.
     #[test]
-    fn test_get_pane_tools_for_runtime_interactive_includes_the_three() {
+    fn test_get_pane_tools_for_runtime_interactive_includes_the_four() {
         for runtime in ["anthropic", "openrouter", "ollama", "venice", "openclaw"] {
             let tools = get_pane_tools_for_runtime(runtime, false, true, false);
             for name in PROACTIVE_WITHHELD_TOOLS {
@@ -1932,13 +1952,13 @@ mod runtime_gating_tests {
     }
 
     #[test]
-    fn test_get_pane_tools_for_runtime_proactive_removes_exactly_three_tools() {
+    fn test_get_pane_tools_for_runtime_proactive_removes_exactly_four_tools() {
         let interactive = get_pane_tools_for_runtime("anthropic", false, true, false);
         let proactive = get_pane_tools_for_runtime("anthropic", true, true, false);
         assert_eq!(
             interactive.len(),
-            proactive.len() + 3,
-            "proactive=true must remove exactly the 3 PROACTIVE_WITHHELD_TOOLS, nothing else"
+            proactive.len() + 4,
+            "proactive=true must remove exactly the 4 PROACTIVE_WITHHELD_TOOLS, nothing else"
         );
     }
 
@@ -2002,7 +2022,8 @@ mod sheets_tool_schema_tests {
         // #907: -3 for navigate_kanban, navigate_calendar, and set_filter, bringing the total to 42.
         // #921: +1 for show_due_today, bringing the total to 43.
         // #927: +1 for navigate_jobs, bringing the total to 44.
-        assert_eq!(tools.len(), 44, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today + 1 navigate_jobs");
+        // #1226: +1 for set_category, bringing the total to 45.
+        assert_eq!(tools.len(), 45, "expected 37 pre-PR4 tools + 5 schedule-family tools + 1 spawn_job + 1 generate_image + 1 read_chat_context - 3 removed view tools + 1 show_due_today + 1 navigate_jobs + 1 set_category");
     }
 
     // Test 2: each of the 8 sheet ToolDefs has the exact name string used in dispatch.
@@ -2595,19 +2616,6 @@ pub(crate) fn atomic_write_authorized(
 }
 
 
-fn system_relative_from_db_path(file_path: &str) -> Result<std::path::PathBuf, String> {
-    let path = std::path::Path::new(file_path);
-    PaneFs::validate_relative(path)
-        .map_err(|e| policy_error("Unsafe system file path in database", e))?;
-    let relative = path
-        .strip_prefix(std::path::Path::new(".pane/system"))
-        .map_err(|_| "System file path is outside .pane/system".to_string())?;
-    PaneFs::validate_relative(relative)
-        .map_err(|e| policy_error("Unsafe system-relative file path in database", e))?;
-    Ok(relative.to_path_buf())
-}
-
-
 pub(crate) fn read_runtime_project_memory(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -3054,6 +3062,226 @@ pub(crate) fn resolve_note_id(conn: &rusqlite::Connection, id_or_title: &str) ->
 }
 
 
+/// #1247: what a log line may show of a tool call's arguments. The text an agent
+/// writes to a note, which may be one of its own docs, is never logged: its size is.
+pub(crate) fn tool_args_for_log(tool: &str, raw: &str) -> String {
+    let text_key = match tool {
+        "edit_note" => "content",
+        "append_to_note" => "text",
+        _ => return raw.to_string(),
+    };
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut args) if args.is_object() => {
+            if let Some(text) = args.get_mut(text_key) {
+                *text = json!(format!("[{} bytes]", text.as_str().map_or(0, str::len)));
+            }
+            args.to_string()
+        }
+        _ => format!("[{} bytes, not shown]", raw.len()),
+    }
+}
+
+
+/// #1247: one of the five docs an agent may edit about itself.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OwnDoc {
+    pub file: &'static str,
+    pub name: &'static str,
+}
+
+/// Never Memory and never the daily logs: the memory pipeline writes those (INVARIANTS, Memory System).
+const OWN_DOCS: [OwnDoc; 5] = [
+    OwnDoc { file: "SOUL.md", name: "Soul" },
+    OwnDoc { file: "AGENTS.md", name: "Rules" },
+    OwnDoc { file: "IDENTITY.md", name: "Identity" },
+    OwnDoc { file: "USER.md", name: "User" },
+    OwnDoc { file: "TOOLS.md", name: "Tools" },
+];
+
+impl OwnDoc {
+    fn by_file(name: &str) -> Option<&'static OwnDoc> {
+        let name = if name.eq_ignore_ascii_case("RULES.md") { "AGENTS.md" } else { name };
+        OWN_DOCS.iter().find(|d| d.file.eq_ignore_ascii_case(name))
+    }
+
+    fn by_name(name: &str) -> Option<&'static OwnDoc> {
+        OWN_DOCS.iter().find(|d| d.name.eq_ignore_ascii_case(name))
+    }
+
+    fn label(&self) -> String {
+        format!("{} ({})", self.name, self.file)
+    }
+}
+
+const MEMORY_AND_LOGS_REFUSAL: &str = "Cannot append to Memory or Daily Log notes directly. Daily logs are written by the extraction pipeline. Memory notes are written by synthesis.";
+
+/// `MEMORY.md`, or a daily log's file name (`2026-12-20.md`), with or without its folder.
+fn is_memory_or_log_file(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.eq_ignore_ascii_case("MEMORY.md")
+        || base.strip_suffix(".md").is_some_and(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
+}
+
+/// #1247: what `edit_note`, `append_to_note`, and `read_note` act on.
+#[derive(Debug, PartialEq)]
+pub(crate) enum EditTarget {
+    /// A row in `notes`.
+    Note(String),
+    /// One of the acting agent's own docs, a file with no row.
+    OwnDoc { agent_id: String, doc: &'static OwnDoc },
+}
+
+/// #1247: the one place that decides what a `note_id` means to those tools, and to the
+/// project write guard, so the check and the write cannot disagree. In order: a note's
+/// ID; a doc's file name; a note's title; a doc's plain name, which any note of that
+/// title outside the Trash keeps for itself.
+///
+/// A doc is always the acting agent's own. A setup chat never gets one (its "Soul" is a
+/// draft, and the real one belongs to the default agent), and neither does a background
+/// job, which does not see the docs it would rewrite. Memory and daily logs are refused.
+pub(crate) fn resolve_edit_target(
+    conn: &rusqlite::Connection,
+    raw: &str,
+    context: &Option<serde_json::Value>,
+) -> Result<EditTarget, String> {
+    let name = raw.trim();
+    let is_id: bool = conn
+        .query_row("SELECT COUNT(*) > 0 FROM notes WHERE id = ?1", [raw], |row| row.get(0))
+        .map_err(|e| format!("Failed to look up note: {}", e))?;
+    if is_id {
+        return note_edit_target(conn, raw.to_string(), context);
+    }
+    if is_memory_or_log_file(name) {
+        return Err(MEMORY_AND_LOGS_REFUSAL.to_string());
+    }
+    let in_setup = is_workshop_session(conn, context);
+    if let Some(doc) = OwnDoc::by_file(name).filter(|_| !in_setup) {
+        return own_doc_target(conn, doc, context);
+    }
+    if let Some(doc) = OwnDoc::by_name(name).filter(|_| !in_setup) {
+        let taken: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM notes WHERE LOWER(title) = LOWER(?1) AND deleted_at IS NULL",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to look up note: {}", e))?;
+        if !taken {
+            return own_doc_target(conn, doc, context);
+        }
+    }
+    note_edit_target(conn, resolve_note_id(conn, raw)?, context)
+}
+
+fn own_doc_target(
+    conn: &rusqlite::Connection,
+    doc: &'static OwnDoc,
+    context: &Option<serde_json::Value>,
+) -> Result<EditTarget, String> {
+    // Every job turn's context carries its job's ID (`scheduler::build_job_context_clone`).
+    if context.as_ref().is_some_and(|c| c.get("ownJobId").is_some() || c.get("jobProjectId").is_some()) {
+        return Err("Your own docs can't be changed in a background job. Say what should change in your reply.".to_string());
+    }
+    Ok(EditTarget::OwnDoc { agent_id: resolve_acting_agent_id(conn, context)?, doc })
+}
+
+/// A row, unless it stands for a file under `.pane/system`. An old database can hold
+/// such rows: one for the acting agent's own doc means that doc, any other is refused.
+fn note_edit_target(
+    conn: &rusqlite::Connection,
+    note_id: String,
+    context: &Option<serde_json::Value>,
+) -> Result<EditTarget, String> {
+    let (note_type, file_path, project_id): (Option<String>, Option<String>, Option<String>) = conn
+        .query_row("SELECT note_type, file_path, project_id FROM notes WHERE id = ?1", [&note_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("Note not found: {}", e))?;
+    // A setup chat's own drafts may be tagged, and are its to edit (#2309).
+    if project_id.as_deref() == Some(crate::notes::WORKSHOP_SCOPE_ID) {
+        return Ok(EditTarget::Note(note_id));
+    }
+    if matches!(note_type.as_deref(), Some("memory") | Some("daily")) {
+        return Err(MEMORY_AND_LOGS_REFUSAL.to_string());
+    }
+    let path = file_path.unwrap_or_default();
+    let Some((_, in_system)) = path.split_once(".pane/system/") else {
+        return Ok(EditTarget::Note(note_id));
+    };
+    if is_memory_or_log_file(in_system) {
+        return Err(MEMORY_AND_LOGS_REFUSAL.to_string());
+    }
+    if let Some((folder, doc)) = in_system.split_once('/').and_then(|(f, file)| Some((f, OwnDoc::by_file(file)?))) {
+        if let EditTarget::OwnDoc { agent_id, doc } = own_doc_target(conn, doc, context)? {
+            let own: String = conn
+                .query_row("SELECT workspace_path FROM ai_agents WHERE id = ?1", [&agent_id], |row| row.get(0))
+                .map_err(|e| format!("Agent not found: {}", e))?;
+            if own == folder && !is_workshop_session(conn, context) {
+                return Ok(EditTarget::OwnDoc { agent_id, doc });
+            }
+        }
+    }
+    Err("That is an agent's system file, and not one of your own docs, so you can't change it.".to_string())
+}
+
+/// The content-loss rule for every system doc, a file or a row: an edit that removes
+/// more than half is refused. Off while onboarding runs, when the drafts are rewritten.
+fn content_loss_refusal(conn: &rusqlite::Connection, label: &str, current: &str, new: &str) -> Option<String> {
+    let onboarding_done = crate::database::get_ai_setting(conn, "onboarding_completed").as_deref() == Some("true");
+    let (old_len, new_len) = (current.trim().len(), new.trim().len());
+    if !onboarding_done || old_len <= 100 || new_len >= old_len * 50 / 100 {
+        return None;
+    }
+    let reduction_pct = ((old_len - new_len) * 100) / old_len;
+    eprintln!("[AI-EDIT] BLOCKED: system doc content reduction {}% ({} -> {} chars), doc={}", reduction_pct, old_len, new_len, label);
+    Some(format!(
+        "Edit rejected: this is a protected system doc ({}). The edit would remove {}% of it ({} -> {} chars), and one edit may not remove more than half. Send the whole doc with your change in it.",
+        label, reduction_pct, old_len, new_len
+    ))
+}
+
+/// The start of the result for a doc that was changed. A doc is no row in `notes`, so
+/// `tool_entity_change` announces nothing for it.
+const OWN_DOC_UPDATED: &str = "Updated your ";
+
+fn save_own_doc(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    doc: &OwnDoc,
+    content: &str,
+) -> Result<String, String> {
+    crate::notes::write_agent_system_file(conn, agent_id, doc.file, content)?;
+    eprintln!("[OWN-DOC] Saved: agent={} file={} ({} bytes)", agent_id, doc.file, content.len());
+    Ok(format!("{}{} doc. You use it from the next message.", OWN_DOC_UPDATED, doc.label()))
+}
+
+fn edit_own_doc(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    doc: &OwnDoc,
+    params: &serde_json::Value,
+) -> Result<String, String> {
+    if let Some(key) = ["title", "status", "due_date"].iter().find(|k| params.get(**k).is_some_and(|v| !v.is_null())) {
+        return Err(format!("{} is one of your own docs. It has no {}: only its content can be edited. Nothing was changed.", doc.label(), key));
+    }
+    let content = params["content"].as_str().ok_or("content required: the whole new text of the doc")?;
+    let current = crate::notes::read_agent_system_file(conn, agent_id, doc.file)?.unwrap_or_default();
+    if let Some(refusal) = content_loss_refusal(conn, &doc.label(), &current, content) {
+        return Ok(refusal);
+    }
+    save_own_doc(conn, agent_id, doc, content)
+}
+
+/// `text` after what is already there, with a blank line between.
+fn appended(current: &str, text: &str) -> String {
+    if current.trim().is_empty() {
+        text.to_string()
+    } else {
+        format!("{}\n\n{}", current.trim_end(), text)
+    }
+}
+
+
 fn execute_create_note(
     params: &serde_json::Value,
     db: &DbState,
@@ -3205,15 +3433,22 @@ fn folder_fallback_suffix(folder_fallback_used: bool) -> &'static str {
 /// `is_main`/workspace lookup at all — every write here targets an already-resolved
 /// `file_path` (or is skipped for DB-only sentinel-scope notes per #2288/#2302). There is
 /// nothing for D7's session-scoped resolution rule to replace here, so this function keeps
-/// its original signature (no `context` param) — adding one would be a dead parameter.
-fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
+/// its write path. `context` (#1247) only goes to `resolve_edit_target`, which decides
+/// whether the name means a note or one of the acting agent's own docs.
+fn execute_edit_note(
+    params: &serde_json::Value,
+    db: &DbState,
+    context: &Option<serde_json::Value>,
+) -> Result<String, String> {
     use crate::database::write_note_content;
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
 
-    // Resolve note_id (title → UUID)
-    let note_id = resolve_note_id(&conn, note_id_raw)?;
+    let note_id = match resolve_edit_target(&conn, note_id_raw, context)? {
+        EditTarget::Note(id) => id,
+        EditTarget::OwnDoc { agent_id, doc } => return edit_own_doc(&conn, &agent_id, doc, params),
+    };
 
     // A set note_type marks a system doc, Soul and Rules included (#1238).
     let note_type: Option<String> = conn
@@ -3225,43 +3460,17 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
         .ok()
         .flatten();
 
-    // Check if onboarding is in progress — the content-loss guard is off during it
-    let onboarding_active = {
-        let val = crate::database::get_ai_setting(&conn, "onboarding_completed")
-            .unwrap_or_else(|| "false".to_string());
-        val != "true"
-    };
-
     // Content-loss guard for ALL system notes (any note with note_type set)
-    // Prevents AI from accidentally rewriting/summarizing system notes
-    let is_system_note = note_type.is_some();
-    if is_system_note && !onboarding_active {
-        if let Some(new_content) = params["content"].as_str() {
-            // Read current content from file
-            let current_content = conn
-                .query_row(
-                    "SELECT COALESCE(body, content_preview, '') FROM notes WHERE id = ?1",
-                    params![&note_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .unwrap_or_default();
-
-            let old_len = current_content.trim().len();
-            let new_len = new_content.trim().len();
-
-            // If old content exists and new content is significantly shorter (>50% reduction), block the edit
-            if old_len > 100 && new_len < (old_len * 50 / 100) {
-                let reduction_pct = ((old_len - new_len) * 100) / old_len;
-                eprintln!("[AI-EDIT] BLOCKED: system note content reduction {}% ({} → {} chars), note_type={:?}",
-                    reduction_pct, old_len, new_len, note_type);
-                return Ok(format!(
-                    "Edit rejected: this is a protected system note ({}). The proposed edit would remove {}% of the content ({} -> {} chars). System notes are append-only — add new information without removing existing content.",
-                    note_type.as_deref().unwrap_or("system"),
-                    reduction_pct,
-                    old_len,
-                    new_len
-                ));
-            }
+    if let (Some(note_type), Some(new_content)) = (note_type.as_deref(), params["content"].as_str()) {
+        let current_content = conn
+            .query_row(
+                "SELECT COALESCE(body, content_preview, '') FROM notes WHERE id = ?1",
+                params![&note_id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default();
+        if let Some(refusal) = content_loss_refusal(&conn, note_type, &current_content, new_content) {
+            return Ok(refusal);
         }
     }
 
@@ -3345,11 +3554,6 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
                     &file_path,
                     content.len()
                 );
-                eprintln!(
-                    "[AI-EDIT] Content preview: {:?}",
-                    content.chars().take(100).collect::<String>()
-                );
-
                 write_note_content(&file_path, content, Some(&conn))?;
                 eprintln!(
                     "[AI-EDIT] Wrote content to file: {:?}, length: {}",
@@ -3405,10 +3609,8 @@ fn execute_edit_note(params: &serde_json::Value, db: &DbState) -> Result<String,
 }
 
 
-/// ADR-0062 D7: session-scoped (the fallback branch below resolves "whose
-/// workspace does this orphaned system note belong to" from the calling session's
-/// bound agent). `context` matches `execute_create_note`'s existing precedent
-/// shape (`:2183-2187`).
+/// `context` goes to `resolve_edit_target` (#1247). No row resolved here stands for a
+/// file under `.pane/system`, so there is no second write to one.
 fn execute_append_to_note(
     params: &serde_json::Value,
     db: &DbState,
@@ -3420,10 +3622,15 @@ fn execute_append_to_note(
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
     let text = params["text"].as_str().ok_or("text required")?;
 
-    // Resolve note_id (title → UUID)
-    let note_id = resolve_note_id(&conn, note_id_raw)?;
+    let note_id = match resolve_edit_target(&conn, note_id_raw, context)? {
+        EditTarget::Note(id) => id,
+        EditTarget::OwnDoc { agent_id, doc } => {
+            let current = crate::notes::read_agent_system_file(&conn, &agent_id, doc.file)?.unwrap_or_default();
+            return save_own_doc(&conn, &agent_id, doc, &appended(&current, text));
+        }
+    };
 
-    // Guard: Memory and Daily Log notes are pipeline-only — reject AI appends
+    // Guard: a setup chat's draft tagged as Memory. `resolve_edit_target` refused the real ones.
     {
         let guard_note_type: Option<String> = conn
             .query_row(
@@ -3436,7 +3643,7 @@ fn execute_append_to_note(
         if let Some(ref nt) = guard_note_type {
             if nt == "memory" || nt == "daily" {
                 return Ok(serde_json::json!({
-                    "error": "Cannot append to Memory or Daily Log notes directly. Daily logs are written by the extraction pipeline. Memory notes are written by synthesis."
+                    "error": MEMORY_AND_LOGS_REFUSAL
                 }).to_string());
             }
         }
@@ -3460,11 +3667,7 @@ fn execute_append_to_note(
         .unwrap_or_default();
 
     // Append with blank line separator
-    let new_content = if current_content.trim().is_empty() {
-        text.to_string()
-    } else {
-        format!("{}\n\n{}", current_content.trim_end(), text)
-    };
+    let new_content = appended(&current_content, text);
 
     // Save version before overwriting
     if !current_content.trim().is_empty() {
@@ -3515,124 +3718,6 @@ fn execute_append_to_note(
             .unwrap_or_else(|_| (String::new(), 0));
 
         // FTS update happens automatically via trigger (§486)
-    }
-
-    // Flat-file write-back for system notes (especially daily logs)
-    let note_type: Option<String> = conn
-        .query_row(
-            "SELECT note_type FROM notes WHERE id = ?1",
-            rusqlite::params![note_id],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
-
-    // §24: Flat-file write-back for system notes (daily logs, agent files)
-    // Uses file_path from notes table to determine if this is a system note
-    if let Some(ref nt) = note_type {
-        let file_path: Option<String> = conn
-            .query_row(
-                "SELECT file_path FROM notes WHERE id = ?1",
-                rusqlite::params![note_id],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
-
-        // Check if this note's file_path points to .pane/system/ (agent-managed file)
-        let is_system_note = file_path
-            .as_ref()
-            .map(|fp| fp.contains(".pane/system/"))
-            .unwrap_or(false);
-
-        if is_system_note {
-            let is_daily = nt == "daily";
-            let daily_filename: Option<String> = if is_daily {
-                conn.query_row(
-                    "SELECT title FROM notes WHERE id = ?1",
-                    rusqlite::params![note_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()
-                .map(|t| format!("{}.md", t))
-            } else {
-                None
-            };
-            let filename: Option<&str> = match nt.as_str() {
-                "soul" => Some("SOUL.md"),
-                "memory" => Some("MEMORY.md"),
-                "rules" => Some("AGENTS.md"),
-                "identity" => Some("IDENTITY.md"),
-                "user" => Some("USER.md"),
-                "tools" => Some("TOOLS.md"),
-                "daily" => daily_filename.as_deref(),
-                _ => None,
-            };
-            if let Some(fname) = filename {
-                PaneFs::validate_name(fname)
-                    .map_err(|e| policy_error("Unsafe system note filename", e))?;
-                let pane_fs =
-                    PaneFs::for_runtime().map_err(|e| policy_error("Filesystem policy", e))?;
-                let relative = if let Some(ref fp) = file_path {
-                    let db_relative = system_relative_from_db_path(fp)?;
-                    let parent = db_relative
-                        .parent()
-                        .ok_or("System note path in database has no parent")?;
-                    let relative = parent.join(fname);
-                    PaneFs::validate_relative(&relative)
-                        .map_err(|e| policy_error("Unsafe system note path", e))?;
-                    relative
-                } else {
-                    // ADR-0062 D7: session-scoped resolution instead of the old
-                    // ambient is_main lookup — resolve the acting agent from context
-                    // (session in scope) or the designated default otherwise.
-                    let acting_agent_id = resolve_acting_agent_id(&conn, context)?;
-                    let workspace: String = conn
-                        .query_row(
-                            "SELECT workspace_path FROM ai_agents WHERE id = ?1",
-                            rusqlite::params![&acting_agent_id],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| format!("Resolved agent workspace not found: {}", e))?;
-                    PaneFs::validate_name(&workspace)
-                        .map_err(|e| policy_error("Unsafe agent workspace path in database", e))?;
-                    if is_daily {
-                        PaneFs::relative_from_names([workspace.as_str(), "logs", fname])
-                    } else {
-                        PaneFs::relative_from_names([workspace.as_str(), fname])
-                    }
-                    .map_err(|e| policy_error("Unsafe system note path", e))?
-                };
-                let parent = relative.parent().ok_or("System note path has no parent")?;
-                pane_fs
-                    .create_dir_all(PaneRoot::System, parent)
-                    .map_err(|e| policy_error("Failed to create system note directory", e))?;
-                let flat_path = pane_fs
-                    .authorize_write(PaneRoot::System, &relative)
-                    .map_err(|e| policy_error("Unsafe system note destination", e))?;
-
-                let should_write = if flat_path.as_path().exists() {
-                    match std::fs::metadata(flat_path.as_path()) {
-                        Ok(meta) => match meta.modified() {
-                            Ok(file_mtime) => {
-                                let note_updated: chrono::DateTime<chrono::Utc> =
-                                    now.parse().unwrap_or_else(|_| chrono::Utc::now());
-                                let file_time: chrono::DateTime<chrono::Utc> = file_mtime.into();
-                                note_updated >= file_time
-                            }
-                            Err(_) => true,
-                        },
-                        Err(_) => true,
-                    }
-                } else {
-                    true
-                };
-                if should_write {
-                    atomic_write(flat_path.as_path(), &new_content)?;
-                    eprintln!("[flat-sync] Synced {} to {:?}", fname, flat_path.as_path());
-                }
-            }
-        }
     }
 
     Ok(format!(
@@ -3704,7 +3789,6 @@ fn execute_create_project(
 ) -> Result<String, String> {
     let name = params["name"].as_str().ok_or("name required")?;
     let description = params["description"].as_str().map(|s| s.to_string());
-    let color = params["color"].as_str().map(|s| s.to_string());
 
     let agent_id = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -3716,7 +3800,8 @@ fn execute_create_project(
     let request = CreateProjectRequest {
         name: name.to_string(),
         description,
-        color,
+        // Reserved, and shown nowhere (categories.md 1.3): the colour is the category's.
+        color: None,
         category: params["category"].as_str().map(|s| s.to_string()),
         first_folder_name: params["first_folder_name"].as_str().map(|s| s.to_string()),
         is_favorite: None,
@@ -8657,7 +8742,7 @@ mod stage1_backend_emit_tests {
 
         // Call 5: edit_note — edits the note create_note just made, last in the turn.
         let edit_params = serde_json::json!({ "note_id": note_id, "content": "edited within the same turn" });
-        let edit_result = execute_edit_note(&edit_params, &db_ref)
+        let edit_result = execute_edit_note(&edit_params, &db_ref, &None)
             .expect("execute_edit_note should succeed");
         emit_entity_change_for_tool(app.handle(), "edit_note", &edit_params, &edit_result, &db_ref);
 
@@ -8848,7 +8933,7 @@ mod item_e_agent_event_resolution_tests {
         // The agent passes the TITLE, not the UUID — resolve_note_id's
         // documented, supported calling convention.
         let params = serde_json::json!({ "note_id": "Unique Title For Edit", "content": "edited via title" });
-        let result = execute_edit_note(&params, &db_ref).expect("execute_edit_note should succeed");
+        let result = execute_edit_note(&params, &db_ref, &None).expect("execute_edit_note should succeed");
         emit_entity_change_for_tool(app.handle(), "edit_note", &params, &result, &db_ref);
 
         let events = capture.events();
@@ -9093,7 +9178,7 @@ mod item_e_agent_event_resolution_tests {
                 "edit_note" => {
                     let note_id = make_note(&db_ref, &project.id, &format!("RW target for {}", name));
                     let params = serde_json::json!({ "note_id": note_id, "content": "rw edited" });
-                    let result = execute_edit_note(&params, &db_ref).expect("edit_note should succeed");
+                    let result = execute_edit_note(&params, &db_ref, &None).expect("edit_note should succeed");
                     (params, result)
                 }
                 "append_to_note" => {
@@ -9133,6 +9218,11 @@ mod item_e_agent_event_resolution_tests {
                 "star_project" => {
                     let params = serde_json::json!({ "project_id": project.id });
                     let result = execute_star_project(&params, &db_ref).expect("star_project should succeed");
+                    (params, result)
+                }
+                "set_category" => {
+                    let params = serde_json::json!({ "category": "RW category", "project_id": project.id });
+                    let result = execute_set_category(&params, &db_ref, None).expect("set_category should succeed");
                     (params, result)
                 }
                 "move_note" => {
@@ -9757,6 +9847,32 @@ pub(crate) fn execute_star_project(
 }
 
 
+/// #1226: `set_category`. The write guard has already refused another project, or none,
+/// from a project's chat. What is left to that chat is a category other projects share:
+/// it may use one, and not recolour it.
+fn execute_set_category(
+    params: &serde_json::Value,
+    db: &DbState,
+    session_project_id: Option<&str>,
+) -> Result<String, String> {
+    let category = params["category"].as_str().ok_or("category required (empty takes the project out of its category)")?;
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    let project_id = match params["project_id"].as_str().filter(|p| !p.trim().is_empty()) {
+        Some(raw) => Some(resolve_project_id(&conn, raw)?),
+        None => None,
+    };
+    eprintln!("[set_category] Called: category={:?} project={:?} color={:?}", category, project_id, params["color"].as_str());
+    let change = crate::projects::assign_category(
+        &conn,
+        category,
+        params["color"].as_str(),
+        project_id.as_deref(),
+        session_project_id.is_none(),
+    )?;
+    serde_json::to_string(&change).map_err(|e| format!("Failed to describe the change: {}", e))
+}
+
+
 fn execute_set_priority(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
@@ -9782,9 +9898,21 @@ fn execute_set_priority(params: &serde_json::Value, db: &DbState) -> Result<Stri
 }
 
 
-fn execute_read_note(params: &serde_json::Value, db: &DbState) -> Result<String, String> {
+fn execute_read_note(
+    params: &serde_json::Value,
+    db: &DbState,
+    context: &Option<serde_json::Value>,
+) -> Result<String, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let note_id_raw = params["note_id"].as_str().ok_or("note_id required")?;
+
+    // #1247: the agent's own doc, by the names it edits it by. Reading is otherwise as it was:
+    // what an edit refuses can still be looked up below.
+    if let Ok(EditTarget::OwnDoc { agent_id, doc }) = resolve_edit_target(&conn, note_id_raw, context) {
+        return Ok(crate::notes::read_agent_system_file(&conn, &agent_id, doc.file)?
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| format!("(your {} doc is empty)", doc.label())));
+    }
 
     // Resolve note_id, optionally scoped by project
     let note_id = if let Ok(id) =
@@ -10279,7 +10407,9 @@ pub(crate) fn check_cross_project_write_permission(
         // covers. Added here rather than a new arm since the validation is
         // identical: absent project_id rejected, mismatched project_id
         // rejected.
-        "create_note" | "create_folder" | "create_sheet" | "star_project" => {
+        // #1226: set_category is the same shape. With no project_id it would act on a
+        // category every project shares, which is Home's to do.
+        "create_note" | "create_folder" | "create_sheet" | "star_project" | "set_category" => {
             match params.get("project_id").and_then(|v| v.as_str()) {
                 None => Err(format!(
                     "project_id is required for {}; use the session project ID",
@@ -10507,7 +10637,7 @@ fn check_home_only_tool_permission(
 /// NOTE: see `project_scoped_tools()` above for the full comparison between
 /// this constant and that function's set — they must never be merged into
 /// one.
-pub(crate) const MUTATE_EXISTING_TOOLS: [&str; 23] = [
+pub(crate) const MUTATE_EXISTING_TOOLS: [&str; 24] = [
     "edit_note",
     "append_to_note",
     // #3161 PR 1: when `note_id` is given, generate_image inserts a new
@@ -10526,6 +10656,8 @@ pub(crate) const MUTATE_EXISTING_TOOLS: [&str; 23] = [
     "set_status",
     "set_priority",
     "star_project",
+    // #1226: changes a project's row, or a colour other projects share.
+    "set_category",
     // #2339 PR 16: mutate an existing sheet's cells/structure — same class as
     // edit_note/create_subtask (create_sheet stays OUT, same ADR-0064 D4
     // rationale as create_note: new content has bounded blast radius).
@@ -10962,6 +11094,10 @@ fn tool_entity_change(
     if result_msg.starts_with("REFUSED:") || result_msg.starts_with("Edit rejected:") {
         return None;
     }
+    // #1247: the agent's own doc, not a note that happens to share its name.
+    if matches!(name, "edit_note" | "append_to_note") && result_msg.starts_with(OWN_DOC_UPDATED) {
+        return None;
+    }
 
     match name {
         "create_sheet" => sheet_note_id(result_msg).map(|id| (id, ENTITY_SHEET, REASON_CREATED)),
@@ -11060,24 +11196,40 @@ pub(crate) fn emit_entity_change_for_tool<R: tauri::Runtime>(
             return;
         }
         if let Some(project_id) = id_suffix(result_msg) {
-            let default_folder_id: Option<String> = db
+            let (default_folder_id, category): (Option<String>, Option<String>) = db
                 .0
                 .lock()
                 .ok()
                 .and_then(|conn| {
                     conn.query_row(
-                        "SELECT default_folder_id FROM projects WHERE id = ?1",
+                        "SELECT default_folder_id, category FROM projects WHERE id = ?1",
                         rusqlite::params![&project_id],
-                        |row| row.get::<_, Option<String>>(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .ok()
                 })
-                .flatten();
+                .unwrap_or_default();
             crate::projects::emit_project_created_events(
                 app,
                 &project_id,
                 default_folder_id.as_deref(),
+                category.as_deref(),
             );
+        }
+        return;
+    }
+
+    // #1226: one call, up to two events: the category, and the project that moved.
+    if name == "set_category" {
+        match serde_json::from_str::<crate::projects::CategoryChange>(result_msg) {
+            Ok(change) => {
+                let reason = if change.category_created { REASON_CREATED } else { REASON_EDITED };
+                emit_data_changed(app, &change.category, crate::refresh_event::ENTITY_CATEGORY, reason);
+                if let Some(project_id) = &change.changed_project_id {
+                    emit_data_changed(app, project_id, ENTITY_PROJECT, REASON_EDITED);
+                }
+            }
+            Err(e) => eprintln!("[set_category] Changed a category but could not say so: {}", e),
         }
         return;
     }
@@ -13930,7 +14082,18 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
             // project_id directly — absent rejected, mismatched rejected.
             // note_id/folder_id tools: owning project resolved from DB, mismatched rejected.
             // FAIL CLOSED — unresolvable IDs / absent project_id are rejected, not skipped.
-            check_cross_project_write_permission(&conn, name, params, session_pid)?;
+            //
+            // #1247: what an edit lands on is decided by the resolver the executor
+            // uses. The agent's own doc belongs to no project; a note is checked as before.
+            let edits_own_doc = match (name, params["note_id"].as_str()) {
+                ("edit_note" | "append_to_note", Some(raw)) => {
+                    matches!(resolve_edit_target(&conn, raw, context)?, EditTarget::OwnDoc { .. })
+                }
+                _ => false,
+            };
+            if !edits_own_doc {
+                check_cross_project_write_permission(&conn, name, params, session_pid)?;
+            }
         }
     }
     // If session_project_id is None → Home chat → allow cross-project access.
@@ -13945,7 +14108,7 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
     match name {
         "create_note" => execute_create_note(params, db, context),
         "edit_note" => {
-            let result = execute_edit_note(params, db);
+            let result = execute_edit_note(params, db, context);
             // #2068 fix: fire due-date watcher after AI edits due_date.
             // Mirrors the companion-clear + check pattern in notes.rs update_note.
             if result.is_ok() {
@@ -13985,8 +14148,9 @@ pub(crate) fn execute_single_tool<R: tauri::Runtime>(
         "create_subtask" => execute_create_subtask(params, db),
         "delete_note" => execute_delete_note(params, db),
         "star_project" => execute_star_project(params, db),
+        "set_category" => execute_set_category(params, db, session_project_id),
         "read_project_memory" => execute_read_project_memory(params, db),
-        "read_note" => execute_read_note(params, db),
+        "read_note" => execute_read_note(params, db, context),
         "read_project_chat" => execute_read_project_chat(params, db),
         "navigate" => Ok("Navigation handled separately".to_string()),
         "show_view" => Ok("View navigation handled separately".to_string()),
@@ -14611,6 +14775,7 @@ mod edit_append_note_fts5_tests {
                 word_count INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'active',
                 note_type TEXT,
+                project_id TEXT,
                 deleted_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -14669,7 +14834,7 @@ mod edit_append_note_fts5_tests {
             "content": "Updated content with new keywords elephants and zebras."
         });
 
-        let result = execute_edit_note(&edit_params, &db_state);
+        let result = execute_edit_note(&edit_params, &db_state, &None);
         assert!(result.is_ok(), "Edit should succeed: {:?}", result);
 
         // Re-acquire connection
@@ -14715,6 +14880,7 @@ mod edit_append_note_fts5_tests {
                 file_path TEXT,
                 word_count INTEGER DEFAULT 0,
                 note_type TEXT,
+                project_id TEXT,
                 deleted_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -18963,7 +19129,7 @@ mod workshop_sentinel_scope_tests {
 
         // Must not error (specifically must not fail trying to resolve a
         // filesystem path for an empty file_path).
-        let result = execute_edit_note(&params, &db);
+        let result = execute_edit_note(&params, &db, &None);
         assert!(
             result.is_ok(),
             "execute_edit_note must succeed for a DB-only note, got: {:?}",
@@ -19012,7 +19178,7 @@ mod workshop_sentinel_scope_tests {
             "status": "todo"
         });
 
-        let result = execute_edit_note(&params, &db);
+        let result = execute_edit_note(&params, &db, &None);
         assert!(result.is_ok(), "metadata-only edit must succeed: {:?}", result.err());
 
         let conn = db.0.lock().unwrap();
@@ -19048,7 +19214,7 @@ mod workshop_sentinel_scope_tests {
             "content": "revised by create-agent AI"
         });
 
-        let result = execute_edit_note(&params, &db);
+        let result = execute_edit_note(&params, &db, &None);
         assert!(
             result.is_ok(),
             "create-agent context edit must succeed (no approval diversion): {:?}",
@@ -19110,7 +19276,7 @@ mod workshop_sentinel_scope_tests {
             let db = DbState::new(conn);
             let params = serde_json::json!({ "note_id": "doc-1", "content": "the new text" });
 
-            let result = execute_edit_note(&params, &db).expect("edit_note must succeed");
+            let result = execute_edit_note(&params, &db, &None).expect("edit_note must succeed");
 
             assert_eq!(result, "Note updated successfully.", "{note_type}");
             let (body, versions) = body_and_versions(&db, "doc-1");
@@ -19133,7 +19299,7 @@ mod workshop_sentinel_scope_tests {
             let db = DbState::new(conn);
             let params = serde_json::json!({ "note_id": "doc-1", "content": "short" });
 
-            let result = execute_edit_note(&params, &db).expect("a rejection is a tool result");
+            let result = execute_edit_note(&params, &db, &None).expect("a rejection is a tool result");
 
             assert!(result.starts_with("Edit rejected:"), "{note_type}: got {result}");
             let (body, versions) = body_and_versions(&db, "doc-1");
@@ -19233,7 +19399,7 @@ mod workshop_sentinel_scope_tests {
             "note_id": meta.id,
             "content": "revised by AI mid-workshop"
         });
-        let result = execute_edit_note(&edit_params, &db);
+        let result = execute_edit_note(&edit_params, &db, &None);
         assert!(
             result.is_ok(),
             "execute_edit_note must succeed for a fresh-install sentinel note, got: {:?}",
@@ -20936,7 +21102,7 @@ mod tests_3036_read_tools_and_write_guard {
         // demonstrates "a project agent can read another project's note"
         // end to end: the executor can, and the dispatcher never stops it.
         let params = serde_json::json!({ "note_id": note_in_b });
-        let result = execute_read_note(&params, &db_state);
+        let result = execute_read_note(&params, &db_state, &None);
         assert!(
             result.is_ok(),
             "reading a note from a DIFFERENT project must succeed — reads are never \
@@ -21069,7 +21235,7 @@ mod tests_3036_read_tools_and_write_guard {
         // actually runs once the guard is skipped) has no project
         // restriction baked in:
         let params = serde_json::json!({ "note_id": note_in_a, "content": "edited by home" });
-        let result = execute_edit_note(&params, &db_state);
+        let result = execute_edit_note(&params, &db_state, &None);
         assert!(
             result.is_ok(),
             "the executor itself must have no project restriction, so Home chat (which skips \
@@ -21985,9 +22151,11 @@ mod tests_3036_followup_guard_restructure_and_schema_fixes {
             .and_then(|p| p.as_object())
             .map(|o| o.keys().map(|k| k.as_str()).collect())
             .unwrap_or_default();
-        for expected in ["name", "description", "color", "category", "first_folder_name"] {
+        for expected in ["name", "description", "category", "first_folder_name"] {
             assert!(props.contains(&expected), "create_project schema must declare '{}', got {:?}", expected, props);
         }
+        // #1226: `projects.color` is shown nowhere, so the agent is not offered it.
+        assert!(!props.contains(&"color"), "got {:?}", props);
     }
 
     /// `star_project`'s schema must now declare `unstar` (docs/audits/
@@ -25794,10 +25962,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 46, "aebd37618b9d78dfddfb26a2eb560a5f349fafec59a0d5d9c0251cff252fcb05"),
-            ("anthropic", true, 47, "16386f169a8b1ff37ca2ad6b267504836baf0667e8a91c6d5fb4249a71f62771"),
-            ("openclaw", false, 43, "8c8d03ad7d10b4ee0e596bed604bad90b23f2b553a0e39170b3bc0f309965e68"),
-            ("openclaw", true, 44, "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96"),
+            ("anthropic", false, 47, "ad39bac63e815063ccd537afbe7df81e42cda4b537569888c7029c13cec64d1c"),
+            ("anthropic", true, 48, "fedb26d68e2cd8642c2a6a5febe41ae1092d9208b360c84b93e7f0c348afd4a0"),
+            ("openclaw", false, 44, "652fbe525b6338599348f337ae4d9a9eb445138bdc8717476002e951da3ffbde"),
+            ("openclaw", true, 45, "328d8f418e0aca09c13e233e8a344fbd423d3fb154f50becfd162cd4f8076218"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -25837,6 +26005,7 @@ mod tests_1030_drop_tools_section {
         "create_subtask",
         "delete_note",
         "star_project",
+        "set_category",
         "show_view",
         "navigate_home",
         "navigate_all_projects",
@@ -26940,5 +27109,607 @@ mod tests_927_jobs {
         for name in ["Captain", "Brit", "Stia", "Reed", "Len", "Kitteh"] {
             assert!(!def.description.contains(name), "no agent is named: {}", def.description);
         }
+    }
+}
+
+/// What the #1247 and #1226 tests share: a fresh migrated database, a temporary
+/// Pane folder, two made-up agents, and a session for each place. Every call goes
+/// through `execute_single_tool`, the dispatch the app uses.
+#[cfg(test)]
+mod tests_1247_1226_fixture {
+    use super::*;
+    use tauri::{Listener, Manager};
+
+    pub(crate) type App = tauri::App<tauri::test::MockRuntime>;
+
+    pub(crate) struct Fx {
+        pub app: App,
+        pub db: DbState,
+        pub root: tempfile::TempDir,
+        pub mine: String,
+        pub other: String,
+    }
+
+    pub(crate) fn fx() -> Fx {
+        let root = tempfile::TempDir::new().expect("scratch dir");
+        unsafe { std::env::set_var("PANE_TEST_ROOT", root.path()) };
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        crate::migrations::run_migrations(&conn).expect("migrations");
+        crate::database::set_ai_setting(&conn, "onboarding_completed", "true").unwrap();
+        for (id, default) in [("agent-a", 1), ("agent-b", 0)] {
+            conn.execute(
+                "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path) \
+                 VALUES (?1, ?1, ?1, 'main', ?2, 1, ?1)",
+                rusqlite::params![id, default],
+            )
+            .unwrap();
+        }
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let db = DbState(app.state::<DbState>().0.clone());
+        let mine = make_project(&db, "Site", None);
+        let other = make_project(&db, "Shop", None);
+        for (id, place, agent) in
+            [("home-a", "workspace", "agent-a"), ("home-b", "workspace", "agent-b"), ("site-a", mine.as_str(), "agent-a")]
+        {
+            db.0.lock().unwrap()
+                .execute(
+                    "INSERT INTO chat_sessions (id, project_id, title, origin, is_active, agent_id) VALUES (?1, ?2, '', 'user', 0, ?3)",
+                    rusqlite::params![id, place, agent],
+                )
+                .unwrap();
+        }
+        Fx { app, db, root, mine, other }
+    }
+
+    pub(crate) fn make_project(db: &DbState, name: &str, category: Option<&str>) -> String {
+        crate::projects::create_project_internal(
+            &crate::projects::CreateProjectRequest {
+                name: name.to_string(),
+                description: None,
+                color: None,
+                category: category.map(|c| c.to_string()),
+                first_folder_name: None,
+                is_favorite: None,
+                agent_id: "agent-a".to_string(),
+            },
+            db,
+        )
+        .expect("create project")
+        .id
+    }
+
+    impl Fx {
+        pub fn home(&self) -> Option<serde_json::Value> {
+            Some(json!({ "sessionId": "home-a", "dispatchAgentId": "agent-a" }))
+        }
+        pub fn site(&self) -> Option<serde_json::Value> {
+            Some(json!({ "sessionId": "site-a", "dispatchAgentId": "agent-a", "projectId": self.mine }))
+        }
+        pub fn call(&self, tool: &str, params: serde_json::Value, ctx: &Option<serde_json::Value>) -> Result<String, String> {
+            execute_single_tool(tool, &params, &self.db, ctx, self.app.handle())
+        }
+        /// A call, and the change events the loop sends when it succeeds.
+        pub fn call_events(
+            &self,
+            tool: &str,
+            params: serde_json::Value,
+            ctx: &Option<serde_json::Value>,
+        ) -> (Result<String, String>, Vec<(String, String, String)>) {
+            let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Default::default();
+            let sink = seen.clone();
+            let id = self.app.handle().listen(crate::refresh_event::EVENT_DATA_CHANGED, move |e| {
+                let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+                let s = |k: &str| v[k].as_str().unwrap().to_string();
+                sink.lock().unwrap().push((s("entity_type"), s("entity_id"), s("reason")));
+            });
+            let result = self.call(tool, params.clone(), ctx);
+            if let Ok(msg) = &result {
+                emit_entity_change_for_tool(self.app.handle(), tool, &params, msg, &self.db);
+            }
+            self.app.handle().unlisten(id);
+            let events = seen.lock().unwrap().clone();
+            (result, events)
+        }
+        pub fn doc_path(&self, agent: &str, file: &str) -> std::path::PathBuf {
+            self.root.path().join(".pane/system").join(agent).join(file)
+        }
+        pub fn doc(&self, agent: &str, file: &str) -> Option<String> {
+            std::fs::read_to_string(self.doc_path(agent, file)).ok()
+        }
+        pub fn seed_doc(&self, agent: &str, file: &str, text: &str) {
+            let path = self.doc_path(agent, file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        pub fn note(&self, project: &str, title: &str, body: &str) -> String {
+            let made = self
+                .call("create_note", json!({ "title": title, "project_id": project, "content": body }), &self.home())
+                .expect("create note");
+            id_suffix(&made).unwrap()
+        }
+        pub fn note_text(&self, id: &str) -> String {
+            self.db.0.lock().unwrap().query_row("SELECT COALESCE(body, content_preview, '') FROM notes WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        }
+        pub fn category_of(&self, project: &str) -> Option<String> {
+            self.db.0.lock().unwrap().query_row("SELECT category FROM projects WHERE id = ?1", [project], |r| r.get(0)).unwrap()
+        }
+        /// Every stored category with its colour, by name.
+        pub fn colors(&self) -> Vec<(String, String)> {
+            let conn = self.db.0.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT category, color FROM category_colors ORDER BY category").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        }
+        pub fn color_of(&self, category: &str) -> Option<String> {
+            self.colors().into_iter().find(|(c, _)| c == category).map(|(_, color)| color)
+        }
+    }
+}
+
+/// #1247: an agent edits its own Soul, Rules, Identity, User, and Tools docs, and nothing else.
+#[cfg(test)]
+mod tests_1247_own_docs {
+    use super::tests_1247_1226_fixture::*;
+    use super::*;
+    use serial_test::serial;
+
+    const DOCS: [(&str, &str); 5] =
+        [("SOUL.md", "Soul"), ("AGENTS.md", "Rules"), ("IDENTITY.md", "Identity"), ("USER.md", "User"), ("TOOLS.md", "Tools")];
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_pane_agent_edits_each_of_its_system_docs_1247() {
+        let fx = fx();
+        let mut n = 0;
+        for (file, plain) in DOCS {
+            for (place, ctx) in [("Home", fx.home()), ("a project chat", fx.site())] {
+                let _ = std::fs::remove_file(fx.doc_path("agent-a", file));
+                for name in [file.to_string(), file.to_lowercase(), plain.to_string(), plain.to_lowercase()] {
+                    let label = format!("{} from {}", name, place);
+                    n += 1;
+                    // The first append of each round creates the missing file.
+                    let before = fx.doc("agent-a", file).unwrap_or_default();
+                    let added = format!("added line {}", n);
+                    let said = fx
+                        .call("append_to_note", json!({ "note_id": name, "text": added }), &ctx)
+                        .unwrap_or_else(|e| panic!("append to {}: {}", label, e));
+                    assert!(said.contains(file), "{}: the reply names the file: {}", label, said);
+                    let after = fx.doc("agent-a", file).unwrap_or_else(|| panic!("{}: no file on disk", label));
+                    assert!(after.ends_with(&added) && after.starts_with(before.trim_end()), "{}: {:?}", label, after);
+
+                    let rewritten = format!("rewritten {} {}", n, "with a line that is long enough to keep. ".repeat(3));
+                    fx.call("edit_note", json!({ "note_id": name, "content": rewritten }), &ctx)
+                        .unwrap_or_else(|e| panic!("edit {}: {}", label, e));
+                    assert_eq!(fx.doc("agent-a", file).as_deref(), Some(rewritten.as_str()), "{}", label);
+                    assert_eq!(fx.call("read_note", json!({ "note_id": name }), &ctx).as_deref(), Ok(rewritten.as_str()), "read {}", label);
+
+                    // The next message's prompt has the new text.
+                    let conn = fx.db.0.lock().unwrap();
+                    let (prompt, _) = crate::ai::chat::build_context_prompt(&conn, &ctx, Some("home-a"));
+                    assert!(prompt.contains(rewritten.trim()), "{}: not in the next prompt", label);
+                }
+            }
+        }
+        // `RULES.md` is another name for the Rules file, never a second file.
+        fx.call("append_to_note", json!({ "note_id": "RULES.md", "text": "by its other name" }), &fx.home()).expect("RULES.md");
+        assert!(fx.doc("agent-a", "AGENTS.md").unwrap().ends_with("by its other name"));
+        assert_eq!(fx.doc("agent-a", "RULES.md"), None);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn an_agent_edits_only_its_own_docs_1247() {
+        let fx = fx();
+        for (file, _) in DOCS {
+            fx.seed_doc("agent-a", file, "belongs to a");
+            fx.seed_doc("agent-b", file, "belongs to b");
+        }
+        let b = Some(json!({ "sessionId": "home-b", "dispatchAgentId": "agent-b" }));
+        for (file, plain) in DOCS {
+            fx.call("edit_note", json!({ "note_id": file, "content": "b wrote this" }), &b).expect("own doc");
+            fx.call("append_to_note", json!({ "note_id": plain, "text": "and this" }), &b).expect("own doc");
+            assert_eq!(fx.doc("agent-b", file).as_deref(), Some("b wrote this\n\nand this"), "{}", file);
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("belongs to a"), "{}: the other agent's doc moved", file);
+        }
+        // Another agent's folder cannot be named, and neither can a place outside one's own.
+        for path in ["agent-a/SOUL.md", "../agent-a/SOUL.md", ".pane/system/agent-a/SOUL.md", "/etc/SOUL.md", "SOUL.md/../../agent-a/SOUL.md", "HEARTBEAT.md"] {
+            for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                assert!(fx.call(tool, json!({ "note_id": path, key: "b was here" }), &b).is_err(), "{} {}", tool, path);
+            }
+        }
+        // An old database can hold a row that points at an agent's file. Its owner reaches the file by it, nobody else.
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, file_path, note_type, status, updated_at) \
+             VALUES ('old-row', 'Old soul', 'belongs to a', '.pane/system/agent-a/SOUL.md', 'soul', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+            assert!(fx.call(tool, json!({ "note_id": "old-row", key: "b was here" }), &b).is_err(), "{} by an old row", tool);
+        }
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some("belongs to a"));
+        fx.call("append_to_note", json!({ "note_id": "Old soul", "text": "a was here" }), &fx.home()).expect("a's own row");
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some("belongs to a\n\na was here"));
+        for (file, _) in &DOCS[1..] {
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("belongs to a"), "{}", file);
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_users_note_with_a_doc_name_wins_over_the_plain_name_1247() {
+        let fx = fx();
+        fx.seed_doc("agent-a", "TOOLS.md", "the agent's tools doc");
+        let note = fx.note(&fx.mine, "Tools", "hammer, saw");
+        for ctx in [fx.home(), fx.site()] {
+            fx.call("append_to_note", json!({ "note_id": "Tools", "text": "plane" }), &ctx).expect("the user's note");
+        }
+        assert_eq!(fx.note_text(&note), "hammer, saw\n\nplane\n\nplane");
+        assert_eq!(fx.doc("agent-a", "TOOLS.md").as_deref(), Some("the agent's tools doc"));
+        // The file name still means the doc.
+        fx.call("append_to_note", json!({ "note_id": "TOOLS.md", "text": "more" }), &fx.site()).expect("the doc");
+        assert_eq!(fx.doc("agent-a", "TOOLS.md").as_deref(), Some("the agent's tools doc\n\nmore"));
+        // A note in the Trash holds no name.
+        fx.call("delete_note", json!({ "note_id": note }), &fx.home()).expect("trash it");
+        fx.call("append_to_note", json!({ "note_id": "Tools", "text": "again" }), &fx.site()).expect("the doc");
+        assert_eq!(fx.doc("agent-a", "TOOLS.md").as_deref(), Some("the agent's tools doc\n\nmore\n\nagain"));
+        assert_eq!(fx.note_text(&note), "hammer, saw\n\nplane\n\nplane");
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn another_projects_note_is_still_refused_when_named_like_a_doc_1247() {
+        let fx = fx();
+        let note = fx.note(&fx.other, "Rules", "the shop's rules");
+        for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+            for name in ["Rules", note.as_str()] {
+                let said = fx.call(tool, json!({ "note_id": name, key: "from the site" }), &fx.site()).unwrap_err();
+                assert!(said.contains("Cannot modify resources in another project"), "{} {}: {}", tool, name, said);
+            }
+        }
+        assert_eq!(fx.note_text(&note), "the shop's rules");
+        assert_eq!(fx.doc("agent-a", "AGENTS.md"), None, "and it did not fall through to the doc");
+        // The file name is the agent's own doc, which belongs to no project.
+        fx.call("append_to_note", json!({ "note_id": "AGENTS.md", "text": "mine" }), &fx.site()).expect("own doc");
+        assert_eq!(fx.doc("agent-a", "AGENTS.md").as_deref(), Some("mine"));
+    }
+
+    /// Control: green before (no real doc could be reached at all) and after.
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_setup_chat_never_reaches_a_real_system_doc_1247() {
+        let fx = fx();
+        for (file, _) in DOCS {
+            fx.seed_doc("agent-a", file, "the real one");
+        }
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, project_id, file_path, status, updated_at) \
+             VALUES ('draft', 'Soul', 'a draft', ?1, '', 'cabinet', datetime('now'))",
+            [crate::notes::WORKSHOP_SCOPE_ID],
+        ).unwrap();
+        let by_note = Some(json!({ "sessionId": "home-a", "noteId": "draft", "projectId": crate::notes::WORKSHOP_SCOPE_ID }));
+        let by_place = Some(json!({ "sessionId": "home-a", "projectId": crate::notes::WORKSHOP_SCOPE_ID }));
+        for ctx in [by_note, by_place] {
+            for (file, plain) in DOCS {
+                for name in [file, plain] {
+                    for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                        let said = fx.call(tool, json!({ "note_id": name, key: "from setup" }), &ctx);
+                        // Only the draft called "Soul" can be edited here.
+                        assert_eq!(said.is_ok(), name == "Soul", "{} {}: {:?}", tool, name, said);
+                    }
+                    if name != "Soul" {
+                        let read = fx.call("read_note", json!({ "note_id": name }), &ctx);
+                        assert!(!format!("{:?}", read).contains("the real one"), "read {}: {:?}", name, read);
+                    }
+                }
+                assert_eq!(fx.doc("agent-a", file).as_deref(), Some("the real one"), "{}", file);
+            }
+        }
+        assert!(fx.note_text("draft").contains("from setup"));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_system_doc_edit_cutting_over_half_is_refused_1247() {
+        let fx = fx();
+        let old = "a line worth keeping. ".repeat(10);
+        for (file, _) in DOCS {
+            fx.seed_doc("agent-a", file, &old);
+            let said = fx.call("edit_note", json!({ "note_id": file, "content": "short" }), &fx.home()).expect("a refusal is a tool result");
+            assert!(said.starts_with("Edit rejected:"), "{}: {}", file, said);
+            assert!(!said.contains("append-only"), "{}: rewriting is allowed now: {}", file, said);
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some(old.as_str()), "{}: nothing was written", file);
+        }
+        // Just over half stays allowed.
+        let kept = "a line worth keeping. ".repeat(6);
+        fx.call("edit_note", json!({ "note_id": "SOUL.md", "content": kept }), &fx.home()).expect("over half is kept");
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some(kept.as_str()));
+        // Off while onboarding runs, as for every other system doc.
+        crate::database::set_ai_setting(&fx.db.0.lock().unwrap(), "onboarding_completed", "false").unwrap();
+        fx.call("edit_note", json!({ "note_id": "SOUL.md", "content": "short" }), &fx.home()).expect("during onboarding");
+        assert_eq!(fx.doc("agent-a", "SOUL.md").as_deref(), Some("short"));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn only_the_text_of_a_system_doc_can_be_edited_1247() {
+        let fx = fx();
+        fx.seed_doc("agent-a", "USER.md", "likes tea");
+        for (key, value) in [("title", "Me"), ("status", "todo"), ("due_date", "2027-01-01")] {
+            let mut params = json!({ "note_id": "USER.md", "content": "likes coffee" });
+            params[key] = json!(value);
+            let said = fx.call("edit_note", params, &fx.home()).unwrap_err();
+            assert!(said.contains(key), "{}", said);
+            assert_eq!(fx.doc("agent-a", "USER.md").as_deref(), Some("likes tea"), "{}", key);
+        }
+        assert!(fx.call("edit_note", json!({ "note_id": "USER.md" }), &fx.home()).unwrap_err().contains("content"));
+        // A doc is no row in `notes`, so an edit announces no note.
+        let (said, events) = fx.call_events("edit_note", json!({ "note_id": "USER.md", "content": "likes coffee" }), &fx.home());
+        said.expect("the text alone");
+        assert!(events.is_empty(), "{:?}", events);
+    }
+
+    /// Control for append. An edit of a project's Memory note was open before this change.
+    #[test]
+    #[serial(pane_test_root)]
+    fn memory_and_daily_logs_stay_refused_1247() {
+        let fx = fx();
+        fx.seed_doc("agent-a", "MEMORY.md", "remembered");
+        fx.seed_doc("agent-a", "logs/2026-12-20.md", "the day");
+        let memory: String = fx.db.0.lock().unwrap()
+            .query_row("SELECT id FROM notes WHERE project_id = ?1 AND note_type = 'memory'", [&fx.mine], |r| r.get(0)).unwrap();
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, file_path, note_type, agent_id, status, updated_at) VALUES \
+             ('log-row', '2026-12-20', 'the day', '.pane/system/agent-a/logs/2026-12-20.md', 'daily', 'agent-a', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let memory_file = fx.root.path().join("Projects/Site/Memory.md");
+        let memory_before = std::fs::read_to_string(&memory_file).unwrap();
+        for ctx in [fx.home(), fx.site()] {
+            for name in ["MEMORY.md", "Memory.md", "memory.md", "Memory", memory.as_str(), "2026-12-20", "2026-12-20.md", "logs/2026-12-20.md", "log-row"] {
+                for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                    let said = match fx.call(tool, json!({ "note_id": name, key: "the agent wrote this" }), &ctx) { Ok(m) | Err(m) => m };
+                    assert!(said.contains("Memory or Daily Log"), "{} {}: {}", tool, name, said);
+                }
+            }
+        }
+        assert_eq!(fx.doc("agent-a", "MEMORY.md").as_deref(), Some("remembered"));
+        assert_eq!(fx.doc("agent-a", "logs/2026-12-20.md").as_deref(), Some("the day"));
+        assert_eq!(std::fs::read_to_string(&memory_file).unwrap(), memory_before);
+        assert_eq!(fx.note_text("log-row"), "the day");
+        assert!(!fx.note_text(&memory).contains("the agent wrote this"));
+    }
+
+    /// Control: delete and move do not use the resolver.
+    #[test]
+    #[serial(pane_test_root)]
+    fn system_docs_cannot_be_deleted_or_moved_1247() {
+        let fx = fx();
+        for (file, plain) in DOCS {
+            fx.seed_doc("agent-a", file, "stays");
+            for ctx in [fx.home(), fx.site()] {
+                for name in [file, plain] {
+                    let deleted = fx.call("delete_note", json!({ "note_id": name }), &ctx).unwrap_err();
+                    let moved = fx.call("move_note", json!({ "note_id": name, "target_project": fx.mine }), &ctx).unwrap_err();
+                    for said in [deleted, moved] {
+                        assert!(said.to_lowercase().contains("not found"), "{}: {}", name, said);
+                    }
+                }
+            }
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("stays"), "{}", file);
+        }
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_background_job_cannot_edit_system_docs_1247() {
+        let fx = fx();
+        fx.db.0.lock().unwrap().execute(
+            "INSERT INTO notes (id, title, body, file_path, note_type, status, updated_at) \
+             VALUES ('old-row', 'Old soul', 'stays', '.pane/system/agent-a/SOUL.md', 'soul', 'cabinet', datetime('now'))",
+            [],
+        ).unwrap();
+        let home_job = Some(json!({ "sessionId": "home-a", "dispatchAgentId": "agent-a", "ownJobId": "j", "jobProjectId": "workspace" }));
+        let site_job = Some(json!({ "sessionId": "site-a", "dispatchAgentId": "agent-a", "ownJobId": "j", "jobProjectId": fx.mine }));
+        for (file, plain) in DOCS {
+            fx.seed_doc("agent-a", file, "stays");
+            for ctx in [&home_job, &site_job] {
+                let mut names = vec![file, plain];
+                if file == "SOUL.md" { names.push("old-row"); }
+                for name in names {
+                    for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+                        let said = fx.call(tool, json!({ "note_id": name, key: "from a job" }), ctx).unwrap_err();
+                        assert!(said.contains("can't be changed in a background job"), "{} {}: {}", tool, name, said);
+                    }
+                }
+            }
+            assert_eq!(fx.doc("agent-a", file).as_deref(), Some("stays"), "{}", file);
+        }
+        // A job still edits an ordinary note.
+        let note = fx.note(&fx.mine, "Plan", "one");
+        fx.call("append_to_note", json!({ "note_id": note, "text": "two" }), &site_job).expect("a note");
+        assert_eq!(fx.note_text(&note), "one\n\ntwo");
+    }
+
+    /// The text of a doc, or of any note, is in no log line: not when a call is
+    /// received, run, or refused because its arguments did not parse.
+    #[test]
+    fn a_note_edits_text_is_never_logged_1247() {
+        for (tool, key) in [("edit_note", "content"), ("append_to_note", "text")] {
+            let whole = json!({ "note_id": "SOUL.md", key: "PRIVATE words" }).to_string();
+            let cut = whole[..whole.len() - 4].to_string();
+            let line = tool_args_for_log(tool, &whole);
+            assert!(!line.contains("PRIVATE") && line.contains("SOUL.md"), "{}: {}", tool, line);
+            assert!(!tool_args_for_log(tool, &cut).contains("PRIVATE"), "{}: a call cut off in the middle", tool);
+        }
+        assert_eq!(tool_args_for_log("list_notes", "{\"limit\":3}"), "{\"limit\":3}");
+        // Every place that logs a call's arguments asks this function for them.
+        for (file, uses) in [("chat.rs", 2), ("openrouter.rs", 2), ("anthropic.rs", 1), ("ollama.rs", 1)] {
+            let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai").join(file)).unwrap();
+            assert_eq!(src.matches("tool_args_for_log(").count(), uses, "{}", file);
+        }
+        let tools = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ai/tools.rs")).unwrap();
+        assert!(!tools.contains(concat!("[AI-EDIT] Content ", "preview")), "the first 100 characters of an edit were logged");
+    }
+}
+
+/// #1226: the agent creates a category, colours it, and puts a project in one.
+#[cfg(test)]
+mod tests_1226_set_category {
+    use super::tests_1247_1226_fixture::*;
+    use super::*;
+    use serial_test::serial;
+
+    const TEAL: &str = "#00E4E4";
+    const RED: &str = "#F87171";
+    const PURPLE: &str = "#A855F7";
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn set_category_creates_sets_and_clears_1226() {
+        let fx = fx();
+        let set = |p: serde_json::Value| fx.call("set_category", p, &fx.home());
+        // Create one with a colour, and one without: the first colour not in use.
+        set(json!({ "category": "Work", "color": "Purple" })).expect("create");
+        set(json!({ "category": "Hobby" })).expect("create");
+        assert_eq!(fx.colors(), vec![("Hobby".into(), TEAL.into()), ("Work".into(), PURPLE.into())]);
+        // Put projects in one: an existing one, one that differs only by case, and a new one.
+        set(json!({ "category": "Work", "project_id": fx.mine })).expect("set by id");
+        set(json!({ "category": " hobby ", "project_id": "Shop" })).expect("set by name");
+        assert_eq!((fx.category_of(&fx.mine).as_deref(), fx.category_of(&fx.other).as_deref()), (Some("Work"), Some("Hobby")));
+        set(json!({ "category": "Garden", "project_id": fx.other })).expect("new and set");
+        assert_eq!(fx.category_of(&fx.other).as_deref(), Some("Garden"));
+        assert_eq!(fx.color_of("Garden").as_deref(), Some(RED), "the first colour not in use");
+        // Recolour, by any case of the name. No second category appears.
+        set(json!({ "category": "WORK", "color": "red" })).expect("recolour");
+        assert_eq!(fx.color_of("Work").as_deref(), Some(RED));
+        assert_eq!(fx.colors().len(), 3);
+        // Take the project out. The category stays.
+        set(json!({ "category": "", "project_id": fx.mine })).expect("clear");
+        assert_eq!(fx.category_of(&fx.mine), None);
+        assert!(fx.color_of("Work").is_some());
+
+        let before = (fx.colors(), fx.category_of(&fx.mine), fx.category_of(&fx.other));
+        let (folder, system): (String, String) = {
+            let conn = fx.db.0.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, is_system, owner_id, created_at, updated_at) VALUES ('sys', 'Inner', 1, 'user_local', '', '')",
+                [],
+            ).unwrap();
+            (conn.query_row("SELECT default_folder_id FROM projects WHERE id = ?1", [&fx.mine], |r| r.get(0)).unwrap(), "sys".into())
+        };
+        for (why, params, says) in [
+            ("a typed colour", json!({ "category": "Work", "color": "#123456" }), "teal, red, green, yellow, blue, gray, orange, purple"),
+            ("a colour outside the palette", json!({ "category": "New", "color": "pink", "project_id": fx.mine }), "teal"),
+            ("a folder", json!({ "category": "New", "project_id": folder }), "folder"),
+            ("a system project", json!({ "category": "New", "project_id": system }), "system project"),
+            ("an unknown project", json!({ "category": "New", "project_id": "Nowhere" }), "not found"),
+            ("nothing named", json!({ "category": "" }), "category"),
+            ("no category at all", json!({ "project_id": fx.mine }), "category"),
+            ("a colour and no category", json!({ "category": "", "project_id": fx.other, "color": "red" }), "color"),
+            ("nothing to take out", json!({ "category": "", "project_id": fx.mine }), "not in a category"),
+        ] {
+            let said = set(params).err().unwrap_or_else(|| panic!("{} must be refused", why));
+            assert!(said.contains(says), "{}: {}", why, said);
+            assert_eq!((fx.colors(), fx.category_of(&fx.mine), fx.category_of(&fx.other)), before, "{}: nothing was written", why);
+        }
+    }
+
+    /// The schema offers exactly the palette's names, so a new colour is one edit.
+    #[test]
+    fn set_category_offers_the_palettes_names_1226() {
+        let tools = get_pane_tools();
+        let def = tools.iter().find(|t| t.name == "set_category").expect("set_category is a tool");
+        assert_eq!(def.access, ToolAccess::Write);
+        assert_eq!(def.parameters["required"], json!(["category"]));
+        let palette: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../src/lib/constants/categoryPalette.json")).unwrap();
+        let names: Vec<&str> = palette.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(def.parameters["properties"]["color"]["enum"], json!(names));
+        assert!(tools.iter().find(|t| t.name == "create_project").unwrap().parameters["properties"].get("color").is_none());
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn a_project_chat_sets_only_its_own_category_and_recolours_none_1226() {
+        let fx = fx();
+        fx.call("set_category", json!({ "category": "Work", "color": "teal", "project_id": fx.other }), &fx.home()).expect("seed");
+        let set = |p: serde_json::Value| fx.call("set_category", p, &fx.site());
+        for (why, params) in [
+            ("another project", json!({ "category": "Mine", "project_id": fx.other })),
+            ("another project, by name", json!({ "category": "", "project_id": "Shop" })),
+            ("no project", json!({ "category": "Mine" })),
+        ] {
+            assert!(set(params).is_err(), "{}", why);
+        }
+        let said = set(json!({ "category": "work", "color": "red", "project_id": fx.mine })).unwrap_err();
+        assert!(said.contains("Home"), "it is told where a colour can be changed: {}", said);
+        assert_eq!(fx.colors(), vec![("Work".to_string(), TEAL.to_string())], "nothing recoloured, nothing created");
+        assert_eq!((fx.category_of(&fx.mine), fx.category_of(&fx.other).as_deref()), (None, Some("Work")));
+
+        // Its own project: into the shared one, into a new one with a colour, and out.
+        set(json!({ "category": "work", "project_id": fx.mine })).expect("the shared one, as it is");
+        assert_eq!(fx.category_of(&fx.mine).as_deref(), Some("Work"));
+        set(json!({ "category": "Launch", "color": "red", "project_id": "Site" })).expect("a new one");
+        assert_eq!((fx.category_of(&fx.mine).as_deref(), fx.color_of("Launch").as_deref()), (Some("Launch"), Some(RED)));
+        set(json!({ "category": "", "project_id": fx.mine })).expect("out");
+        assert_eq!(fx.category_of(&fx.mine), None);
+        assert_eq!(fx.color_of("Work").as_deref(), Some(TEAL));
+    }
+
+    #[test]
+    fn set_category_is_withheld_from_jobs_and_after_web_content_1226() {
+        for runtime in ["anthropic", "openrouter", "ollama", "venice", "openclaw"] {
+            let has = |job: bool| get_pane_tools_for_runtime(runtime, job, true, false).iter().any(|t| t.name == "set_category");
+            assert!(has(false), "{}: a chat is offered it", runtime);
+            assert!(!has(true), "{}: a job is not", runtime);
+        }
+        assert!(PROACTIVE_WITHHELD_TOOLS.contains(&"set_category"));
+        assert!(crate::ai::chat::check_external_content_taint(true, "set_category").is_err());
+        assert!(crate::ai::chat::check_external_content_taint(false, "set_category").is_ok());
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn set_category_announces_category_and_project_1226() {
+        let fx = fx();
+        let ev = |t: &str, id: &str, why: &str| (t.to_string(), id.to_string(), why.to_string());
+        let home = fx.home();
+        for (why, params, want) in [
+            ("a new one", json!({ "category": "Work" }), vec![ev("category", "Work", "created")]),
+            ("a recolour", json!({ "category": "work", "color": "red" }), vec![ev("category", "Work", "edited")]),
+            ("a project moved in", json!({ "category": "work", "project_id": "Site" }),
+                vec![ev("category", "Work", "edited"), ev("project", &fx.mine, "edited")]),
+            ("already there", json!({ "category": "Work", "project_id": "Site" }), vec![ev("category", "Work", "edited")]),
+            ("new and moved in", json!({ "category": "Play (id: x)", "project_id": "Site" }),
+                vec![ev("category", "Play (id: x)", "created"), ev("project", &fx.mine, "edited")]),
+            ("taken out", json!({ "category": "", "project_id": "Site" }),
+                vec![ev("category", "Play (id: x)", "edited"), ev("project", &fx.mine, "edited")]),
+        ] {
+            let (said, events) = fx.call_events("set_category", params, &home);
+            said.unwrap_or_else(|e| panic!("{}: {}", why, e));
+            assert_eq!(events, want, "{}", why);
+        }
+        let (said, events) = fx.call_events("set_category", json!({ "category": "Work", "color": "#fff" }), &home);
+        assert!(said.is_err() && events.is_empty(), "a refusal announces nothing: {:?}", events);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn create_project_with_a_new_category_gives_it_a_color_1226() {
+        let fx = fx();
+        let (said, events) = fx.call_events("create_project", json!({ "name": "Kites", "category": "Hobby" }), &fx.home());
+        let id = id_suffix(&said.expect("create")).unwrap();
+        assert_eq!(fx.category_of(&id).as_deref(), Some("Hobby"));
+        assert_eq!(fx.colors(), vec![("Hobby".to_string(), TEAL.to_string())]);
+        assert!(events.iter().any(|(t, name, _)| t == "category" && name == "Hobby"), "{:?}", events);
+        // One that differs only by case is the same one, and keeps its colour.
+        let said = fx.call("create_project", json!({ "name": "Boats", "category": "hobby" }), &fx.home()).expect("create");
+        assert_eq!(fx.category_of(&id_suffix(&said).unwrap()).as_deref(), Some("Hobby"));
+        assert_eq!(fx.colors().len(), 1);
+        // One left with no colour by the old path gets one the next time it is used.
+        fx.db.0.lock().unwrap().execute("UPDATE projects SET category = 'Plain' WHERE id = ?1", [&fx.mine]).unwrap();
+        fx.call("set_category", json!({ "category": "Plain", "project_id": fx.other }), &fx.home()).expect("use it");
+        assert_eq!(fx.color_of("Plain").as_deref(), Some(RED));
     }
 }

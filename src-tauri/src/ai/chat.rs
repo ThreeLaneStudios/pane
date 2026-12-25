@@ -1436,7 +1436,7 @@ fn tools_wire_chars(tools: &[crate::ai::tools::ToolDef]) -> usize {
 /// designated default otherwise"). `None` is legitimate for genuinely sessionless
 /// callers (onboarding seed-gen, lightweight calls) — those fall back to the
 /// designated default, same as before this ADR.
-fn build_context_prompt(
+pub(crate) fn build_context_prompt(
     conn: &rusqlite::Connection,
     context: &Option<serde_json::Value>,
     session_id: Option<&str>,
@@ -1837,7 +1837,14 @@ fn build_context_prompt_with_breakdown(
                         Err(_) if *filename == "SOUL.md" => DEFAULT_SOUL_FALLBACK.to_string(),
                         Err(_) => continue,
                     };
-                    let section = format!("\n## Workspace — {}\n{}\n", section_name, content);
+                    // #1247: headed by its file name, the name `edit_note` and
+                    // `append_to_note` take. Memory is not the agent's to edit.
+                    let heading = if *filename == "MEMORY.md" {
+                        section_name.to_string()
+                    } else {
+                        format!("{} ({})", section_name, filename)
+                    };
+                    let section = format!("\n## Workspace — {}\n{}\n", heading, content);
                     // #1030: sizes by fixed role label only, never the text.
                     let role: &'static str = match *section_name {
                         "Soul" => "soul",
@@ -2631,11 +2638,9 @@ ABSOLUTE RULES (never break these):
 13. create_note and create_sheet open what they create by themselves, so the user sees it at once. Do not call navigate after them.
 14. To open an existing note or project, call navigate.
 15. CRITICAL: edit_note REPLACES all content — read the existing content from context first and include it along with your additions.
-16. CRITICAL: System notes are append-only via AI tools:
+16. YOUR OWN DOCS are five files: SOUL.md (Soul), AGENTS.md (Rules), IDENTITY.md (Identity), USER.md (User), and TOOLS.md (Tools). Change one when the user asks, or tells you something that should change it: append_to_note to add, edit_note to rewrite, with the file name as note_id.
 - Daily log: Do NOT write to it directly — extraction pipeline handles this.
-- Soul, Rules, Identity, User, Tools: Use append_to_note to add content.
 {memory_protection_rule}
-For other system notes (Soul, Rules), use append_to_note normally when needed.
 17. The editor strips a first-line # heading (the title displays separately) — do NOT start content with a # heading, it'll be invisible. Use ## for section headers, or put content before any heading.
 18. When asked to WRITE, TELL, or DRAFT something (a story, summary, etc.) without mentioning a note, answer in chat rather than creating a note.
 19. If you wrote something in chat and the user says "save/put that in a note," create the note with that content.
@@ -6215,9 +6220,9 @@ mod dispatch_gate_tests {
     }
 
     #[test]
-    fn test_check_proactive_tool_policy_refuses_withheld_three_for_job_turn() {
+    fn test_check_proactive_tool_policy_refuses_withheld_four_for_job_turn() {
         let policy = ToolPolicy::from_turn_origin(TurnOrigin::Job);
-        for name in ["delete_note", "move_note", "move_folder"] {
+        for name in ["delete_note", "move_note", "move_folder", "set_category"] {
             let err = check_proactive_tool_policy(policy, name).unwrap_err();
             assert!(err.contains(name), "refusal must name the tool: {}", err);
             assert!(err.contains("background job"), "refusal must say why: {}", err);
@@ -6362,8 +6367,12 @@ mod dispatch_gate_tests {
         assert!(MUTATE_EXISTING_TOOLS.contains(&"generate_image"), "'generate_image' must be in MUTATE_EXISTING_TOOLS");
         assert!(scoped.contains("generate_image"), "'generate_image' must be in project_scoped_tools()");
 
-        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 23);
-        assert_eq!(scoped.len(), 24);
+        // #1226: set_category is in both, so both totals grow by one and the difference stays 3.
+        assert!(MUTATE_EXISTING_TOOLS.contains(&"set_category"), "'set_category' must be in MUTATE_EXISTING_TOOLS");
+        assert!(scoped.contains("set_category"), "'set_category' must be in project_scoped_tools()");
+
+        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 24);
+        assert_eq!(scoped.len(), 25);
     }
 
     // ── Test 12: per-turn cap ───────────────────────────────────────────
@@ -8781,7 +8790,7 @@ mod proactive_turn_tests_3050_pr4 {
     /// call must succeed (no regression — §36.5.4 required test 3's
     /// real-loop form, not just the offer-time pin in
     /// `tools::runtime_gating_tests::test_get_pane_tools_for_runtime_
-    /// interactive_includes_the_three`).
+    /// interactive_includes_the_four`).
     #[tokio::test]
     async fn test_delete_note_named_by_interactive_turn_succeeds() {
         let db = pt_make_db();
@@ -9177,6 +9186,114 @@ mod proactive_turn_tests_3050_pr4 {
              edit_note is not in PROACTIVE_WITHHELD_TOOLS, so only check_external_content_taint can \
              be what's refusing it here"
         );
+    }
+
+    /// One real turn of `run_agent_loop`: a first call, then an edit of the agent's own
+    /// doc, an append to another, and `set_category`, all in the next batch. Returns the
+    /// docs and the category afterwards.
+    async fn turn_1247(first: &str, args: String) -> (String, Option<String>, Option<String>) {
+        let root = tempfile::tempdir().expect("scratch dir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let docs = root.path().join(".pane/system/test-agent");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("SOUL.md"), "as it was").unwrap();
+        let db = pt_make_db();
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path)
+                     VALUES ('test-agent', 'Test Agent', 'test-agent', 'main', 1, 1, 'test-agent');
+                 INSERT INTO chat_sessions (id, project_id, title, origin, agent_id) VALUES ('s-1247', 'workspace', '', 'user', 'test-agent');
+                 INSERT INTO projects (id, name, owner_id, created_at, updated_at) VALUES ('p-1247', 'Site', 'user_local', '', '');",
+            )
+            .expect("seed");
+        }
+        let call = |name: &str, args: &str| format!(r#"{{"function":{{"name":"{}","arguments":{}}}}}"#, name, args);
+        let batch = [
+            call("edit_note", r#"{"note_id":"SOUL.md","content":"changed in this turn"}"#),
+            call("append_to_note", r#"{"note_id":"Rules","text":"added in this turn"}"#),
+            call("set_category", r#"{"category":"Work","project_id":"p-1247"}"#),
+        ]
+        .join(",");
+        let first_body = pt_tool_call_body(first, &args);
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_header("content-type", "application/x-ndjson")
+            .with_chunked_body(move |w| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => w.write_all(first_body.as_bytes()),
+                1 => w.write_all(
+                    format!("{{\"model\":\"test-model\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{}]}},\"done\":true}}\n", batch)
+                        .as_bytes(),
+                ),
+                _ => w.write_all(pt_plain_text_body().as_bytes()),
+            })
+            .expect(3)
+            .create_async()
+            .await;
+        let app = tauri::test::mock_app();
+        let endpoint = server.url();
+        run_agent_loop(AgentLoopInputs {
+            app_handle: app.handle().clone(),
+            sid: "test-1247".to_string(),
+            db_clone: DbState(db.0.clone()),
+            context_clone: Some(serde_json::json!({ "sessionId": "s-1247", "dispatchAgentId": "test-agent" })),
+            provider_for_streaming: AiProvider::Ollama { endpoint: endpoint.clone() },
+            has_override: false,
+            primary_provider: AiProvider::Ollama { endpoint },
+            model: "test-model".to_string(),
+            api_key: String::new(),
+            openclaw_base_url: None,
+            thread_id: "s-1247".to_string(),
+            is_compaction: false,
+            dispatch_runtime_ref: None,
+            dispatch_runtime_type: "ollama".to_string(),
+            dispatch_agent_id_for_writeback: "test-agent".to_string(),
+            dispatch_agent_id_for_done: "test-agent".to_string(),
+            dispatch_agent_name_for_done: Some("Test Agent".to_string()),
+            offered_tool_names: [first, "edit_note", "append_to_note", "set_category"].iter().map(|n| n.to_string()).collect(),
+            max_tool_iterations: 20,
+            idle_timeout_seconds: 300,
+            full_messages: vec![pt_test_message("read this, then change your docs")],
+            tools: vec![],
+            own_turn_session_id: "s-1247".to_string(),
+            own_turn_is_openclaw: false,
+            turn_origin: TurnOrigin::User,
+            continue_policy: Some(ContinuePolicy { ceiling_remaining: 200 }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .await;
+        mock.assert_async().await;
+        let category = db.0.lock().unwrap()
+            .query_row("SELECT category FROM projects WHERE id = 'p-1247'", [], |r| r.get(0)).unwrap();
+        (std::fs::read_to_string(docs.join("SOUL.md")).unwrap(), std::fs::read_to_string(docs.join("AGENTS.md")).ok(), category)
+    }
+
+    /// #1247, #1226: the same batch works in a plain turn, and does nothing once a web page
+    /// was read in it. The second half is a control for the block, which works by tool name.
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root)]
+    async fn system_docs_are_blocked_after_web_content_1247() {
+        let plain = turn_1247("list_folders", "{}".to_string()).await;
+        assert_eq!(
+            plain,
+            ("changed in this turn".to_string(), Some("added in this turn".to_string()), Some("Work".to_string())),
+            "with no outside content in the turn"
+        );
+        let mut web = mockito::Server::new_async().await;
+        let page = web
+            .mock("GET", "/page-1247")
+            .with_status(200)
+            .with_header("content-type", "text/html")
+            .with_body("<html><body><article><h1>T</h1><p>Enough content here to clear the readability character threshold reliably across CI runners every single time this test runs.</p></article></body></html>")
+            .expect(1)
+            .create_async()
+            .await;
+        let after_web = turn_1247("web_fetch", format!(r#"{{"url":"{}/page-1247"}}"#, web.url())).await;
+        page.assert_async().await;
+        assert_eq!(after_web, ("as it was".to_string(), None, None), "after a web page in the same turn");
     }
 
     /// T3 (ADR-0064 Amendment 2026-11-09, Reed's #3106 security review,
@@ -12683,8 +12800,9 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
 
                     for (tool_call_idx, tool_call) in tool_calls.iter().enumerate() {
                         eprintln!(
-                            "[AI-STREAM] Executing: {} with params: {:?}",
-                            tool_call.name, tool_call.params
+                            "[AI-STREAM] Executing: {} with params: {}",
+                            tool_call.name,
+                            crate::ai::tools::tool_args_for_log(&tool_call.name, &tool_call.params.to_string())
                         );
 
                         // §36.2.3/§3.3 of Reed's scope audit — Stop and the
@@ -13415,8 +13533,9 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                         }
 
                         eprintln!(
-                            "[AI-TOOL] Processing tool: {} params: {:?}",
-                            tool_call.name, tool_call.params
+                            "[AI-TOOL] Processing tool: {} params: {}",
+                            tool_call.name,
+                            crate::ai::tools::tool_args_for_log(&tool_call.name, &tool_call.params.to_string())
                         );
                         // Navigation tools (navigate_home, navigate_all_projects, etc.)
                         if tool_call.name == "navigate_home"
@@ -25772,8 +25891,8 @@ mod tests_1030_prompt_parts {
 
     /// Native tool definitions (OpenAI shape) for the richest runtime with crew,
     /// measured with Pane's Claude ratio. Measured figure and ceiling are named
-    /// in the PR body: measured 7,786 tokens (#1231; 7,762 before it added
-    /// `list_jobs`'s `job_id`), ceiling 7,813 (same small-headroom
+    /// in the PR body: measured 7,804 tokens (#1226, which added
+    /// `set_category` and shortened three texts; 7,786 before), ceiling 7,813 (same small-headroom
     /// convention as the prompt guard).
     const WIRE_TOOLS_TOKEN_BUDGET: usize = 7_813;
 
@@ -26226,8 +26345,8 @@ mod tests_1030_drop_tools_section {
 
     const INTRO_SENTENCE: &str =
         "Tools are called automatically through the native API \u{2014} decide when to use them based on what the user asks.";
-    const RULES_HEAD_HASH: &str = "9f36577957a82fda66f87f84471e25dc7bd707f41e7427abd7b20e2914ac1ee9";
-    const RULES_HEAD_HASH_WORKSHOP: &str = "c7e8e5aa4b6dd8bc5dd632a0ff548882fb0e233c56eeed780b5c3d236a129499";
+    const RULES_HEAD_HASH: &str = "771e9b561481b7aed6fef352a1fabc285639771a4d9749ee72aa4ca32a06da6d";
+    const RULES_HEAD_HASH_WORKSHOP: &str = "21878cb8aaabc9d24218ae7f8e78334859e2a8a2f710d83e1e4058d8fa191862";
     const PROMPT: &str = "You are an AI partner embedded in a notes and project management app called Pane.";
     const CONTEXT: &str = "Currently viewing note: Alpha\nNote content: alpha text\nProject: P\n";
 
@@ -26288,7 +26407,7 @@ mod tests_1030_drop_tools_section {
     #[test]
     fn openclaw_prompt_names_no_tool_but_the_wire_still_carries_them() {
         let tools = tools_for("openclaw");
-        assert_eq!(tools.len(), 44, "the OpenClaw wire list changed (with crew)");
+        assert_eq!(tools.len(), 45, "the OpenClaw wire list changed (with crew)");
         let mut hasher = Sha256::new();
         for t in &tools {
             let v = serde_json::json!({"name": t.name, "description": t.description, "parameters": t.parameters});
@@ -26297,7 +26416,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "10cbfa78e023b7298cce3a96da4de8e0a42326a9c38e8c01981e7e48edbddf96",
+            "328d8f418e0aca09c13e233e8a344fbd423d3fb154f50becfd162cd4f8076218",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -26347,6 +26466,43 @@ mod tests_1030_drop_tools_section {
                 "runtime={}: the workshop form of the rules changed",
                 runtime
             );
+        }
+    }
+
+    /// #1247: rule 16 names the five files and both tools, and no longer calls the docs append-only.
+    #[test]
+    fn rule_16_names_the_docs_and_not_append_only_1247() {
+        let system = system_for("anthropic", &tools_for("anthropic"), "", false);
+        let start = system.find("\n16. ").expect("rule 16");
+        let rule = &system[start..system.find("\n17. ").expect("rule 17")];
+        for word in ["SOUL.md", "AGENTS.md", "IDENTITY.md", "USER.md", "TOOLS.md", "append_to_note", "edit_note", "Daily log: Do NOT write", "Memory note: Do not write"] {
+            assert!(rule.contains(word), "rule 16 must say {:?}: {}", word, rule);
+        }
+        assert!(!system.contains("append-only"), "agents may rewrite their docs");
+    }
+
+    /// #1247: each of the agent's own docs is headed by its file name, which is what the tools take.
+    #[test]
+    #[serial_test::serial(pane_test_root)]
+    fn each_doc_in_the_prompt_is_headed_by_its_file_name_1247() {
+        let root = tempfile::tempdir().expect("scratch dir");
+        std::env::set_var("PANE_TEST_ROOT", root.path());
+        let docs = root.path().join(".pane/system/agent-h");
+        std::fs::create_dir_all(&docs).unwrap();
+        let names = [("SOUL.md", "Soul"), ("AGENTS.md", "Rules"), ("IDENTITY.md", "Identity"), ("USER.md", "User"), ("TOOLS.md", "Tools")];
+        for (file, _) in names {
+            std::fs::write(docs.join(file), "text").unwrap();
+        }
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path) VALUES ('agent-h', 'H', 'h', 'main', 1, 1, 'agent-h')",
+            [],
+        )
+        .unwrap();
+        let (prompt, _) = build_context_prompt(&conn, &None, None);
+        for (file, name) in names {
+            assert!(prompt.contains(&format!("## Workspace \u{2014} {} ({})\n", name, file)), "{}: {}", file, prompt);
         }
     }
 
@@ -28211,7 +28367,7 @@ mod tests_921_due_today_tool {
         assert!(NAV_TOOLS.contains(&"show_due_today"), "a job must no-op it");
         assert!(!MUTATE_EXISTING_TOOLS.contains(&"show_due_today"));
         assert!(!crate::ai::tools::PROACTIVE_WITHHELD_TOOLS.contains(&"show_due_today"), "offered in a job, then a no-op");
-        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 23, "the write list does not move");
+        assert_eq!(MUTATE_EXISTING_TOOLS.len(), 24, "the write list does not move");
     }
 
     // ---- the decision ----

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import categoryPalette from '$lib/constants/categoryPalette.json';
   import { getVersion } from '@tauri-apps/api/app';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -139,7 +140,7 @@
   let editingCategoryIdx: number | null = $state(null);
   let editingCategoryName = $state('');
   let editingCategoryColor = $state('');
-  const presetColors = ['#00E4E4', '#F87171', '#34D399', '#FBBF24', '#60A5FA', '#888888', '#FB923C', '#A855F7'];
+  const presetColors = categoryPalette.map((c) => c.color);
   
   let isImporting = $state(false);
   let importResult = $state('');

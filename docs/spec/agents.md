@@ -22,7 +22,7 @@
 - Daily logs - still written to `.pane/system/{main-agent}/logs/` by the strategy agent only
 - How conversations work - per-project threads, strategy agent in all of them
 
-**Agent file protection:** Agent identity files (SOUL.md, MEMORY.md, etc.) are **AI-managed and protected**. Users can VIEW them in Settings → Agents, but editing is done by the AI (via memory synthesis, identity updates, etc.). This matches the existing read-only agent docs behavior (v11.21.0) - system notes are non-editable in the UI, the AI manages them via its tools. Direct filesystem edits are possible for power users but not encouraged; the AI is the intended author.
+**Agent file protection:** Agent identity files (SOUL.md, MEMORY.md, etc.) are **AI-managed and protected**. Users can VIEW them in Settings → Agents, but editing is done by the AI (via memory synthesis, identity updates, etc.). This matches the existing read-only agent docs behavior (v11.21.0) - system notes are non-editable in the UI, the AI manages them via its tools. An agent edits its own Soul, Rules, Identity, User, and Tools docs in a chat with `edit_note` and `append_to_note`, and never another agent's (#1247, `memory-pipeline.md` §5.7). Memory and daily logs are the memory pipeline's alone. Direct filesystem edits are possible for power users but not encouraged; the AI is the intended author.
 
 ### 24.0 Startup Sequence
 > **Status:** BUILT (v0.17.39)

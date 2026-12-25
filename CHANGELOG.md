@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Your agents can now edit their own docs: Soul, Rules, Identity, User, and Tools. (#1247)
+- The agent can create a category, pick its colour, and move a project into it. (#1226)
+- A new project made by the agent in a new category now gets a category colour. (#1226)
 - Messages under the chat header now fade into the chat's background, with no lighter band. (#1261)
 - All Projects, All Tasks, Settings, and notes now match the rest of the Desk, and Jobs rows line up with the page. (#1242)
 - A job that failed, ran out of time, or could not do its work now stays in Active, in amber, and says why. You can change it, run it again, or dismiss it. (#1219)

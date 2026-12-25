@@ -5,7 +5,7 @@ use crate::database::{
     create_note_on_disk, read_note_content, rename_note_file, write_note_content,
     DbState, NoteContent, NoteMeta, SearchResult,
 };
-use crate::filesystem_policy::{PaneFs, PaneRoot};
+use crate::filesystem_policy::{ExistingKind, PaneFs, PaneRoot};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
@@ -3445,43 +3445,48 @@ pub fn toggle_vital(note_id: String, vital: bool, db: State<DbState>) -> Result<
 
 // === V11.17.0: System File Write ===
 
-#[tauri::command]
-pub fn write_system_file(
-    filename: String,
-    content: String,
-    agent_id: String,
-    db: State<DbState>,
-) -> Result<String, String> {
-    let conn = db.0.lock().unwrap();
-
-    // agent_id is REQUIRED - query workspace_path from ai_agents table
+/// Where one of an agent's system files is, checked: inside that agent's own folder
+/// under `.pane/system`, whatever the name says.
+fn agent_system_file(conn: &Connection, agent_id: &str, filename: &str) -> Result<(PaneFs, std::path::PathBuf), String> {
     let workspace_path: String = conn
         .query_row(
             "SELECT workspace_path FROM ai_agents WHERE id = ?1",
-            rusqlite::params![&agent_id],
+            rusqlite::params![agent_id],
             |row| row.get(0),
         )
         .map_err(|e| format!("Agent not found: {}", e))?;
     PaneFs::validate_name(&workspace_path)
         .map_err(|e| format!("Invalid agent workspace: {}", e))?;
-    PaneFs::validate_name(&filename).map_err(|e| format!("Invalid system filename: {}", e))?;
-
-    let pane_fs = PaneFs::for_runtime().map_err(|e| format!("Filesystem policy error: {}", e))?;
-    let workspace_relative = PaneFs::relative_from_names([workspace_path.as_str()])
+    PaneFs::validate_name(filename).map_err(|e| format!("Invalid system filename: {}", e))?;
+    let relative = PaneFs::relative_from_names([workspace_path.as_str(), filename])
         .map_err(|e| format!("Invalid agent workspace path: {}", e))?;
+    let pane_fs = PaneFs::for_runtime().map_err(|e| format!("Filesystem policy error: {}", e))?;
+    Ok((pane_fs, relative))
+}
+
+/// The one writer of an agent's system files, used by `write_system_file` (setup, the
+/// new-agent screens) and by the agent's own edit tools (#1247). Creates a missing file.
+/// Logs the path and the size, never the text.
+pub(crate) fn write_agent_system_file(
+    conn: &Connection,
+    agent_id: &str,
+    filename: &str,
+    content: &str,
+) -> Result<String, String> {
+    let (pane_fs, relative) = agent_system_file(conn, agent_id, filename)?;
+    let folder = relative.parent().ok_or("System file path has no folder")?;
     pane_fs
-        .create_dir_all(PaneRoot::System, &workspace_relative)
+        .create_dir_all(PaneRoot::System, folder)
         .map_err(|e| format!("Failed to create system dir: {}", e))?;
-    let file_relative = workspace_relative.join(&filename);
     let file_path = pane_fs
-        .authorize_write(PaneRoot::System, &file_relative)
+        .authorize_write(PaneRoot::System, &relative)
         .map_err(|e| format!("Failed to authorize system file: {}", e))?;
 
-    // Use atomic write for intentional user saves (Settings UI edits) with sync trigger
+    // Atomic write with the sync trigger: a deliberate edit, by the user or by the agent.
     crate::file_ops::atomic_write(
         file_path.as_path(),
-        &content,
-        Some(&conn),
+        content,
+        Some(conn),
         crate::file_ops::WriteOrigin::Local,
     )?;
     eprintln!(
@@ -3490,6 +3495,29 @@ pub fn write_system_file(
         content.len()
     );
     Ok(file_path.as_path().to_string_lossy().to_string())
+}
+
+/// An agent's system file, or `None` when it has not been written yet. Any other
+/// failure is an error, so an append never starts from a text it could not read.
+pub(crate) fn read_agent_system_file(conn: &Connection, agent_id: &str, filename: &str) -> Result<Option<String>, String> {
+    let (pane_fs, relative) = agent_system_file(conn, agent_id, filename)?;
+    let path = match pane_fs.authorize_existing(PaneRoot::System, &relative, ExistingKind::File) {
+        Ok(path) => path,
+        Err(e) if e.is_not_found() => return Ok(None),
+        Err(e) => return Err(format!("Failed to authorize system file: {}", e)),
+    };
+    std::fs::read_to_string(path.as_path()).map(Some).map_err(|e| format!("Failed to read {}: {}", filename, e))
+}
+
+#[tauri::command]
+pub fn write_system_file(
+    filename: String,
+    content: String,
+    agent_id: String,
+    db: State<DbState>,
+) -> Result<String, String> {
+    let conn = db.0.lock().unwrap();
+    write_agent_system_file(&conn, &agent_id, &filename, &content)
 }
 
 // === V11.28.92: Move notes/folders between projects ===
