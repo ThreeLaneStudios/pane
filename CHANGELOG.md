@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: removed the unreachable forced-create path and agent picker from the New agent flow. (#1288)
+
 ## [1.0.110] - 2026-12-26
 
 - A card on All Tasks now opens its note or sheet on the whole Desk. Back returns to All Tasks where you left it, and the chat moves to the note's project. (#1282)

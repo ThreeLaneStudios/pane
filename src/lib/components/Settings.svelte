@@ -20,7 +20,6 @@
   import { normalizeOllamaEndpoint, notOllamaBody } from '$lib/utils/ollama';
   import { parseStoredTimestamp } from '$lib/utils/time';
   import AgentCreateOverlay from './AgentCreateOverlay.svelte';
-  import AgentPickerModal from './AgentPickerModal.svelte';
   import ProviderConnectionsPanel from './ProviderConnectionsPanel.svelte';
   import SecretsPanel from './SecretsPanel.svelte'; // §41.8, build PR 1, #553 — Connections tab, Secrets list
   import ConnectionsPanel from './ConnectionsPanel.svelte'; // §41.8, build PR 2, #553 — Connections tab, connections list
@@ -280,13 +279,8 @@
   >([]);
   let loadingAgentModelOptions = $state(false);
   let agentModelLoadError = $state('');
-  // #2030 PR B: two-group view, overlay, picker
+  // #2030 PR B: two-group view, overlay
   let showAgentCreate = $state(false);
-  let agentCreateForced = $state(false);
-  let agentCreatePendingProvider = $state('');
-  let showAgentPicker = $state(false);
-  // #2030 PR B Fix B: deferred provider save — captured before picker/forced-create, consumed on confirm
-  let pendingProviderSave = $state<{ provider: string; apiKey: string | null; model: string | null; endpoint: string | null; simpleTierModel: string | null } | null>(null);
   // #2522 Stage 6a, ADR-0063: the Agents tab groups by runtime_type instead of the retired
   // "Locally created" / "Imported from OpenClaw" split (README-group-b.md §7 "Agents page").
   // agentsConnectedRuntimes drives the one remaining unavailable state — provider-disconnected —
@@ -330,9 +324,6 @@
       agents: groups.get(runtimeType)!,
     }));
   });
-  // Legacy provider-switch flow (AgentPickerModal, pre-#2522 Stage 6a): unrelated to the
-  // Agents-tab regroup above — kept narrowly scoped to that one existing call site.
-  const locallyCreatedAgentsForPicker = $derived(agentsList.filter(a => a.runtime_ref == null));
   // #2522 design polish batch, item 3: current default agent for the AI tab's Default
   // agent row — same is_default flag DefaultAgentPickerModal already writes/reads.
   const currentDefaultAgent = $derived(agentsList.find(a => a.is_default) ?? null);
@@ -1965,46 +1956,11 @@
   // #2030 PR B: Open create overlay from "+ New agent" button
   function openCreateFlow() {
     showAgentCreate = true;
-    agentCreateForced = false;
-    agentCreatePendingProvider = '';
-  }
-
-  // #2030 PR B Fix B: complete deferred ai_configure_and_save after picker/create confirms
-  async function completeDeferredProviderSave() {
-    if (!pendingProviderSave) return;
-    const p = pendingProviderSave;
-    pendingProviderSave = null;
-    loading = true;
-    errorMessage = '';
-    try {
-      await invoke('ai_configure_and_save', {
-        provider: p.provider,
-        apiKey: p.apiKey,
-        model: p.model,
-        endpoint: p.endpoint,
-        simpleTierModel: p.simpleTierModel,
-      });
-      savedProvider = p.provider;
-      savedConnectionStatus = 'connected';
-      // Bug 6: refresh model list after the new provider is committed so the AI tab
-      // dropdown populates immediately without requiring a Settings close/reopen.
-      if (p.provider === 'anthropic' || p.provider === 'openrouter') {
-        await loadAvailableModels();
-      }
-    } catch (err: any) {
-      errorMessage = err.toString();
-    } finally {
-      loading = false;
-    }
   }
 
   // #2030 PR B: Called after overlay successfully creates an agent
   async function handleAgentCreated(_agent: Agent) {
     await loadAgents();
-    if (agentCreateForced && pendingProviderSave) {
-      await completeDeferredProviderSave();
-      agentCreateForced = false;
-    }
   }
   
   function startEditAgentName(idx: number, currentName: string) {
@@ -3915,22 +3871,8 @@
       <!-- Full-window overlays — render regardless of active tab (Bug 1 fix) -->
       {#if showAgentCreate}
         <AgentCreateOverlay
-          forcedCreate={agentCreateForced}
-          pendingProvider={agentCreatePendingProvider}
-          pendingApiKey={pendingProviderSave?.apiKey ?? undefined}
-          pendingEndpoint={pendingProviderSave?.endpoint ?? undefined}
-          pendingModel={pendingProviderSave?.model ?? undefined}
-          onClose={() => { showAgentCreate = false; agentCreateForced = false; agentCreatePendingProvider = ''; pendingProviderSave = null; }}
+          onClose={() => { showAgentCreate = false; }}
           onAgentCreated={handleAgentCreated}
-        />
-      {/if}
-
-      {#if showAgentPicker}
-        <AgentPickerModal
-          agents={[...locallyCreatedAgentsForPicker].sort((a, b) => b.created_at.localeCompare(a.created_at))}
-          onConfirm={async (_agent) => { showAgentPicker = false; if (pendingProviderSave) { await completeDeferredProviderSave(); } }}
-          onCreateNew={() => { showAgentPicker = false; showAgentCreate = true; agentCreateForced = true; }}
-          onCancel={() => { showAgentPicker = false; pendingProviderSave = null; }}
         />
       {/if}
 
