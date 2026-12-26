@@ -594,7 +594,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "show_view".to_string(),
-            description: "Open a project's board, or a settings screen. This navigates the app, it does NOT list items in chat. Defaults to the board when 'view' is omitted. The project is the one named in 'project_id', else this session's project, else the project open on the Desk; if none can be found, the tool says a project must be named. Pass view='project_config' for a project's settings, or view='settings' for app settings. Pass folder_id (a folder's ID or name) to open the board on that folder's tab. For tasks across projects use navigate_all_tasks.".to_string(),
+            description: "Open a project's board, or a settings screen. This navigates the app, it does NOT list items in chat. The project is the one named in 'project_id', else this session's project, else the project open on the Desk; if none can be found, the tool says a project must be named. Pass folder_id (a folder's ID or name) to open the board on that folder's tab. For tasks across projects use navigate_all_tasks.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -610,6 +610,11 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     "folder_id": {
                         "type": "string",
                         "description": "Folder ID or name. Optional, board only: opens that tab. Must be one of the project's folder tabs; refused with 'settings' and 'project_config'."
+                    },
+                    "columns": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": VALID_STATUS_VALUES },
+                        "description": "Board only: the only columns to show. Saved for the project."
                     }
                 },
                 "required": []
@@ -1034,7 +1039,7 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
             // tool loop") is deleted below, since it's now false: an
             // OC-bound job gets the full Pane tool surface, same as any
             // other runtime's job.
-            description: "Schedule a job for an agent to run later or on a recurring cron schedule, in Pane. Use this for ANY schedule requested in Pane — never OpenClaw cron. A Pane-written confirmation line appears in this chat on success; if you don't call this tool, nothing is scheduled. Pass kind=\"reminder\" with run_at for a one-off reminder that just posts its brief with no provider call.".to_string(),
+            description: "Schedule a job for an agent to run later or on a recurring cron schedule, in Pane. Use this for ANY schedule requested in Pane — never OpenClaw cron. A Pane-written confirmation line appears in this chat on success; if you don't call this tool, nothing is scheduled.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -22077,9 +22082,9 @@ mod tests_3036_followup_guard_restructure_and_schema_fixes {
 
         let status_sites = tools_src.matches("\"enum\": VALID_STATUS_VALUES").count();
         assert_eq!(
-            status_sites, 5,
-            "expected exactly 5 status-enum sites reading VALID_STATUS_VALUES (create_note, \
-             edit_note, set_status, list_notes, create_subtask), found {}",
+            status_sites, 6,
+            "expected exactly 6 status-enum sites reading VALID_STATUS_VALUES (create_note, \
+             edit_note, set_status, list_notes, create_subtask, show_view's columns), found {}",
             status_sites
         );
 
@@ -25962,10 +25967,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 47, "ad39bac63e815063ccd537afbe7df81e42cda4b537569888c7029c13cec64d1c"),
-            ("anthropic", true, 48, "fedb26d68e2cd8642c2a6a5febe41ae1092d9208b360c84b93e7f0c348afd4a0"),
-            ("openclaw", false, 44, "652fbe525b6338599348f337ae4d9a9eb445138bdc8717476002e951da3ffbde"),
-            ("openclaw", true, 45, "328d8f418e0aca09c13e233e8a344fbd423d3fb154f50becfd162cd4f8076218"),
+            ("anthropic", false, 47, "1fb4b886d1399e7331f56d9ee8eb0849908643f2559d5df34376e17cfbaee8f3"),
+            ("anthropic", true, 48, "c730a3faafeab08c695e1013cd671ef9696af7abcc37f82362c6ce282bcafc87"),
+            ("openclaw", false, 44, "5dc0c4a44e6cfc4678fb95cc24a85c86c19accd505866ba633b6400c031b4b81"),
+            ("openclaw", true, 45, "dbf8070cd9318f8026272a053440c6c90c2e7ff6b376ff999919f31b645ec331"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };
@@ -26278,8 +26283,8 @@ mod tests_909_navigation_text {
         let names: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
         assert_eq!(
             names,
-            std::collections::BTreeSet::from(["view", "project_id", "folder_id"]),
-            "#1104: folder_id is the one new parameter, and nothing else"
+            std::collections::BTreeSet::from(["view", "project_id", "folder_id", "columns"]),
+            "#1104 added folder_id and #1262 added columns, and nothing else"
         );
         let enum_vals: Vec<&str> = def.parameters["properties"]["view"]["enum"]
             .as_array()

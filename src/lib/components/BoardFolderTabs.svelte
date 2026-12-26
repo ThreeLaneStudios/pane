@@ -9,7 +9,7 @@
   // "+" is the row's trailing item: it is rendered in the measuring row too, so
   // its width is the real box and the fit reserves it. Dialogs and the menu are
   // mounted outside the row, so nothing clips them.
-  import { tick } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import * as api from '$lib/api';
   import type { Project } from '$lib/types';
   import { projects } from '$lib/stores/app';
@@ -33,9 +33,12 @@
     onselect: (folderId: string | null) => void;
     /** The board's project: new folders go under it. */
     projectId?: string;
+    /** #1262: a control at the right end of the row. Drawn twice: `measure` is
+     *  the hidden copy whose width the fit reserves. */
+    trailing?: Snippet<[boolean]>;
   }
 
-  let { folders, allCount, counts, selectedId, onselect, projectId }: Props = $props();
+  let { folders, allCount, counts, selectedId, onselect, projectId, trailing }: Props = $props();
 
   // ── What the folder dialogs need from `$projects` ──────────────────────
   const projectRow = $derived(projectId ? $projects.find(p => p.id === projectId) : undefined);
@@ -278,7 +281,7 @@
   let deleteError: string | null = $state(null);
 
   function plusButtonEl(): HTMLButtonElement | null {
-    return rootEl?.querySelector<HTMLButtonElement>('[data-fit-trailing] button') ?? null;
+    return rootEl?.querySelector<HTMLButtonElement>('[data-fit-trailing] .folder-add') ?? null;
   }
 
   function openCreate() {
@@ -444,6 +447,9 @@
   use:fitFolderTabs={{ key: fitKey, selectedIndex, onfit }}
 >
   <div class="folder-tabs" data-fit-row>
+  <!-- #1262: the tabs and the "+" stay one line; only the control after them may
+       drop to a second line, when the row is too narrow for both. -->
+  <div class="folder-tabs-main">
   <div
     class="folder-tablist"
     role="tablist"
@@ -521,6 +527,8 @@
   </div>
     <div class="folder-tabs-trailing" data-fit-trailing>{@render plus(false)}</div>
   </div>
+    <div class="folder-tabs-end">{@render trailing?.(false)}</div>
+  </div>
 
   <!-- The measuring row: hidden, never focusable, holds every tab at its widest
        (selected) weight plus a More button sized for the largest count. Its
@@ -537,7 +545,7 @@
       <span class="folder-tab-count">{folders.length}</span>
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="14" height="14"><path d="M7 10l5 5 5-5"/></svg>
     </span>
-    <div class="folder-tabs-trailing" data-measure="trailing">{@render plus(true)}</div>
+    <div class="folder-tabs-trailing" data-measure="trailing">{@render plus(true)}{@render trailing?.(true)}</div>
   </div>
 </div>
 
@@ -587,11 +595,24 @@
 
   .folder-tabs {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 2px;
     /* #1221: the columns' side room less a tab's own, so the first tab's words start where the first column does. */
     padding: 0 calc(var(--board-pad-x) - var(--folder-tab-pad-x));
     min-width: 0;
+  }
+
+  .folder-tabs-main {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+
+  .folder-tabs-end {
+    margin-left: auto;
   }
 
   /* The tabs and More. The "+" sits after it, outside the tablist. */
@@ -749,6 +770,7 @@
   .folder-tabs-trailing {
     display: flex;
     align-items: center;
+    gap: 2px;
     flex: none;
   }
 
