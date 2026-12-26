@@ -4,28 +4,12 @@
   Pattern: Reuses onboarding-overlay / onboarding-center structure (Onboarding.svelte)
 
   Steps:
-    0 — Provider / connectivity (forced-create path only, when no saved config)
-    R — Runtime picker: choose which connected provider owns the new agent (voluntary path only, #2522 Stage 6b)
-    M — Model picker: choose a model for the chosen runtime (voluntary path only, #2522 Stage 6b)
-    1 — Name the agent (always shown)
+    R — Runtime picker: choose which connected provider owns the new agent (#2522 Stage 6b)
+    M — Model picker: choose a model for the chosen runtime (#2522 Stage 6b)
+    1 — Name the agent
     2 — Seeding chooser (after name-commit)
 
-  Entry points:
-    - voluntary (Settings → "+ New agent"): Step R → Step M → Step 1
-    - forced (provider switch, no saved config): Step 0 → Step 1 → Step 2
-    - forced (provider switch, saved config): Step 1 only (pendingProvider pre-populated)
-    - picker modal "Create new": Step R → Step M → Step 1
-
-  #2522 Stage 6b (README-group-b.md §8 "New Agent — provider, model, name"):
-    Forced-create (provider switch) already resolves its runtime via Step 0 — the
-    just-tested `pendingProvider` IS the runtime, so Steps R/M are skipped there by
-    design (re-showing a picker would contradict "every agent permanently belongs
-    to one provider", the same ruling that removes any change-provider control).
-    Model selection for the forced path stays optional/undefined, same as before
-    6b — the freshly-probed provider isn't persisted yet (Settings.svelte defers
-    ai_configure_and_save until after agent creation), so `fetch_available_models`
-    (which reads persisted credentials) can't list its models yet. That's an
-    existing backend gap, not something this stage's scope covers.
+  Entry point: Settings → "+ New agent" (Step R → Step M → Step 1 → Step 2).
 
   ADR-0059 D4: Name-commit = transaction boundary.
     Pressing CTA on Step 1 calls create_local_agent (Rust).
@@ -53,66 +37,17 @@
   import { openSessionInChat } from '$lib/services/openInChat';
 
   // ── Props ────────────────────────────────────────────────────────────────
-  /**
-   * Whether this is a forced-create from a provider switch.
-   * When true and no saved provider config: show Step 0 first.
-   */
   let {
-    forcedCreate = false,
-    pendingProvider = '',   // provider the user is switching TO
-    // #2268 fold-in: credentials from Settings.svelte's confirmCascadeAndSave()
-    // pendingProviderSave, threaded through so a probe that already succeeded
-    // this session doesn't need to be re-entered/re-tested (see Step 0 skip below).
-    pendingApiKey = undefined,
-    pendingEndpoint = undefined,
-    pendingModel = undefined,
     onClose,               // () => void  — dismiss overlay
     onAgentCreated,        // (agent: Agent) => void — called after name-commit
   }: {
-    forcedCreate?: boolean;
-    pendingProvider?: string;
-    pendingApiKey?: string;
-    pendingEndpoint?: string;
-    pendingModel?: string;
     onClose: () => void;
     onAgentCreated?: (agent: Agent) => void;
   } = $props();
 
-  // #2268 fold-in: a prior successful probe this session means we already have
-  // valid credentials for `pendingProvider` (ollama uses pendingEndpoint as its
-  // "key" field, matching Settings.svelte's pendingProviderSave.endpoint
-  // convention). In that case Step 0 (API key entry) is redundant — go straight
-  // to Step 1 (name/role).
-  const hasValidPendingCredentials = Boolean(
-    pendingProvider === 'ollama' ? pendingEndpoint?.trim() : pendingApiKey?.trim()
-  );
-
   // ── Step state ───────────────────────────────────────────────────────────
-  // 'provider' | 'runtime' | 'model' | 'name' | 'seeding'
-  // #2522 Stage 6b: the voluntary path (forcedCreate=false) now starts at 'runtime'
-  // instead of jumping straight to 'name' — the real runtime + model picker replaces
-  // 6a's auto-resolve seam. The forced path (provider switch) is unchanged: Step 0
-  // already IS the runtime choice for that entry point (see module comment above),
-  // so it goes straight from 'provider'/'name' without visiting 'runtime'/'model'.
-  let step = $state<'provider' | 'runtime' | 'model' | 'name' | 'seeding'>(
-    forcedCreate ? (hasValidPendingCredentials ? 'name' : 'provider') : 'runtime'
-  );
-
-  // ── Step 0: Provider ─────────────────────────────────────────────────────
-  let selectedProvider = $state(pendingProvider || 'openrouter');
-  // #2268 fold-in: pre-fill from a prior successful probe instead of ''.
-  // Ollama's "key" field is really the endpoint (see agent-conn-input above).
-  let apiKey = $state(
-    (pendingProvider === 'ollama' ? pendingEndpoint : pendingApiKey) || ''
-  );
-  // §28.1 invariant: status defaults to 'not-tested'; only goes 'success' after real probe.
-  // #2268 fold-in: if we're skipping Step 0 because of a prior successful probe,
-  // reflect that as already-successful so re-entering Step 0 (e.g. via Back) doesn't
-  // look untested.
-  let connectionStatus = $state<'not-tested' | 'testing' | 'success' | 'error'>(
-    hasValidPendingCredentials ? 'success' : 'not-tested'
-  );
-  let connectionMessage = $state(hasValidPendingCredentials ? 'Connected' : '');
+  // 'runtime' | 'model' | 'name' | 'seeding'
+  let step = $state<'runtime' | 'model' | 'name' | 'seeding'>('runtime');
 
   // ── Step R: Runtime picker (#2522 Stage 6b) ─────────────────────────────
   // Design ruling (README-group-b.md "The model these surfaces express" #2):
@@ -198,12 +133,10 @@
     step = 'name';
   }
 
-  // Kick off Step R's fetch immediately on mount when the overlay opens straight into
-  // it (voluntary path) — mirrors the top-level-init pattern other overlays use instead
-  // of onMount for a single fire-once async load (Svelte 5 <script> body runs once).
-  if (step === 'runtime') {
-    loadRuntimeOptions();
-  }
+  // Kick off Step R's fetch on mount — mirrors the top-level-init pattern other overlays
+  // use instead of onMount for a single fire-once async load (Svelte 5 <script> body
+  // runs once).
+  loadRuntimeOptions();
 
   // ── Step 1: Name ─────────────────────────────────────────────────────────
   let agentName = $state('');
@@ -267,29 +200,15 @@
   const ctaLabel = $derived((): string => {
     if (hasCollision) return 'Enter a different name';
     if (!agentName.trim()) return 'Name your agent to continue';
-    // Forced path: indicate provider switch
-    if (forcedCreate && step === 'name' && connectionStatus !== 'success' && pendingProvider) {
-      return `Create ${agentName.trim()} & switch to ${selectedProvider}`;
-    }
     return `Create ${agentName.trim()}`;
   });
   const ctaDisabled = $derived(
     hasCollision || !agentName.trim() || checkingCollision || creating
   );
 
-  // Provider-step CTA: disabled until probe succeeds (§28.1 / §28.2)
-  const providerCtaDisabled = $derived(
-    connectionStatus !== 'success' || !apiKey.trim()
-  );
-
-  // Step indicator: forced path shows 3 dots (provider, name, seeding); voluntary
-  // shows 4 (runtime, model, name, seeding) — #2522 Stage 6b adds the runtime + model
-  // steps to the voluntary/picker-modal entry points only (see module comment).
-  const stepCount = $derived(forcedCreate ? 3 : 4);
+  // Step indicator: runtime, model, name, seeding
+  const stepCount = 4;
   const activeStepIdx = $derived((): number => {
-    if (forcedCreate) {
-      return step === 'provider' ? 0 : step === 'name' ? 1 : 2;
-    }
     switch (step) {
       case 'runtime': return 0;
       case 'model': return 1;
@@ -297,41 +216,6 @@
       default: return 3; // 'seeding'
     }
   });
-
-  // ── Step 0: Provider probe + auto-advance ───────────────────────────────────
-  // Bug 3 fix: single CTA tests the connection and advances to Step 1 on success
-  async function handleTestProvider() {
-    if (!apiKey.trim()) {
-      connectionMessage = 'API key required';
-      connectionStatus = 'error';
-      return;
-    }
-    connectionStatus = 'testing';
-    connectionMessage = '';
-    try {
-      if (selectedProvider === 'openrouter') {
-        await invoke('validate_openrouter_key', { apiKey });
-      } else if (selectedProvider === 'anthropic') {
-        await invoke('validate_anthropic_key', { apiKey });
-      } else if (selectedProvider === 'venice') {
-        // F4 fix (#2455 venice live-test v2): venice was entirely absent from this
-        // dispatch, even though the provider button above and `resolveRuntimeTypeForCreate`
-        // both already accept it as a valid `selectedProvider` value.
-        await invoke('validate_venice_key', { apiKey });
-      } else if (selectedProvider === 'ollama') {
-        const ok = await invoke<boolean>('ollama_probe_two_step', { endpoint: apiKey });
-        if (!ok) throw new Error('Ollama not reachable at that endpoint');
-      }
-      connectionStatus = 'success';
-      connectionMessage = 'Connected';
-      // §28.2: advance to Step 1 after a short visual confirmation window
-      await new Promise(resolve => setTimeout(resolve, 600));
-      step = 'name';
-    } catch (e: any) {
-      connectionStatus = 'error';
-      connectionMessage = e?.message || String(e);
-    }
-  }
 
   // ── Step 1: Name collision ────────────────────────────────────────────────
   function handleNameInput() {
@@ -352,22 +236,12 @@
   }
 
   // ── Step 1: Create agent (name-commit = D4 transaction boundary) ──────────
-  // #2522 Stage 6b: resolve the runtime_type synchronously from picker state instead
-  // of re-querying listRuntimeConnections here (6a's seam). The voluntary path already
-  // picked + validated its runtime on Step R — the picker only ever renders connected
-  // runtimes (loadRuntimeOptions filters on `connected === true`), and clicking a card
-  // is both the selection and the advance, so `selectedRuntimeType` is always one of
-  // those connected options by the time Step 1's CTA can even be reached. The forced
-  // path (provider switch) never visits Step R/M at all: Step 0 IS its runtime choice,
-  // so it uses the just-tested `pendingProvider` directly (module comment above
-  // explains why re-showing a picker there would contradict the "agent permanently
-  // belongs to one provider" rule). 'openrouter' fallback only exists to match
-  // resolve_runtime_type_for_new_local_agent's own default (agents.rs) in the
-  // defensive case both are somehow empty.
+  // #2522 Stage 6b: resolve the runtime_type synchronously from picker state. The picker
+  // only renders connected runtimes (loadRuntimeOptions filters on `connected === true`),
+  // and clicking a card is both the selection and the advance. 'openrouter' fallback only
+  // exists to match resolve_runtime_type_for_new_local_agent's own default (agents.rs) in
+  // the defensive case the selection is somehow empty.
   function resolveRuntimeTypeForCreate(): string {
-    if (forcedCreate) {
-      return pendingProvider || 'openrouter';
-    }
     return selectedRuntimeType || 'openrouter';
   }
 
@@ -380,7 +254,7 @@
       const runtimeType = resolveRuntimeTypeForCreate();
       const agent = await createLocalAgent({
         name: agentName.trim(),
-        model: forcedCreate ? undefined : selectedModel,
+        model: selectedModel,
         description: undefined,
         runtime_type: runtimeType,
       });
@@ -720,83 +594,6 @@
       {/each}
     </div>
 
-    <!-- ── STEP 0: Provider ── -->
-    {#if step === 'provider'}
-      <h1>Set up your AI provider</h1>
-      <p class="agent-create-subtitle">
-        Choose a provider and verify your connection before creating an agent.
-      </p>
-
-      <div class="agent-conn-block">
-        <div class="agent-conn-providers">
-          <button
-            class="agent-conn-provider-btn"
-            class:active={selectedProvider === 'openrouter'}
-            onclick={() => { selectedProvider = 'openrouter'; connectionStatus = 'not-tested'; apiKey = ''; }}
-          >OpenRouter</button>
-          <button
-            class="agent-conn-provider-btn"
-            class:active={selectedProvider === 'anthropic'}
-            onclick={() => { selectedProvider = 'anthropic'; connectionStatus = 'not-tested'; apiKey = ''; }}
-          >Anthropic</button>
-          <!-- F4 fix (#2455 venice live-test v2): Venice was missing from this hardcoded
-               provider list, making it invisible to the forced-create Step 0 flow even
-               though `selectedProvider`'s type and `handleTestProvider`'s dispatch below
-               both already support it. -->
-          <button
-            class="agent-conn-provider-btn"
-            class:active={selectedProvider === 'venice'}
-            onclick={() => { selectedProvider = 'venice'; connectionStatus = 'not-tested'; apiKey = ''; }}
-          >Venice</button>
-          <button
-            class="agent-conn-provider-btn"
-            class:active={selectedProvider === 'ollama'}
-            onclick={() => { selectedProvider = 'ollama'; connectionStatus = 'not-tested'; apiKey = ''; }}
-          >Ollama</button>
-        </div>
-
-        <div class="agent-conn-field">
-          <label class="agent-conn-label">
-            {selectedProvider === 'ollama' ? 'Ollama endpoint' : 'API key'}
-          </label>
-          <div class="agent-conn-row">
-            <input
-              type={selectedProvider === 'ollama' ? 'text' : 'password'}
-              class="agent-conn-input"
-              placeholder={selectedProvider === 'ollama' ? 'http://localhost:11434' : 'sk-...'}
-              bind:value={apiKey}
-            />
-            <button
-              class="ag-btn ag-btn--primary ag-btn--compact"
-              onclick={handleTestProvider}
-              disabled={connectionStatus === 'testing' || !apiKey.trim()}
-            >
-              {connectionStatus === 'testing' ? 'Testing…' : 'Save & Test'}
-            </button>
-          </div>
-        </div>
-
-        <!-- §28.1: status dot — NEVER rendered as green without a successful probe -->
-        {#if connectionStatus !== 'not-tested'}
-          <div class="agent-status-row">
-            <span
-              class="agent-statusdot"
-              class:agent-statusdot--testing={connectionStatus === 'testing'}
-              class:agent-statusdot--success={connectionStatus === 'success'}
-              class:agent-statusdot--error={connectionStatus === 'error'}
-            ></span>
-            <span class="agent-status-label">
-              {connectionStatus === 'testing' ? 'Testing connection…' : connectionMessage}
-            </span>
-          </div>
-        {/if}
-      </div>
-
-      <div class="agent-create-actions">
-        <button class="ag-btn ag-btn--ghost" onclick={onClose}>Never mind — stay on OpenClaw</button>
-      </div>
-    {/if}
-
     <!-- ── STEP R: Runtime picker (#2522 Stage 6b) ── -->
     <!-- README-group-b.md §8 "New Agent — provider, model, name": pick the runtime
          first, from CONNECTED runtimes only (openclaw excluded — no local-agent
@@ -878,9 +675,7 @@
     {#if step === 'name'}
       <h1>Name your agent</h1>
       <p class="agent-create-subtitle">
-        {#if forcedCreate && pendingProvider}
-          You're switching to {pendingProvider}. Give your local agent a name to continue.
-        {:else if selectedRuntimeType}
+        {#if selectedRuntimeType}
           Creating on {RUNTIME_LABELS[selectedRuntimeType] ?? selectedRuntimeType}. Give your agent a name to continue.
         {:else}
           Give your agent a name. You can always rename it later.
@@ -916,11 +711,7 @@
       </div>
 
       <div class="agent-create-actions">
-        {#if forcedCreate}
-          <button class="ag-btn ag-btn--ghost" onclick={() => step = 'provider'}>← Back</button>
-        {:else}
-          <button class="ag-btn ag-btn--ghost" onclick={() => step = 'model'}>← Back</button>
-        {/if}
+        <button class="ag-btn ag-btn--ghost" onclick={() => step = 'model'}>← Back</button>
         <!-- §10.6: while collision error shows, CTA reads "Enter a different name" (disabled) -->
         <button
           class="ag-btn ag-btn--primary"
@@ -1159,62 +950,6 @@
     margin-bottom: 8px;
   }
 
-  /* ── Step 0: Provider block ── */
-  .agent-conn-block {
-    background: var(--surface-1);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 20px;
-    margin-bottom: 24px;
-  }
-
-  .agent-conn-providers {
-    display: flex;
-    gap: 8px;
-    margin-bottom: 16px;
-  }
-
-  .agent-conn-provider-btn {
-    flex: 1;
-    padding: 8px 12px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--fg-2);
-    cursor: pointer;
-    font-size: 13px;
-    transition: all 0.15s;
-  }
-
-  .agent-conn-provider-btn.active {
-    border-color: var(--accent);
-    color: var(--fg-1);
-    background: var(--accent-soft);
-  }
-
-  .agent-conn-label {
-    display: block;
-    font-size: 12px;
-    color: var(--fg-3);
-    margin-bottom: 6px;
-  }
-
-  .agent-conn-row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-
-  .agent-conn-input {
-    flex: 1;
-    padding: 8px 12px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border);
-    background: var(--surface-1);
-    color: var(--fg-1);
-    font-size: 14px;
-  }
-
   /* ── Button system (§Bug3 fix: ag-btn classes so overlay isn't relying on Settings.svelte scoped .btn) ── */
   .ag-btn {
     display: inline-flex;
@@ -1262,50 +997,6 @@
     background: var(--overlay-hover);
     color: var(--fg-1);
     border-color: var(--border-strong);
-  }
-
-  /* compact modifier for inline-row usage (e.g. beside the API key input) */
-  .ag-btn--compact {
-    padding: 8px 14px;
-  }
-
-  /* ── Status dot — §28.1: only rendered green after a successful probe ── */
-  .agent-status-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 12px;
-  }
-
-  .agent-statusdot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-pill);
-    background: var(--fg-3);
-  }
-
-  .agent-statusdot--testing {
-    background: var(--fg-3);
-    animation: dot-pulse 1s ease-in-out infinite;
-  }
-
-  .agent-statusdot--success {
-    background: var(--status-success, #22c55e);
-    box-shadow: 0 0 0 3px var(--status-success-glow, rgba(34, 197, 94, 0.15));
-  }
-
-  .agent-statusdot--error {
-    background: var(--status-error, #ef4444);
-  }
-
-  .agent-status-label {
-    font-size: 13px;
-    color: var(--fg-2);
-  }
-
-  @keyframes dot-pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.4; }
   }
 
   /* ── Step 1: Name block ── */
@@ -1412,13 +1103,6 @@
   .path-desc {
     font-size: 13px;
     color: var(--fg-3);
-  }
-
-  /* ── agent-conn-field wrapper ── */
-  .agent-conn-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
   }
 
   /* ── Upload help link (#2311) ── */

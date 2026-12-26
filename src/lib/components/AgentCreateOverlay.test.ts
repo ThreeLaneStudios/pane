@@ -4,9 +4,7 @@
  * #2522 Stage 6b, ADR-0063 D8/D1: real runtime + model picker replacing Stage 6a's
  * temporary auto-resolve seam (`resolveRuntimeTypeForCreate` used to call
  * `listRuntimeConnections()` and silently pick the first connected non-openclaw
- * runtime). This suite covers the voluntary create path only (Settings → "+ New
- * agent" / AgentPickerModal "Create new" — forcedCreate=false), which is the entry
- * point Stage 6b's picker applies to.
+ * runtime). This suite covers the create path (Settings → "+ New agent").
  *
  * Design ruling under test (README-group-b.md §8, "The model these surfaces
  * express" #2): "Every agent permanently belongs to one provider. No
@@ -18,7 +16,7 @@
  *  A — Runtime picker: shows connected runtimes only, excludes openclaw + disconnected
  *  B — Model picker: appears after a runtime is selected, models filtered per-runtime
  *  C — Creation: create_local_agent called with the picked runtime_type (+ model)
- *  D — Forced-create path unaffected: skips runtime/model picker entirely
+ *  E — Slug preview on the name step matches the saved slug
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -368,71 +366,6 @@ describe('C — creating an agent passes the picked runtime_type (+ model)', () 
 });
 
 // ---------------------------------------------------------------------------
-// D — Forced-create path is unaffected by the 6b picker
-// ---------------------------------------------------------------------------
-
-describe('D — forced-create (provider switch) skips the runtime/model picker', () => {
-  it('starts at Step 0 (provider probe), never shows the Step R runtime picker', async () => {
-    const { container } = render(AgentCreateOverlay, {
-      props: { onClose: vi.fn(), forcedCreate: true },
-    });
-    await tick();
-    await tick();
-
-    expect(container.textContent).toContain('Set up your AI provider');
-    expect(container.querySelector('[role="radiogroup"][aria-label="Provider"]')).toBeNull();
-    // listRuntimeConnections should not even be called on this path
-    expect(listRuntimeConnections).not.toHaveBeenCalled();
-  });
-
-  it('with valid pending credentials, goes straight to Name (no runtime/model step)', async () => {
-    const { container } = render(AgentCreateOverlay, {
-      props: {
-        onClose: vi.fn(),
-        forcedCreate: true,
-        pendingProvider: 'anthropic',
-        pendingApiKey: 'sk-ant-test',
-      },
-    });
-    await tick();
-    await tick();
-
-    expect(container.textContent).toContain('Name your agent');
-    expect(listRuntimeConnections).not.toHaveBeenCalled();
-  });
-
-  it('creating from the forced path uses pendingProvider as runtime_type, not a picker selection', async () => {
-    (createLocalAgent as any).mockResolvedValue(makeAgent({ runtime_type: 'anthropic' }));
-
-    const { container } = render(AgentCreateOverlay, {
-      props: {
-        onClose: vi.fn(),
-        forcedCreate: true,
-        pendingProvider: 'anthropic',
-        pendingApiKey: 'sk-ant-test',
-      },
-    });
-    await tick();
-    await tick();
-
-    const nameInput = container.querySelector('.agent-name-input') as HTMLInputElement;
-    await fireEvent.input(nameInput, { target: { value: 'Switched Agent' } });
-    await tick();
-
-    const createBtn = Array.from(container.querySelectorAll('.ag-btn--primary')).find(
-      (b) => b.textContent?.includes('Switched Agent')
-    ) as HTMLButtonElement;
-    await fireEvent.click(createBtn);
-    await tick();
-    await tick();
-
-    expect(createLocalAgent).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'Switched Agent', runtime_type: 'anthropic', model: undefined })
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
 // E — Slug preview matches the saved slug (generate_slug in agents.rs)
 // ---------------------------------------------------------------------------
 
@@ -447,15 +380,17 @@ describe('E — slug preview matches the saved slug (#1174)', () => {
     ['Jose\u0301', 'jose'],
     ['  Research Agent  ', 'research-agent'],
   ])('previews %j as %j', async (name, expected) => {
+    (listRuntimeConnections as any).mockResolvedValue([makeConn()]);
+
     const { container } = render(AgentCreateOverlay, {
-      props: {
-        onClose: vi.fn(),
-        forcedCreate: true,
-        pendingProvider: 'anthropic',
-        pendingApiKey: 'sk-ant-test',
-      },
+      props: { onClose: vi.fn() },
     });
     await tick();
+    await tick();
+    await fireEvent.click(container.querySelector('[data-runtime="anthropic"]') as HTMLElement);
+    await tick();
+    await tick();
+    await fireEvent.click(screen.getByText('Skip — decide later'));
     await tick();
 
     const nameInput = container.querySelector('.agent-name-input') as HTMLInputElement;

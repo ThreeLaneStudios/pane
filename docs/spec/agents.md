@@ -441,10 +441,10 @@ ALTER TABLE chat_messages_local ADD COLUMN agent_id TEXT REFERENCES ai_agents(id
 **For full detail:** See `docs/agent-lifecycle-spec.md` - covers creation flow, tier distinctions (personas vs. sub-agents), strategist HR role, gateway plugin registration, deactivation, deletion, export/import (v2).
 
 #### 24.10.1 Customer-initiated local agent creation
-> **Status:** BUILT v0.68.64 — #2030 PR B (`create_local_agent` command, `AgentCreateOverlay.svelte`, `AgentPickerModal.svelte`); seeding paths BUILT (Bug 7 fix, fix/2030-seeding-paths-and-cleanup)  
+> **Status:** BUILT v0.68.64 — #2030 PR B (`create_local_agent` command, `AgentCreateOverlay.svelte`); seeding paths BUILT (Bug 7 fix, fix/2030-seeding-paths-and-cleanup)  
 > **spec-covered-by:** #2030, #2264
 
-Local agents are created either from Settings → Agents (§24.6) or by the forced create flow on a provider switch to an API provider with no local agents (§24.5.5). (The Settings → Agents "+ New agent" control is disabled while OpenClaw is the active provider - §24.6, #2392. Voluntary creation runs only under an API provider.) Both entry points run the same flow and the same atomicity guarantee above.
+Local agents are created from Settings → Agents (§24.6). (The Settings → Agents "+ New agent" control is disabled while OpenClaw is the active provider - §24.6, #2392. Voluntary creation runs only under an API provider.) The flow carries the atomicity guarantee above. The forced create flow on a provider switch (§24.5.5) and its picker retired with ADR-0063, and their code was removed (#1288).
 
 **Shape — onboarding parity (enumerated).** The customer names the agent, then chooses one of the three seeding paths: **upload documents**, **answer questions**, or **just start chatting**. "Parity" is the enumerated behavior of §24.10.1a–e, shared with onboarding via one component (§24.10.1d) — not merely the same three buttons. This subsection is the canonical contract for both flows; onboarding references it.
 
@@ -486,7 +486,7 @@ There is never a no-`is_main` interim: the previously-selected main holds the fl
 
 **Name collision.** The `slug` UNIQUE constraint (§24.2) is validated at name entry and rejected inline - "An agent named X already exists" - checked against **all** agents, including OC-imported ones that are not currently usable. This deliberately differs from the import path's coexist-and-disambiguate rule (#1481, §24.5.5): import is non-interactive and must not fail, whereas here the customer is present and can correct the name in one keystroke.
 
-**Cancellation.** Before name-commit: nothing is written - no agent row, no folder, no provider change. After name-commit: the agent exists and the provider switch has committed; abandoning seeding is not an error.
+**Cancellation.** Before name-commit: nothing is written - no agent row and no folder. After name-commit: the agent exists; abandoning seeding is not an error.
 
 ### 24.11 Teams - Multi-User Agent Considerations
 > **Status:** NOT BUILT - Documented for awareness
