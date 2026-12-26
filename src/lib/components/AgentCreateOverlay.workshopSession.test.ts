@@ -261,3 +261,58 @@ describe('AgentCreateOverlay → workshop session agent_id binding (#2618 ruling
     expect(createOrder).toBeLessThan(streamOrder);
   });
 });
+
+describe('AgentCreateOverlay → review Finish (#1288 PIN, green before the one-screen change)', () => {
+  it('PIN: Finish writes SOUL.md and MEMORY.md, purges both review notes, and closes', async () => {
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === 'fetch_available_models') {
+        return [{ id: 'claude-opus-4-5', name: 'Claude Opus 4.5', provider: 'anthropic' }];
+      }
+      if (cmd === 'get_notes') return [];
+      if (cmd === 'create_note') return { id: `note-${args.request.title}` };
+      return null;
+    });
+    const onClose = vi.fn();
+    const { container } = render(AgentCreateOverlay, { props: { onClose } });
+    await createAgentUpToSeedingChooser(container);
+
+    const uploadCard = Array.from(container.querySelectorAll('.path-card')).find((el) =>
+      el.textContent?.includes('Upload Documents')
+    ) as HTMLElement;
+    await fireEvent.click(uploadCard);
+    await tick();
+    const fileInput = container.querySelector('#agent-file-input') as HTMLInputElement;
+    const file = { name: 'about-agent.txt', text: () => Promise.resolve('agent context') };
+    Object.defineProperty(fileInput, 'files', { value: [file] });
+    await fireEvent.change(fileInput);
+    await new Promise((r) => setTimeout(r, 0));
+    await tick();
+
+    const clickButton = async (label: string) => {
+      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label)
+      ) as HTMLButtonElement;
+      expect(btn).toBeTruthy();
+      await fireEvent.click(btn);
+      await new Promise((r) => setTimeout(r, 0));
+      await tick();
+      await new Promise((r) => setTimeout(r, 0));
+      await tick();
+    };
+    await clickButton('& continue');
+    await clickButton('Next: Soul');
+
+    invokeMock.mockClear();
+    await clickButton('Finish');
+
+    expect(invokeMock).toHaveBeenCalledWith('write_system_file', {
+      filename: 'SOUL.md', content: 'Soul text', agentId: CREATED_AGENT_ID,
+    });
+    expect(invokeMock).toHaveBeenCalledWith('write_system_file', {
+      filename: 'MEMORY.md', content: 'Memory text', agentId: CREATED_AGENT_ID,
+    });
+    expect(invokeMock).toHaveBeenCalledWith('purge_note', { noteId: 'note-Memory' });
+    expect(invokeMock).toHaveBeenCalledWith('purge_note', { noteId: 'note-Soul' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
