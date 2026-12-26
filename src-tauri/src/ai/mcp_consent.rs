@@ -57,14 +57,15 @@ pub const MAX_PENDING_REQUESTS_PER_CONNECTION: i64 = 20;
 /// The stored tool name is cut to this many characters (§41.2).
 pub const TOOL_NAME_MAX_CHARS: usize = 64;
 
-/// The tool's own name as the service calls it, reduced to `A-Z a-z 0-9 _ -`
-/// and cut to 64 characters (§41.2, §41.9). The service picks this name, so
+/// The tool's own name as the service calls it, reduced to `A-Z a-z 0-9 _ - .`
+/// and cut to 64 characters (§41.2, §41.9). MCP allows the dot in a name, and
+/// `a.b` and `ab` must not read the same (#1220). The service picks this name, so
 /// it is untrusted: markup, bidi controls, control characters, and spaces
 /// are dropped, not replaced. Used for the stored `tool_name` and for the
 /// tool name in the job gate's refusal text, so the two always agree.
 pub fn sanitize_tool_name(raw: &str) -> String {
     raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         .take(TOOL_NAME_MAX_CHARS)
         .collect()
 }
@@ -993,6 +994,15 @@ mod tests {
         assert_eq!(run, "job-1", "the fallback key is the job id");
         // A run that does carry an id is still its own request.
         assert!(write(&conn, Some("run-9"), "job-1", "conn-linear", REASON_JOBS_MAY_ACT_OFF).is_some());
+    }
+
+    /// #1220: MCP allows a dot in a tool's name, and without it `a.b` and
+    /// `ab` read the same on the card. Nothing else is let through.
+    #[test]
+    fn tool_name_keeps_dots_1220() {
+        assert_eq!(sanitize_tool_name("admin.tools.list"), "admin.tools.list");
+        assert_ne!(sanitize_tool_name("a.b"), sanitize_tool_name("ab"));
+        assert_eq!(sanitize_tool_name("a/b:c\\d.e\u{FF0E}f\u{2024}g"), "abcd.efg", "only the ASCII dot");
     }
 
     #[test]

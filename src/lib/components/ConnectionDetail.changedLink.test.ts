@@ -72,9 +72,7 @@ describe('ConnectionDetail, Show changed tools link (#838)', () => {
     await vi.waitFor(() =>
       expect(view.getByTestId('tool-quick-filter-changed').getAttribute('aria-pressed')).toBe('true'),
     );
-    const rows = Array.from(view.getByTestId('tools-list').querySelectorAll('.tool-name')).map((n) =>
-      n.textContent?.trim().split(/\s/)[0],
-    );
+    const rows = Array.from(view.getByTestId('tools-list').querySelectorAll('.tool-raw')).map((n) => n.textContent?.trim());
     expect(rows).toEqual(['tool_8', 'tool_9']);
     expect((view.getByTestId('tool-filter-input') as HTMLInputElement).value).toBe('');
     expect(scrollIntoView).toHaveBeenCalledTimes(1);

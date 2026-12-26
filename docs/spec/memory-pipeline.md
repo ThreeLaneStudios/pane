@@ -1373,7 +1373,7 @@ All search pipeline parameters are configurable via `ai_settings`:
 | `memory_search_llm_rerank_model` | claude-haiku-3 | Model for reranking |
 | `memory_search_llm_rerank_threshold` | 20 | Min query words to trigger rerank |
 | `memory_search_max_results` | 20 | Max results before rerank |
-| `memory_search_fuse_both_sources` | true | Search both facts and conversations (§5.15.1) |
+| `memory_search_fuse_both_sources` | true | Unused. Seeded, but no search code reads it: facts and conversations are always both searched (§5.15.1, #1263) |
 
 **User-facing controls** (per ADR-0037 — model selection in Settings → AI, feature behavior in Settings → Memories):
 
@@ -1383,9 +1383,10 @@ All search pipeline parameters are configurable via `ai_settings`:
 **Settings → Memories → Search Settings:**
 - Toggle: "Enable AI-powered result reranking (costs extra)" — `memory_search_llm_rerank_enabled`
 - Greyed-out read-only display: "Rerank model: {configured model name} — Set in Settings → AI" — reads `memory_search_llm_rerank_model` (per ADR-0037 §4 cross-reference pattern)
-- Toggle: "Search raw conversations alongside extracted facts" — `memory_search_fuse_both_sources`
 - Slider: "Keyword match importance" (0% to 50%) — `memory_search_keyword_weight`
 - Slider: "Recency boost strength" (0 to 14 days half-life) — `memory_search_temporal_half_life_days`
+
+Extracted facts and raw conversations are always both searched; there is no switch for it. Settings → Memories also has no synthesis or daily log switch: consolidation and daily logs run without one (#1263).
 
 > **📌 Why This Exists — Rerank Model picker moved to AI tab (2026-05-18, ADR-0037):** The v0.33.0 redesign introduced a Rerank Model picker in the AI tab that wrote a key (`rerank_model`) the backend did not read; the Memories tab's existing picker continued to write the canonical key (`memory_search_llm_rerank_model`). The AI tab picker was decorative for the entire v0.33.0+ window; memory reranking was silently configured only by the Memories tab. ADR-0037 codifies that model pickers live in the AI tab and the canonical key is the only key; cross-references in feature tabs use the greyed-out + pointer pattern. The Memories tab picker becomes a greyed display; the AI tab picker is retargeted to write the canonical key. No data migration — pre-launch, customer re-picks if needed.
 

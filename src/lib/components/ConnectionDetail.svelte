@@ -25,7 +25,7 @@
   below — a genuine tension with ruling 18's text ("the stored tools stay
   listed and their labels and switches stay editable"), flagged as a
   numbered question in the PR body. Resolution shipped here: ruling 18 is
-  read as a DATA-layer guarantee (`connection_set_tool_label`/
+  read as a DATA-layer guarantee (`connection_set_tool_labels`/
   `connection_set_tool_enabled` never gate on `status` — confirmed, they
   don't), not a mandate that this specific Settings screen must render
   the tools editor while the connection is broken; the two design
@@ -50,13 +50,13 @@
     connectionEditAddress,
     connectionDelete,
     connectionMarkToolsReviewed,
-    connectionSetToolLabel,
+    connectionSetToolLabels,
     connectionSetToolEnabled,
     connectionRebindKey,
     connectionReauthOauth,
   } from '$lib/api';
   import type { ConnectionDetail as ConnectionDetailType, ConnectionToolRow } from '$lib/types';
-  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, toolDisplayName, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, savedSignInUnreadable, type QuickFilter } from '$lib/connectionsHelpers';
+  import { connectionBadge, lastUsedPhrase, formatDate, activityTimeLabel, filterTools, readableToolName, shownRawToolName, toolNameWithRaw, labelWord, loosensLabel, TOOL_LABELS, quickFilterCounts, oauthMetaLine, oauthNeedsReauthBannerBody, toolListUnreadableBannerTitle, savedSignInUnreadable, type QuickFilter } from '$lib/connectionsHelpers';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -78,6 +78,13 @@
   let toolQuery = $state('');
   let toolFilter = $state<QuickFilter>('all');
   let showAllTools = $state(false);
+
+  // Relabel many (#1220): the ticked tools, by `pane_name`, and the label
+  // waiting for the user's OK in the confirm dialog.
+  let ticked = $state<string[]>([]);
+  let labelToConfirm = $state<string | null>(null);
+  let savingLabels = $state(false);
+  let labelError = $state('');
 
   // Rename dialog (ruling 10) — no numbered design screen; follows
   // SecretsPanel.svelte's own Rename dialog shape for consistency.
@@ -351,13 +358,57 @@
   }
 
   // ── Tool label/enabled (ruling 18: always editable) ────────────────
-  async function onLabelChange(tool: ConnectionToolRow, label: string) {
+  /** Writes one label to the named tools, all or none. On a failure the page
+   *  says so and nothing has changed. */
+  async function saveLabels(paneNames: string[], label: string): Promise<boolean> {
+    if (savingLabels) return false;
+    savingLabels = true;
+    labelError = '';
     try {
-      await connectionSetToolLabel(connectionId, tool.pane_name, label);
+      await connectionSetToolLabels(connectionId, paneNames, label);
       await load();
+      return true;
     } catch (e) {
-      console.error('[ConnectionDetail] connectionSetToolLabel failed:', e);
+      console.error('[ConnectionDetail] connectionSetToolLabels failed:', e);
+      labelError = `Couldn't change the label. ${e instanceof Error ? e.message : String(e)}`;
+      // The row that was changed can be far below the line that says why.
+      void tick().then(() => document.querySelector('[data-testid="tool-label-error"]')?.scrollIntoView?.({ block: 'nearest' }));
+      return false;
+    } finally {
+      savingLabels = false;
     }
+  }
+
+  async function onLabelChange(tool: ConnectionToolRow, select: HTMLSelectElement) {
+    if (!(await saveLabels([tool.pane_name], select.value))) select.value = tool.label;
+  }
+
+  function toggleTick(paneName: string) {
+    ticked = ticked.includes(paneName) ? ticked.filter((n) => n !== paneName) : [...ticked, paneName];
+  }
+
+  /** Stricter applies at once. Any looser one asks first (#1220): Pane never
+   *  makes a tool less strict without the user seeing its name. */
+  function setTickedLabel(label: string) {
+    if (tickedTools.some((t) => loosensLabel(t, label))) labelToConfirm = label;
+    else void applyTickedLabel(label);
+  }
+
+  function loosenMessage(label: string, others: number): string {
+    const effect =
+      label === 'reads'
+        ? 'Background jobs can always use a tool labelled Reads, and so can a chat that has read outside content.'
+        : 'Background jobs can use a tool labelled Acts when "Background jobs may act here" is on.';
+    if (others === 0) return effect;
+    return `${effect} The other ${others === 1 ? 'selected tool gets' : `${others} selected tools get`} this label too.`;
+  }
+
+  async function applyTickedLabel(label: string) {
+    if (savingLabels) return;
+    const names = tickedTools.map((t) => t.pane_name);
+    labelToConfirm = null;
+    ticked = [];
+    await saveLabels(names, label);
   }
 
   async function onToolEnabledToggle(tool: ConnectionToolRow) {
@@ -375,13 +426,11 @@
     return '#c9c9d2';
   }
 
-  const LABEL_WORDS: Record<string, string> = { reads: 'Reads', acts: 'Acts', deletes: 'Deletes' };
-
   /** #1220: what the service says about this tool, only when Pane knows it
    *  and it differs from the label in use. */
   function serviceSays(tool: ConnectionToolRow): string | null {
     if (!tool.service_label || tool.service_label === tool.label) return null;
-    return LABEL_WORDS[tool.service_label] ?? null;
+    return labelWord(tool.service_label);
   }
 
   function dialogKeydown(onEnter: () => void, onEscape: () => void) {
@@ -398,6 +447,23 @@
 
   const filteredTools = $derived(detail ? filterTools(detail.tools, toolQuery, toolFilter) : []);
   const visibleTools = $derived(showAllTools ? filteredTools : filteredTools.slice(0, 6));
+  // Only a tool that is ticked AND on screen is ever relabelled, whatever a
+  // reload did to the list.
+  const tickedTools = $derived(visibleTools.filter((t) => ticked.includes(t.pane_name)));
+  const allShownTicked = $derived(visibleTools.length > 0 && tickedTools.length === visibleTools.length);
+  const loosenedTools = $derived.by(() => {
+    const label = labelToConfirm;
+    return label === null ? [] : tickedTools.filter((t) => loosensLabel(t, label));
+  });
+  const toolsByPaneName = $derived(new Map(detail?.tools.map((t) => [t.pane_name, t])));
+
+  // A tick never outlives the rows it was made on (#1220).
+  $effect(() => {
+    void toolQuery;
+    void toolFilter;
+    ticked = [];
+  });
+
   const counts = $derived(detail ? quickFilterCounts(detail.tools) : null);
   const showBanner = $derived(detail ? detail.summary.status === 'needs_reauth' || detail.summary.status === 'error' : false);
 
@@ -564,14 +630,47 @@
           {/each}
         </div>
 
+        <div class="bulk-row" data-testid="bulk-label-bar">
+          <label class="select-all">
+            <input
+              type="checkbox"
+              checked={allShownTicked}
+              onchange={() => (ticked = allShownTicked ? [] : visibleTools.map((t) => t.pane_name))}
+              data-testid="select-all-shown"
+            />
+            Select all shown
+          </label>
+          <span class="bulk-count" aria-live="polite">{tickedTools.length} selected</span>
+          <span class="bulk-set">Set label:</span>
+          {#each TOOL_LABELS as label}
+            <button
+              type="button"
+              class="qf-btn bulk-btn"
+              disabled={tickedTools.length === 0 || savingLabels}
+              onclick={() => setTickedLabel(label)}
+              data-testid={`set-label-${label}`}
+            >{labelWord(label)}</button>
+          {/each}
+        </div>
+        {#if labelError}<div class="field-error label-error" role="alert" data-testid="tool-label-error">{labelError}</div>{/if}
+
         <div class="tools-list" data-testid="tools-list">
           {#each visibleTools as tool (tool.pane_name)}
             <div class="tool-row">
+              <input
+                type="checkbox"
+                class="tool-tick"
+                checked={ticked.includes(tool.pane_name)}
+                aria-label={`Select ${toolNameWithRaw(tool.remote_name)}`}
+                onchange={() => toggleTick(tool.pane_name)}
+                data-testid="tool-select"
+              />
               <div class="tool-main" class:disabled-tool={!tool.enabled}>
                 <div class="tool-name">
-                  {toolDisplayName(tool)}
+                  {readableToolName(tool.remote_name)}
                   {#if tool.changed}<span class="pill amber-pill">Changed</span>{/if}
                 </div>
+                <div class="tool-raw">{shownRawToolName(tool.remote_name)}</div>
                 <div class="tool-desc">{tool.description}</div>
                 {#if serviceSays(tool)}<div class="tool-desc" data-testid="tool-service-label">Service says: {serviceSays(tool)}</div>{/if}
               </div>
@@ -580,7 +679,7 @@
                 class="label-select"
                 style:color={labelColor(tool.label)}
                 value={tool.label}
-                onchange={(e) => onLabelChange(tool, (e.target as HTMLSelectElement).value)}
+                onchange={(e) => onLabelChange(tool, e.currentTarget)}
                 data-testid="tool-label-select"
               >
                 <option value="reads">Reads</option>
@@ -591,7 +690,7 @@
                 type="button"
                 role="switch"
                 aria-checked={tool.enabled}
-                aria-label={`Allow agents to use ${toolDisplayName(tool)}`}
+                aria-label={`Allow agents to use ${toolNameWithRaw(tool.remote_name)}`}
                 class="switch small"
                 class:on={tool.enabled}
                 onclick={() => onToolEnabledToggle(tool)}
@@ -621,9 +720,17 @@
       {:else}
         <div class="activity-list" data-testid="activity-list">
           {#each detail.recent_activity as row, i (i)}
+            {@const tool = toolsByPaneName.get(row.pane_name)}
             <div class="activity-row">
               <div class="activity-time">{activityTimeLabel(row.created_at)}</div>
-              <div class="activity-tool">{row.pane_name}</div>
+              <div class="activity-tool">
+                {#if tool}
+                  <div class="activity-name">{readableToolName(tool.remote_name)}</div>
+                  <div class="tool-raw">{shownRawToolName(tool.remote_name)}</div>
+                {:else}
+                  {row.pane_name}
+                {/if}
+              </div>
               <div class="activity-agent">{row.agent_name ? `${row.agent_name}${row.project_name ? ' · ' + row.project_name : ''}` : '—'}</div>
               <span
                 class="pill"
@@ -718,6 +825,32 @@
     onConfirm={confirmDisconnect}
     onCancel={() => (showDisconnect = false)}
   />
+{/if}
+
+{#if labelToConfirm !== null}
+  {@const label = labelToConfirm}
+  <ConfirmDialog
+    title={`Make ${loosenedTools.length} ${loosenedTools.length === 1 ? 'tool' : 'tools'} less strict?`}
+    message={loosenMessage(label, tickedTools.length - loosenedTools.length)}
+    confirmLabel={`Set to ${labelWord(label)}`}
+    confirmColor="#DC2626"
+    onConfirm={() => void applyTickedLabel(label)}
+    onCancel={() => (labelToConfirm = null)}
+  >
+    {#snippet body()}
+      <ul class="loosen-list" data-testid="loosen-list">
+        {#each loosenedTools as tool (tool.pane_name)}
+          <li>
+            <div class="loosen-names">
+              <div class="tool-name">{readableToolName(tool.remote_name)}</div>
+              <div class="tool-raw">{shownRawToolName(tool.remote_name)}</div>
+            </div>
+            <div class="loosen-change">{labelWord(tool.label) ?? 'Unknown'} to {labelWord(label)}</div>
+          </li>
+        {/each}
+      </ul>
+    {/snippet}
+  </ConfirmDialog>
 {/if}
 
 <style>
@@ -1066,6 +1199,82 @@
     color: #e8e8ed;
   }
 
+  .bulk-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 0 17px; /* a row's 16px and the list's 1px border, so the checkboxes line up */
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    cursor: pointer;
+  }
+
+  .select-all input,
+  .tool-tick {
+    flex-shrink: 0;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .bulk-count {
+    flex: 1 1 auto;
+  }
+
+  .bulk-btn {
+    color: var(--text-primary);
+  }
+
+  .bulk-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .label-error {
+    margin: 0 0 10px;
+  }
+
+  .loosen-list {
+    list-style: none;
+    margin: 0 0 16px;
+    padding: 0;
+    max-height: 40vh;
+    overflow-y: auto;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+  }
+
+  .loosen-list li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+  }
+
+  .loosen-list li + li {
+    border-top: 1px solid var(--border-color);
+  }
+
+  .loosen-names {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .loosen-change {
+    flex-shrink: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
   .tools-list {
     background: rgba(255, 255, 255, 0.05);
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1097,6 +1306,16 @@
   .tool-name {
     font-size: 13px;
     font-weight: 600;
+  }
+
+  /* The tool's own identifier. It wraps and is never cut short. */
+  .tool-raw {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    overflow-wrap: anywhere;
   }
 
   .tool-desc {

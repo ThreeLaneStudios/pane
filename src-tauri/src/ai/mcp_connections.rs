@@ -3058,19 +3058,45 @@ where
 
 // ─── Labels and the per-tool switch (§41.6, ruling 19) ─────────────────────
 
-#[tauri::command]
-pub fn connection_set_tool_label(connection_id: String, pane_name: String, label: String, db: State<DbState>) -> Result<(), String> {
-    if Label::from_db_str(&label).is_none() {
-        return Err("Not a valid label.".to_string());
+/// The one writer of a label the user chose (§41.6, §41.8, #1220): every
+/// named tool of the connection, or none. A name that matches no row is an
+/// error, and dropping the transaction undoes the rows before it.
+fn set_tool_labels(conn: &Connection, connection_id: &str, pane_names: &[String], label: Label) -> Result<(), String> {
+    let not_saved = |step: &str, e: rusqlite::Error| {
+        eprintln!("[CONNECTIONS] set_tool_labels: {} failed for {}: {}", step, connection_id, e);
+        "Pane couldn't save it. No label was changed. Try again.".to_string()
+    };
+    if pane_names.is_empty() {
+        return Err("No tool was selected. No label was changed.".to_string());
     }
-    let conn = db.0.lock().map_err(|e| format!("DB lock error: {}", e))?;
-    conn.execute(
-        "UPDATE connection_tools SET label = ?1, label_source = 'user', updated_at = datetime('now')
-         WHERE connection_id = ?2 AND pane_name = ?3",
-        params![label, connection_id, pane_name],
-    )
-    .map_err(|e| format!("connection_set_tool_label: update failed: {}", e))?;
-    Ok(())
+    let tx = conn.unchecked_transaction().map_err(|e| not_saved("begin", e))?;
+    for pane_name in pane_names {
+        let rows = tx
+            .execute(
+                "UPDATE connection_tools SET label = ?1, label_source = 'user', updated_at = datetime('now')
+                 WHERE connection_id = ?2 AND pane_name = ?3",
+                params![label.as_db_str(), connection_id, pane_name],
+            )
+            .map_err(|e| not_saved("update", e))?;
+        if rows == 0 {
+            eprintln!("[CONNECTIONS] set_tool_labels: {} has no tool {}, nothing written", connection_id, pane_name);
+            return Err("Pane couldn't find one of these tools. No label was changed. Open this connection again and try once more.".to_string());
+        }
+    }
+    tx.commit().map_err(|e| not_saved("commit", e))
+}
+
+/// Sets one label on one tool or many (§41.8, #1220). Frontend-invoked only:
+/// the dropdown sends one name, "Set label" sends the ticked ones.
+#[tauri::command]
+pub fn connection_set_tool_labels(connection_id: String, pane_names: Vec<String>, label: String, db: State<DbState>) -> Result<(), String> {
+    eprintln!("[CONNECTIONS] connection_set_tool_labels: id={}, tools={}, label={:?}", connection_id, pane_names.len(), label);
+    let label = Label::from_db_str(&label).ok_or_else(|| "Not a valid label.".to_string())?;
+    let conn = db.0.lock().map_err(|e| {
+        eprintln!("[CONNECTIONS] connection_set_tool_labels: DB lock error: {}", e);
+        "Pane couldn't save it. No label was changed. Try again.".to_string()
+    })?;
+    set_tool_labels(&conn, &connection_id, &pane_names, label)
 }
 
 #[tauri::command]
@@ -3739,6 +3765,12 @@ mod tests {
     /// rewrite an existing row. A plain `INSERT` is pinned by
     /// `every_production_connection_insert_writes_jobs_may_act_zero`.
     fn jobs_may_act_writers(file: &str, prod: &str) -> Vec<(String, String)> {
+        column_writers(file, prod, "connections", "jobs_may_act", false)
+    }
+
+    /// The scan behind `jobs_may_act_writers`, for any table and column. With
+    /// `count_plain_inserts`, a plain `INSERT` naming the column counts too.
+    fn column_writers(file: &str, prod: &str, wanted_table: &str, column: &str, count_plain_inserts: bool) -> Vec<(String, String)> {
         // ASCII lower-casing keeps every byte offset, so `prod` can be indexed with them.
         let lower = prod.to_ascii_lowercase();
         let mut found: Vec<(usize, String)> = Vec::new();
@@ -3769,13 +3801,13 @@ mod tests {
                     next = tokens.next();
                 }
                 let table = next.and_then(|t| t.split('(').next()).unwrap_or("").trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']');
-                if table.strip_prefix("main.").unwrap_or(table) != "connections" {
+                if table.strip_prefix("main.").unwrap_or(table) != wanted_table {
                     continue;
                 }
                 let counts = match verb {
-                    "update " => stmt.contains("jobs_may_act"),
+                    "update " => stmt.contains(column),
                     "replace " => true,
-                    _ => stmt.contains(" or replace ") || stmt.contains("do update"),
+                    _ => stmt.contains(" or replace ") || stmt.contains("do update") || (count_plain_inserts && stmt.contains(column)),
                 };
                 if counts {
                     found.push((at, verb.to_string()));
@@ -3901,6 +3933,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #1220: only the user, in the app, sets a tool's label. No
+    /// tool-dispatch file and no agent tool names the command or the function
+    /// behind it (`connection_set_tool_labels` contains `set_tool_labels`, and
+    /// the needle also covers the single command it replaced). Mutation: call
+    /// `set_tool_labels` from `scheduler.rs`, or name it in a tool's
+    /// description in `tools.rs`, and this reddens.
+    #[test]
+    fn no_tool_dispatch_file_names_a_label_writer_1220() {
+        let needle = "set_tool_label";
+        let ai_dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src").join("ai");
+        let mut violations: Vec<String> = Vec::new();
+        for name in ["tools.rs", "chat.rs", "scheduler.rs", "mcp_transport.rs", "mcp_oauth.rs"] {
+            let path = ai_dir.join(name);
+            let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
+            violations.extend(production_code(&content).lines().filter(|l| l.contains(needle)).map(|l| format!("{}: {}", name, l.trim())));
+        }
+        assert!(violations.is_empty(), "tool dispatch must not name a label writer: {:?}", violations);
+
+        for runtime in ["ollama", "openclaw", "openai", "anthropic"] {
+            for flags in 0..8 {
+                let tools = crate::ai::tools::get_pane_tools_for_runtime(runtime, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                assert!(!tools.is_empty(), "{} must be offered tools, or this checks nothing", runtime);
+                for t in &tools {
+                    let dump = serde_json::to_string(t).expect("a tool definition serialises");
+                    assert!(!dump.contains(needle), "a tool offered to {} names a label writer: {}", runtime, dump);
+                }
+            }
+        }
+        // The scan can fail: the same needle finds the writer where it lives.
+        let home = std::fs::read_to_string(ai_dir.join("mcp_connections.rs")).unwrap();
+        assert!(production_code(&home).contains(needle), "the needle must match the real writer");
+    }
+
+    /// #1220: a tool's label is written by discovery (its insert and its
+    /// refresh) and by the label command, and by nothing else in the crate.
+    /// Mutation: add any other `UPDATE connection_tools SET label` (any case
+    /// or alias), and this reddens.
+    #[test]
+    fn only_discovery_and_the_label_command_write_a_tool_label_1220() {
+        let files = production_files();
+        let writers: Vec<(String, String)> =
+            files.iter().flat_map(|(file, prod)| column_writers(file, prod, "connection_tools", "label", true)).collect();
+        let own = |func: &str| ("mcp_connections.rs".to_string(), func.to_string());
+        assert_eq!(
+            writers,
+            vec![own("write_discovered_tools"), own("write_discovered_tools"), own("set_tool_labels")],
+            "only discovery (insert and refresh) and the label command may write a tool's label"
+        );
+        assert_eq!(
+            callers_of(&files, "set_tool_labels"),
+            vec![own("connection_set_tool_labels")],
+            "only the user's command calls the label writer"
+        );
     }
 
     /// The production files outside `allowed` that name one of
@@ -4295,15 +4382,12 @@ mod tests {
 
     // ── #1220: a looser user label does not outlive the tool it was chosen for ──
 
-    /// What the label command writes (`connection_set_tool_label`).
+    /// Relabels through the label command's own writer (`set_tool_labels`),
+    /// so every test here also holds for labels set many at a time.
     fn relabel_as_user(conn: &Connection, remote_name: &str, label: Label) {
-        let rows = conn
-            .execute(
-                "UPDATE connection_tools SET label = ?1, label_source = 'user' WHERE remote_name = ?2",
-                params![label.as_db_str(), remote_name],
-            )
-            .unwrap();
-        assert_eq!(rows, 1, "the relabelled tool must exist");
+        let pane_name = tool_row(conn, "c1", remote_name).expect("the relabelled tool must exist").0;
+        set_tool_labels(conn, "c1", &[pane_name], label).unwrap();
+        assert_eq!(label_and_source(conn, remote_name), (label.as_db_str().to_string(), "user".to_string()));
     }
 
     fn label_and_source(conn: &Connection, remote_name: &str) -> (String, String) {
@@ -4405,6 +4489,52 @@ mod tests {
             assert_eq!(label_and_source(&conn, "tidy_shelf"), (user_label.as_db_str().to_string(), "user".to_string()));
             assert_eq!(changed.len(), 1, "the change itself is still flagged");
         }
+    }
+
+    /// #1220: one command labels one tool or many, all or none. Invokes the
+    /// real command through a managed `tauri::State<DbState>`.
+    #[test]
+    fn set_tool_labels_writes_all_or_none_1220() {
+        use tauri::Manager;
+        let conn = setup_db();
+        insert_connection(&conn, "c1", "Acme", "https://mcp.acme.example", "connected");
+        insert_connection(&conn, "c2", "Globex", "https://mcp.globex.example", "connected");
+        let read = [sample_tool("add_shelf", Label::Deletes), sample_tool("tidy_shelf", Label::Deletes), sample_tool("count_shelves", Label::Reads)];
+        upsert_discovered_tools(&conn, "c1", &read, true, None).unwrap();
+        upsert_discovered_tools(&conn, "c2", &[sample_tool("add_shelf", Label::Deletes)], true, None).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(DbState::new(conn));
+        let set = |names: &[&str], label: &str| {
+            connection_set_tool_labels("c1".to_string(), names.iter().map(|n| n.to_string()).collect(), label.to_string(), app.state::<DbState>())
+        };
+        let labels = || {
+            let db = app.state::<DbState>();
+            let conn = db.0.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT pane_name, label, label_source FROM connection_tools ORDER BY pane_name").unwrap();
+            let rows = stmt.query_map([], |r| Ok(format!("{} {} {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let before = labels();
+        assert_eq!(before.len(), 4);
+
+        // The unknown name comes last, so the first two are already written
+        // when it is found. Another connection's tool is as unknown as any.
+        for unknown in ["acme__no_such_tool", "globex__add_shelf"] {
+            assert!(set(&["acme__add_shelf", "acme__tidy_shelf", unknown], "acts").is_err(), "{} must be an error", unknown);
+            assert_eq!(labels(), before, "{}: nothing may be written", unknown);
+        }
+        assert!(set(&[], "acts").is_err(), "no names is an error, not a silent success");
+        assert!(set(&["acme__add_shelf"], "sometimes").is_err());
+        assert_eq!(labels(), before);
+
+        set(&["acme__add_shelf", "acme__tidy_shelf"], "acts").unwrap();
+        assert_eq!(
+            labels(),
+            ["acme__add_shelf acts user", "acme__count_shelves reads service", "acme__tidy_shelf acts user", "globex__add_shelf deletes service"],
+            "every named tool, and only those"
+        );
+        set(&["acme__count_shelves"], "deletes").unwrap();
+        assert_eq!(labels()[1], "acme__count_shelves deletes user", "the dropdown sends one name");
     }
 
     #[test]

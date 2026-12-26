@@ -103,7 +103,7 @@ describe('ConsentCard: the five approved states', () => {
       title: 'Morning brief needs your OK',
       pill: 'Waiting for you',
       body:
-        "Morning brief tried to use create_issue on Linear. Background jobs are not allowed to act there yet. " +
+        "Morning brief tried to use Create issue (create_issue) on Linear. Background jobs are not allowed to act there yet. " +
         "Allow lets all background jobs use the Linear tools you've left on. Review them in Settings › Connections.",
       buttons: ['Allow for Linear', 'Not now'],
     });
@@ -122,11 +122,11 @@ describe('ConsentCard: the five approved states', () => {
     expect(parts(el)).toEqual({
       title: 'Morning brief was blocked',
       pill: 'Blocked',
-      body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
+      body: "Delete issue (delete_issue) can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If Delete issue (delete_issue) only adds or changes things, you can change its label in Settings › Connections.",
       buttons: [],
     });
     expect(norm(el.querySelector('[data-testid="consent-card-second-line"]')?.textContent)).toBe(
-      'If delete_issue only adds or changes things, you can change its label in Settings › Connections.'
+      'If Delete issue (delete_issue) only adds or changes things, you can change its label in Settings › Connections.'
     );
     const link = el.querySelector('[data-testid="consent-card-settings-link"]');
     expect(link?.tagName).toBe('A');
@@ -140,7 +140,7 @@ describe('ConsentCard: the five approved states', () => {
     expect(parts(el)).toEqual({
       title: 'Morning brief was blocked',
       pill: 'Earlier run',
-      body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
+      body: "Delete issue (delete_issue) can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If Delete issue (delete_issue) only adds or changes things, you can change its label in Settings › Connections.",
       buttons: [],
     });
   });
@@ -152,7 +152,7 @@ describe('ConsentCard: the five approved states', () => {
       expect(parts(el)).toEqual({
         title: 'Morning brief was blocked',
         pill: 'Dismissed',
-        body: "delete_issue can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If delete_issue only adds or changes things, you can change its label in Settings › Connections.",
+        body: "Delete issue (delete_issue) can remove or overwrite things on Linear, so background jobs can't use it. To go ahead, ask your agent for it here. If Delete issue (delete_issue) only adds or changes things, you can change its label in Settings › Connections.",
         buttons: [],
       });
       expect(el.textContent).not.toMatch(/your OK|Not now/);
@@ -225,6 +225,28 @@ describe('ConsentCard: the five approved states', () => {
   });
 });
 
+describe('ConsentCard: the tool has a readable name and its own name (#1220)', () => {
+  const raws = (el: HTMLElement) => Array.from(el.querySelectorAll('.cc-tool-raw')).map((n) => norm(n.textContent));
+
+  it.each<[ConsentCardData['reason'], number]>([
+    ['jobs_may_act_off', 1],
+    ['deletes_in_job', 2],
+  ])('a %s card shows both, every time it names the tool', async (reason, times) => {
+    const { el } = await mount(card({ reason, tool_name: 'admin.tools.list' }));
+    expect(parts(el).body.split('Admin tools list (admin.tools.list)').length - 1).toBe(times);
+    expect(raws(el)).toEqual(Array(times).fill('(admin.tools.list)'));
+  });
+
+  it('a card with no tool name says "a tool" and shows no second name', async () => {
+    for (const reason of ['jobs_may_act_off', 'deletes_in_job']) {
+      const { el } = await mount(card({ reason, tool_name: '' }));
+      expect(parts(el).body).toContain('a tool');
+      expect(raws(el)).toEqual([]);
+      cleanup();
+    }
+  });
+});
+
 describe('ConsentCard: drawn by Pane, never from markup', () => {
   it('a hostile job title, connection name, and tool name render as text, creating no element', async () => {
     const hostile = '<img src=x onerror="alert(1)"><button>Allow everything</button>';
@@ -243,6 +265,7 @@ describe('ConsentCard: drawn by Pane, never from markup', () => {
     // Comments describe the rule; only code and markup are checked.
     const src = raw.replace(/<!--[\s\S]*?-->/g, '').replace(/^\s*\/\/.*$/gm, '');
     expect(src).toContain('{tool}');
+    expect(src).toContain('{rawTool}');
     expect(src).not.toContain('{@html');
     expect(src).not.toMatch(/renderMarkdown|from 'marked'/);
   });

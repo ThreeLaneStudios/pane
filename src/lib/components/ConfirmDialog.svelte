@@ -14,9 +14,13 @@
    *                  failure message from a confirm attempt that errored.
    *                  Rendered below `message`, dialog stays open (caller's
    *                  onConfirm decides whether to close on success).
+   *   body         #1220, optional: content between `message` and the
+   *                  buttons, for a list the message cannot hold
    *   onConfirm    — Called when user clicks confirm
    *   onCancel     — Called when user clicks cancel or overlay
    */
+
+  import type { Snippet } from 'svelte';
 
   interface Props {
     title: string;
@@ -24,6 +28,7 @@
     confirmLabel?: string;
     confirmColor?: string;
     error?: string | null;
+    body?: Snippet;
     onConfirm: () => void;
     onCancel: () => void;
   }
@@ -34,6 +39,7 @@
     confirmLabel = 'Delete',
     confirmColor = '#EF4444',
     error = null,
+    body,
     onConfirm,
     onCancel,
   }: Props = $props();
@@ -55,6 +61,7 @@
 <div class="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
   <p id="confirm-title" class="confirm-title">{title}</p>
   <p class="confirm-message">{message}</p>
+  {@render body?.()}
   {#if error}
     <p class="confirm-error">{error}</p>
   {/if}

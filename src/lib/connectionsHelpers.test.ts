@@ -8,7 +8,8 @@ import {
   activityTimeLabel,
   toolMatchesQuickFilter,
   filterTools,
-  toolDisplayName,
+  readableToolName,
+  shownRawToolName,
   autoKeyNamePreview,
   needsReauthListNotice,
   oauthMetaLine,
@@ -426,8 +427,45 @@ describe('tool names in Settings (§41.8 v21, Matt ruling 2, #811)', () => {
     description: 'Save an issue.',
   });
 
-  it('shows the tool by its own name, not the name the agent uses', () => {
-    expect(toolDisplayName(prefixed)).toBe('save_issue_with_a_long_tail');
+  it.each([
+    ['CreateIssueLabel', 'Create issue label'],
+    ['CreateIssueLabel0', 'Create issue label0'],
+    ['list_projects', 'List projects'],
+    ['save-issue', 'Save issue'],
+    ['getUser', 'Get user'],
+    ['admin.tools.list', 'Admin tools list'],
+    ['files/read:all now', 'Files read all now'],
+    ['getURL', 'Get URL'],
+    ['HTTPServer', 'HTTP server'],
+    ['DATA_EXPORT', 'Data export'],
+    ['DATA_EXPORT_v2', 'DATA EXPORT v2'],
+    ['v2Export', 'V2 export'],
+    ['__list__items__', 'List items'],
+    ['search', 'Search'],
+  ])('readableToolName: %s reads "%s"', (raw, readable) => {
+    expect(readableToolName(raw)).toBe(readable);
+    expect(shownRawToolName(raw)).toBe(raw);
+  });
+
+  it.each([
+    ['a right-to-left override', 'read\u202Ellla_eteled', 'read\\u{202e}llla_eteled'],
+    ['a zero-width space', 'list\u200B_projects', 'list\\u{200b}_projects'],
+    ['a look-alike letter', 'r\u0435ad_file', 'r\\u{435}ad_file'],
+    ['a line break', 'list\nprojects', 'list\\u{a}projects'],
+    ['a character above the first plane', 'send_\u{1F4E8}', 'send_\\u{1f4e8}'],
+  ])('a name with %s is escaped, never prettified', (_what, raw, shown) => {
+    expect(readableToolName(raw)).toBe(shown);
+    expect(shownRawToolName(raw)).toBe(shown);
+  });
+
+  it('a name with no words in it is shown as it is', () => {
+    expect(readableToolName('___')).toBe('___');
+    expect(readableToolName('')).toBe('');
+  });
+
+  it('filterTools matches the readable name too', () => {
+    const camel = tool({ remote_name: 'CreateIssue', pane_name: 'acme__CreateIssue', description: 'Opens one.' });
+    expect(filterTools([camel, prefixed], 'create issue', 'all')).toEqual([camel]);
   });
 
   it('filterTools matches the tool by its own name', () => {
