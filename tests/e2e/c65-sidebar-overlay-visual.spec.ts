@@ -8795,3 +8795,7 @@ for (const side of SIDES) {
     await check('.tpl-srow__meta');
   });
 }
+
+test('PROOF #1240: this test fails on purpose', () => {
+  expect('red').toBe('green');
+});
