@@ -1007,7 +1007,7 @@ fn create_local_agent_impl(
         }
     }
 
-    // Step 3: Single transaction — demote current default, INSERT new agent as default
+    // Step 3: Single transaction — INSERT the new agent and settle the default seat
     // §24.7A: single tx for demote-then-promote, never two independent UPDATEs
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute_batch("BEGIN EXCLUSIVE")
@@ -1019,13 +1019,43 @@ fn create_local_agent_impl(
     let runtime_type = &request.runtime_type;
 
     let tx_result = (|| -> Result<(), String> {
-        // Demote current default
-        conn.execute(
-            "UPDATE ai_agents SET is_default = 0, updated_at = ?1 WHERE is_default = 1",
-            params![&now],
-        ).map_err(|e| format!("Failed to demote current default: {}", e))?;
+        // #1295: who holds the default seat after this create. Decided here, inside
+        // the transaction, never by the caller beyond the checkbox value.
+        let has_active_default: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_agents WHERE is_default = 1 AND is_active = 1)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to read current default: {}", e))?;
 
-        // Insert new agent as default (source = 'ai_created', runtime_ref = NULL).
+        // With no active default and the box off, the newest existing eligible
+        // agent takes the seat (same clause as the launch check in ai/ingest.rs).
+        let heir: Option<String> = if request.make_default || has_active_default {
+            None
+        } else {
+            conn.query_row(
+                "SELECT id FROM ai_agents WHERE is_active = 1
+                    AND NOT (role = 'sub' AND runtime_ref IS NOT NULL)
+                    ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to find an agent to make default: {}", e))?
+        };
+        let new_takes_seat = request.make_default || (!has_active_default && heir.is_none());
+
+        // Demote every holder, active or not, before the seat moves: an inactive
+        // row can still carry the flag, and the unique index allows only one.
+        if new_takes_seat || heir.is_some() {
+            conn.execute(
+                "UPDATE ai_agents SET is_default = 0, updated_at = ?1 WHERE is_default = 1",
+                params![&now],
+            ).map_err(|e| format!("Failed to demote current default: {}", e))?;
+        }
+
+        // Insert the new agent (source = 'ai_created', runtime_ref = NULL).
         // #2567 B6: role='local' at birth — a user-created agent is never a
         // subagent, structurally. Prior to this fix this literal was 'sub',
         // relying on the runtime_ref=NULL workaround predicate to disambiguate
@@ -1035,7 +1065,7 @@ fn create_local_agent_impl(
             "INSERT INTO ai_agents 
              (id, name, slug, role, description, model, is_default, is_active,
               workspace_path, config_json, source, runtime_ref, runtime_type, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'local', ?4, ?5, 1, 1, ?6, '{}', 'ai_created', NULL, ?7, ?8, ?8)",
+             VALUES (?1, ?2, ?3, 'local', ?4, ?5, ?9, 1, ?6, '{}', 'ai_created', NULL, ?7, ?8, ?8)",
             params![
                 agent_id,
                 &request.name,
@@ -1045,8 +1075,16 @@ fn create_local_agent_impl(
                 workspace_path,
                 runtime_type,
                 &now,
+                new_takes_seat,
             ],
         ).map_err(|e| format!("Failed to insert agent: {}", e))?;
+
+        if let Some(heir_id) = &heir {
+            conn.execute(
+                "UPDATE ai_agents SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+                params![&now, heir_id],
+            ).map_err(|e| format!("Failed to promote existing agent to default: {}", e))?;
+        }
 
         Ok(())
     })();
@@ -1059,6 +1097,7 @@ fn create_local_agent_impl(
     conn.execute_batch("COMMIT")
         .map_err(|e| format!("Failed to commit transaction: {}", e))?;
 
+    eprintln!("[AGENTS] create_local_agent: created {}, make_default={}", agent_id, request.make_default);
     Ok(agent_id.to_string())
 }
 
@@ -1067,7 +1106,7 @@ fn create_local_agent_impl(
 ///   1. Validate name + slug uniqueness
 ///   2. Generate ONE UUID → both agent_id and workspace_path (§4.2, Fix A audit 2026-07-26)
 ///   3. Create filesystem folder + IDENTITY.md at .pane/system/{workspace_path}
-///   4. Single transaction: demote current default, INSERT new agent as is_default=1
+///   4. Single transaction: INSERT the new agent and settle the default seat (#1295, §24.10.1)
 /// Returns error (no DB write) if filesystem or transaction step fails.
 /// ADR-0063 D1: runtime_type is always written non-NULL (backend enforcement, build-scope 1d).
 /// #2522 Stage 6a: runtime_type is now an explicit param on `request` — the caller picks it
@@ -1916,8 +1955,8 @@ mod tests {
 
     #[test]
     fn test_create_local_agent_creates_logs_dir() {
-        // Regression guard: create_local_agent_impl must create logs/ because the new agent
-        // is always promoted to main (Item 3 fix, #2030).
+        // Regression guard: create_local_agent_impl must create logs/ eagerly, since the
+        // new agent can become the default (Item 3 fix, #2030).
         let conn = make_test_conn();
         let tmp = TempDir::new().unwrap();
         let agent_uuid = uuid::Uuid::new_v4();
