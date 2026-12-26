@@ -429,6 +429,37 @@ describe('D — Create needs a free name, a provider, and a model', () => {
     expect(container.textContent).toContain('already exists');
   });
 
+  // The name check starts 300ms after the last keystroke. A click that lands
+  // while it is in flight must not be swallowed.
+  it('stays enabled, and a click creates, while the name check is in flight', async () => {
+    mockModels();
+    (checkNameCollision as any).mockReturnValue(new Promise(() => {}));
+    (createLocalAgent as any).mockResolvedValue(makeAgent());
+    const { container } = await renderOverlay(ready);
+    await typeName(container, 'Helper');
+    await waitFor(() => expect(checkNameCollision).toHaveBeenCalled());
+    await tick();
+
+    expect(createButton(container).disabled).toBe(false);
+    await fireEvent.click(createButton(container));
+
+    await waitFor(() => expect(container.textContent).toContain('is created and ready'));
+  });
+
+  it('shows the taken-name message when create itself reports the collision', async () => {
+    mockModels();
+    (createLocalAgent as any).mockRejectedValue(
+      "An agent named 'Taken' already exists — pick a different name"
+    );
+    const { container } = await renderOverlay(ready);
+    await typeName(container, 'Taken');
+
+    await fireEvent.click(createButton(container));
+
+    await waitFor(() => expect(createButton(container).textContent?.trim()).toBe('Enter a different name'));
+    expect(createButton(container).disabled).toBe(true);
+  });
+
   it('calls createLocalAgent with the selected runtime_type and model', async () => {
     mockModels();
     (createLocalAgent as any).mockResolvedValue(makeAgent({ runtime_type: 'openrouter', model: 'gpt-4o' }));
