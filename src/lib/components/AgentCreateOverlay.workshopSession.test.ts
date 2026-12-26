@@ -118,9 +118,6 @@ async function createAgentUpToSeedingChooser(container: HTMLElement) {
   await tick();
   await tick();
 
-  await fireEvent.click(container.querySelector('[data-runtime="anthropic"]') as HTMLElement);
-  await tick();
-  await tick();
   await pickSearchableModel(container, 'Claude Opus 4.5');
 
   const nameInput = container.querySelector('.agent-name-input') as HTMLInputElement;
