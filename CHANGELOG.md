@@ -25,6 +25,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A tool's row shows what the service says about it when your label differs. (#1220)
 - Connection tools have readable names, with the service's own name underneath. (#1220)
 - You can select many tools and change their label at once. Pane asks first before making any of them less strict. (#1220)
+- Pane now contacts each connected service once when it opens, to re-read its tools, so a changed tool is noticed without pressing Test. Services that are switched off are not contacted. (#1264)
+- If a connected service's sign-in has ended, opening Pane puts a notice in Notifications. (#1264)
+- If Pane puts a stricter label back on a tool while opening, a notice in Notifications says so. (#1264)
 
 ## [1.0.108] - 2026-12-24
 
