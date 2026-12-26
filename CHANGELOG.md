@@ -13,6 +13,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A new project made by the agent in a new category now gets a category colour. (#1226)
 - Messages under the chat header now fade into the chat's background, with no lighter band. (#1261)
 - All Projects, All Tasks, Settings, and notes now match the rest of the Desk, and Jobs rows line up with the page. (#1242)
+- On a project's board you can choose which columns show, or ask the agent to, for example "show me Cabinet and To Do". The project keeps your choice. (#1262)
 - A job that failed, ran out of time, or could not do its work now stays in Active, in amber, and says why. You can change it, run it again, or dismiss it. (#1219)
 - A repeating job whose last run failed now says so, and one that Pane stopped after three failures stays in Active too. (#1219)
 - The agent now gives job times in your local time. (#1231)
@@ -25,6 +26,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - A tool's row shows what the service says about it when your label differs. (#1220)
 - Connection tools have readable names, with the service's own name underneath. (#1220)
 - You can select many tools and change their label at once. Pane asks first before making any of them less strict. (#1220)
+- Pane now contacts each connected service once when it opens, to re-read its tools, so a changed tool is noticed without pressing Test. Services that are switched off are not contacted. (#1264)
+- If a connected service's sign-in has ended, opening Pane puts a notice in Notifications. (#1264)
+- If Pane puts a stricter label back on a tool while opening, a notice in Notifications says so. (#1264)
 
 ## [1.0.108] - 2026-12-24
 

@@ -32,7 +32,7 @@ import { mockData } from '../../../vitest-setup';
 const hold = vi.hoisted(() => ({ collapse: null as null | Promise<void> }));
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: async (cmd: string, args: any) => {
-    if (cmd === 'get_ai_setting' && hold.collapse) await hold.collapse;
+    if (cmd === 'get_ai_setting' && String((args as { key?: string })?.key).endsWith(':collapsed') && hold.collapse) await hold.collapse;
     return (globalThis.window as any).__TAURI_INTERNALS__.invoke(cmd, args);
   },
   convertFileSrc: (path: string) => `asset://localhost/${path}`,

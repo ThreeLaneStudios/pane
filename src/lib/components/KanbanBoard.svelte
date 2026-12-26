@@ -11,6 +11,8 @@
   import TaskContextMenu from './TaskContextMenu.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import BoardFolderTabs from './BoardFolderTabs.svelte';
+  import BoardColumnsControl from './BoardColumnsControl.svelte';
+  import { shownColumnsKey, parseShownColumns, toggleShownColumn } from '$lib/utils/boardColumns';
   import {
     boardTabFolders,
     filterCardsByFolder,
@@ -34,7 +36,9 @@
   import {
     ENTITY_NOTE,
     ENTITY_SHEET,
+    ENTITY_PROJECT,
     REASON_DELETED,
+    REASON_EDITED,
     subscribeDataChanged,
     type DataChangedPayload,
   } from '$lib/refreshEvent';
@@ -201,6 +205,48 @@
     }
   }
 
+  // #1262: the columns this project's board shows. `shownFor` is the project the
+  // choice was read for: no column is drawn until it is the board's own, so
+  // another project's set never flashes. A reread for the same project leaves
+  // the columns and cards where they are.
+  let shownStatuses: TaskStatus[] = $state([...KANBAN_COLUMN_STATUSES]);
+  let shownFor: string | null = $state(null);
+  let shownLoadSeq = 0;
+  const choiceReady = $derived(!boardProjectId || shownFor === boardProjectId);
+
+  async function loadShownColumns(projectId: string): Promise<void> {
+    const mySeq = ++shownLoadSeq;
+    let value: string | null = null;
+    try {
+      value = await invoke<string | null>('get_ai_setting', { key: shownColumnsKey(projectId) });
+    } catch (e) {
+      console.error('[BOARD-COLUMNS] Failed to load the shown columns for project', projectId, ':', e);
+    }
+    if (mySeq !== shownLoadSeq) return; // superseded by a newer read or choice
+    shownStatuses = parseShownColumns(value, KANBAN_COLUMN_STATUSES);
+    shownFor = projectId;
+  }
+
+  /** The one writer for a choice made here. It writes no card, status, or order. */
+  async function setShownColumns(next: TaskStatus[]): Promise<void> {
+    const projectId = boardProjectId;
+    if (!projectId) return;
+    shownLoadSeq++;
+    // A column that becomes shown is expanded, so it shows cards, not a strip.
+    const added = next.filter(status => !shownStatuses.includes(status));
+    shownStatuses = next;
+    for (const status of added) {
+      collapsedColumns.delete(status);
+      void saveCollapsedColumn(projectId, status, false);
+    }
+    collapsedColumns = new Set(collapsedColumns);
+    try {
+      await invoke('set_ai_setting', { key: shownColumnsKey(projectId), value: next.join(',') });
+    } catch (e) {
+      console.error('[BOARD-COLUMNS] Failed to save the shown columns for project', projectId, ':', e);
+    }
+  }
+
   const columns: { status: TaskStatus; title: string; color: string }[] = [
     { status: 'cabinet', title: 'Cabinet', color: getStageColor('cabinet') },
     { status: 'todo', title: 'To Do', color: getStageColor('todo') },
@@ -208,6 +254,7 @@
     { status: 'review', title: 'Review', color: getStageColor('review') },
     { status: 'done', title: 'Done', color: getStageColor('done') }
   ];
+  const shownColumns = $derived(boardProjectId ? columns.filter(c => shownStatuses.includes(c.status)) : columns);
 
   async function handleNewTaskEvent() {
     await handleCreateNewTask();
@@ -228,6 +275,14 @@
   // channel — Tauri IPC is invisible to DOM listeners (#2215).
   async function handleDataChangedEvent(payload: DataChangedPayload) {
     const { entity_id, entity_type, reason } = payload;
+    // #1262: the agent may have chosen this project's columns (and expanded them).
+    if (entity_type === ENTITY_PROJECT) {
+      if (reason === REASON_EDITED && entity_id === boardProjectId) {
+        void loadShownColumns(entity_id);
+        void loadCollapsedColumns(entity_id);
+      }
+      return;
+    }
     // The board only ever shows note/sheet entities as cards.
     if (entity_type !== ENTITY_NOTE && entity_type !== ENTITY_SHEET) return;
 
@@ -417,6 +472,7 @@
     if (projectId) {
       untrack(() => {
         void loadCollapsedColumns(projectId);
+        void loadShownColumns(projectId);
         // #1123: a board does not read its cards while a save from the note
         // that just closed is in flight, so a card never shows a stale title,
         // status, or folder. `loading` stays true meanwhile ("Loading tasks...",
@@ -447,7 +503,7 @@
     if (!projectsLoaded) return;
     if (pending.folderId !== effectiveFolderId) { scrollToRestore = null; return; }
     const row = kanbanColumnsEl;
-    if (!row || !firstLoadDone || loading || error || !collapseLoaded) return;
+    if (!row || !firstLoadDone || loading || error || !collapseLoaded || !choiceReady) return;
     row.scrollLeft = pending.scroll.left;
     row.scrollTop = pending.scroll.top;
     for (const column of row.querySelectorAll<HTMLElement>('.kanban-column[data-status]')) {
@@ -878,6 +934,19 @@
      rendered" directly, instead of on a weaker CSS-class/text-content
      signal (see tests/e2e/502-sidebar-toggle-keyboard-click.spec.ts). -->
 <div class="kanban-board" data-testid="kanban-board">
+  {#snippet columnsControl(measure: boolean)}
+    {#if choiceReady}
+      <BoardColumnsControl
+        {columns}
+        shown={shownStatuses}
+        counts={Object.fromEntries(columns.map(c => [c.status, getTasksForColumn(c.status).length]))}
+        {measure}
+        ontoggle={(status) => setShownColumns(toggleShownColumn(shownStatuses, status, KANBAN_COLUMN_STATUSES))}
+        onshowall={() => setShownColumns([...KANBAN_COLUMN_STATUSES])}
+      />
+    {/if}
+  {/snippet}
+
   {#if tabRowShown}
     <BoardFolderTabs
       folders={tabFolders}
@@ -886,6 +955,7 @@
       selectedId={effectiveFolderId}
       onselect={selectFolder}
       projectId={boardProjectId}
+      trailing={columnsControl}
     />
   {/if}
 
@@ -895,13 +965,13 @@
       role={tabRowShown ? 'tabpanel' : undefined}
       aria-labelledby={tabRowShown ? folderTabDomId(effectiveFolderId) : undefined}
     >
-    {#if loading}
+    {#if loading || !choiceReady}
       <div class="loading">Loading tasks...</div>
     {:else if error}
       <div class="error">{error}</div>
     {:else}
     <div class="kanban-columns" tabindex="-1" bind:this={kanbanColumnsEl} ondragstart={watchDragEnd}>
-      {#each columns as column}
+      {#each shownColumns as column (column.status)}
         <div
           class="kanban-column"
           data-status={column.status}

@@ -1922,6 +1922,13 @@ fn build_context_prompt_with_breakdown(
     breakdown.memory_chars = memories_text.chars().count();
     ctx.push_str(&memories_text);
 
+    // #1262: the session project's own board choice, when some columns are hidden.
+    if !is_workshop {
+        if let Some(line) = project_id_for_memory.as_deref().and_then(|pid| board_columns_line(conn, pid)) {
+            ctx.push_str(&format!("\n\n{}\n", line));
+        }
+    }
+
     // #898: the Desk project's block goes last, so the bytes ahead of it do not move.
     if let Some(ref c) = context {
         ctx.push_str(&desk_project_context(conn, c, project_id_for_memory.as_deref(), is_workshop));
@@ -2086,6 +2093,9 @@ fn desk_project_context(
         "Project id: {} (pass it as project_id when the user says \"this project\").\n",
         id
     ));
+    if let Some(line) = board_columns_line(conn, &id) {
+        block.push_str(&format!("{}\n", line));
+    }
     if let Some(brief) = project_brief_for_context(conn, &id) {
         block.push_str(&format!("Project brief: {}\n", brief));
     }
@@ -3119,6 +3129,73 @@ pub(crate) fn decide_show_view(
     }
 }
 
+// ---- #1262: which columns a project's board shows ----
+
+fn board_columns_key(project_id: &str) -> String {
+    format!("kanban:{}:shown", project_id)
+}
+
+/// The columns a project's board shows, in board order, when some are hidden.
+/// None when all show, which is also what a missing or unreadable value means.
+fn hidden_board_columns_choice(conn: &rusqlite::Connection, project_id: &str) -> Option<Vec<&'static str>> {
+    let stored = crate::database::get_ai_setting(conn, &board_columns_key(project_id))?;
+    let names: Vec<&str> = stored.split(',').map(str::trim).collect();
+    let all = crate::ai::tools::VALID_STATUS_VALUES;
+    let shown: Vec<&'static str> = all.iter().copied().filter(|s| names.contains(s)).collect();
+    (!shown.is_empty() && shown.len() < all.len()).then_some(shown)
+}
+
+/// The turn context's line for a board with hidden columns, so "also show
+/// Review" can be done.
+fn board_columns_line(conn: &rusqlite::Connection, project_id: &str) -> Option<String> {
+    let shown = hidden_board_columns_choice(conn, project_id)?;
+    Some(format!("Board columns shown: {}. The others are hidden.", shown.join(", ")))
+}
+
+/// The `columns` of a `show_view` call: None when it changes nothing (absent,
+/// null, or empty), else the chosen columns in board order. The error is the
+/// refusal the agent is told; a refused call opens and writes nothing.
+fn show_view_columns(
+    conn: &rusqlite::Connection,
+    view_param: &str,
+    project_id: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<Option<Vec<&'static str>>, String> {
+    let all = crate::ai::tools::VALID_STATUS_VALUES;
+    let listed = match value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Array(listed)) if listed.is_empty() => return Ok(None),
+        Some(serde_json::Value::Array(listed))
+            if listed.iter().all(|v| v.as_str().map_or(false, |s| all.contains(&s))) =>
+        {
+            listed
+        }
+        Some(_) => {
+            return Err(format!(
+                "show_view: columns must be a list of column ids ({}). Nothing was opened.",
+                all.join(", ")
+            ))
+        }
+    };
+    if view_param != "kanban" {
+        return Err("show_view: columns only goes with the board. Nothing was opened.".to_string());
+    }
+    if top_level_project_for_desk(conn, project_id).is_none() {
+        return Err("show_view: columns needs a project, not a folder or an unknown name. Nothing was opened.".to_string());
+    }
+    Ok(Some(all.iter().copied().filter(|s| listed.iter().any(|v| v.as_str() == Some(*s))).collect()))
+}
+
+/// Keeps a board's chosen columns and expands each of them, all or nothing.
+fn save_board_columns(conn: &rusqlite::Connection, project_id: &str, columns: &[&str]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| format!("Could not start saving the columns: {}", e))?;
+    crate::database::set_ai_setting(&tx, &board_columns_key(project_id), &columns.join(","))?;
+    for status in columns {
+        crate::database::set_ai_setting(&tx, &format!("kanban:{}:{}:collapsed", project_id, status), "false")?;
+    }
+    tx.commit().map_err(|e| format!("Could not save the columns: {}", e))
+}
+
 /// Decides one `show_due_today` call (#921): the action for the screen (none
 /// when the call is refused), the text the agent is told, and the line for the
 /// tool-results log. `today` is passed in, so the default is testable and the
@@ -3223,6 +3300,16 @@ pub(crate) fn navigate_has_folder_id(params: &serde_json::Value) -> bool {
     match params.get("folder_id") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// True when a `navigate` call carries `columns` it must refuse (#1262): the
+/// field is present and is not null or an empty list.
+fn navigate_has_columns(params: &serde_json::Value) -> bool {
+    match params.get("columns") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(listed)) => !listed.is_empty(),
         Some(_) => true,
     }
 }
@@ -13418,30 +13505,89 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                         // about what happened: a rejected view or a
                                         // refused folder never "shows", so never
                                         // claim it did, and set no navigation.
-                                        let (decision, checked) = {
+                                        let (mut decision, checked, columns) = {
                                             let conn_guard = db_clone.0.lock().unwrap();
                                             let place = place_of(&conn_guard);
-                                            let mut decision = decide_show_view(
+                                            // #1262: a bad `columns` refuses the whole call.
+                                            let (mut decision, columns) = match show_view_columns(
                                                 &conn_guard,
                                                 view_param,
-                                                tool_call.params.get("folder_id"),
                                                 &resolved_pid,
-                                            );
+                                                tool_call.params.get("columns"),
+                                            ) {
+                                                Ok(columns) => (
+                                                    decide_show_view(
+                                                        &conn_guard,
+                                                        view_param,
+                                                        tool_call.params.get("folder_id"),
+                                                        &resolved_pid,
+                                                    ),
+                                                    columns,
+                                                ),
+                                                Err(reply) => (
+                                                    ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply },
+                                                    None,
+                                                ),
+                                            };
                                             let target = decision.action.take();
                                             let checked = target
                                                 .map(|t| PlacedView::check(&conn_guard, place.as_deref(), t))
                                                 .transpose();
-                                            (decision, checked)
+                                            (decision, checked, columns)
                                         };
                                         let view = match checked {
                                             Ok(view) => view,
-                                            Err(not_shown) => {
+                                            Err(mut not_shown) => {
+                                                if columns.is_some() {
+                                                    not_shown.reply.push_str(" The columns were not changed.");
+                                                }
                                                 offers.push((tool_call_idx, not_shown.offered));
                                                 tool_results_log.push(not_shown.log);
                                                 tool_results_for_provider.push(not_shown.reply);
                                                 continue;
                                             }
                                         };
+                                        // #1262: the choice is kept only when this
+                                        // call is the reply's view, or names the one
+                                        // already pending.
+                                        let takes_the_view = match (&navigate_action, &view) {
+                                            (Some(pending), Some(target)) => show_view_pending_reply(pending, target, "")
+                                                .starts_with("Already opening"),
+                                            (None, Some(_)) => true,
+                                            _ => false,
+                                        };
+                                        if takes_the_view && view_param == "kanban" {
+                                            let (saved, hidden) = {
+                                                let conn_guard = db_clone.0.lock().unwrap();
+                                                let saved = columns
+                                                    .as_deref()
+                                                    .map(|c| save_board_columns(&conn_guard, &resolved_pid, c));
+                                                (saved, hidden_board_columns_choice(&conn_guard, &resolved_pid))
+                                            };
+                                            if let Some(shown) = hidden {
+                                                decision.reply =
+                                                    format!("{}. Columns shown: {}", decision.reply, shown.join(", "));
+                                                decision.log = format!("✅ {}", decision.reply);
+                                            }
+                                            match saved {
+                                                Some(Ok(())) => {
+                                                    eprintln!("[AI-STREAM] show_view: columns saved for {}", resolved_pid);
+                                                    // The open board rereads its choice on this.
+                                                    crate::refresh_event::emit_data_changed(
+                                                        &app_handle,
+                                                        &resolved_pid,
+                                                        crate::refresh_event::ENTITY_PROJECT,
+                                                        crate::refresh_event::REASON_EDITED,
+                                                    );
+                                                }
+                                                Some(Err(e)) => {
+                                                    eprintln!("[AI-STREAM] show_view: columns not saved: {}", e);
+                                                    decision.reply.push_str(". The columns could not be saved.");
+                                                    decision.log = format!("⚠️ {}", decision.reply);
+                                                }
+                                                None => {}
+                                            }
+                                        }
                                         // #1137: every call leaves one line in
                                         // "Tools used" and one result for the model.
                                         // One view opens per reply: the first wins,
@@ -13604,6 +13750,16 @@ pub(crate) async fn run_agent_loop<R: tauri::Runtime>(inputs: AgentLoopInputs<R>
                                     "navigate does not take folder_id. Use show_view with folder_id to open a folder's tab."
                                         .to_string();
                                 eprintln!("[AI-STREAM] navigate: refused a folder_id");
+                                tool_results_log.push(format!("⚠️ {}", refusal));
+                                tool_results_for_provider.push(refusal);
+                                continue;
+                            }
+                            // #1262: choosing columns is `show_view`'s too.
+                            if navigate_has_columns(&tool_call.params) {
+                                let refusal =
+                                    "navigate does not take columns. Use show_view with columns to choose a board's columns."
+                                        .to_string();
+                                eprintln!("[AI-STREAM] navigate: refused columns");
                                 tool_results_log.push(format!("⚠️ {}", refusal));
                                 tool_results_for_provider.push(refusal);
                                 continue;
@@ -26416,7 +26572,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "328d8f418e0aca09c13e233e8a344fbd423d3fb154f50becfd162cd4f8076218",
+            "dbf8070cd9318f8026272a053440c6c90c2e7ff6b376ff999919f31b645ec331",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -27522,6 +27678,8 @@ mod tests_909_agent_navigation {
         pub(super) done_calls: usize,
         /// The `toolCalls` of the last `done` event, as sent (#924).
         pub(super) done_tool_calls: Vec<serde_json::Value>,
+        /// Every `pane-data-changed` payload the turn emitted (#1262).
+        pub(super) data_changed: Vec<serde_json::Value>,
     }
 
     /// The content of every `tool` message in one request body, in order.
@@ -27597,6 +27755,11 @@ mod tests_909_agent_navigation {
                 for_stream.lock().unwrap().push(n.clone());
             }
         });
+        let changed: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let for_changed = changed.clone();
+        app.listen("pane-data-changed", move |event| {
+            for_changed.lock().unwrap().push(serde_json::from_str(event.payload()).expect("valid JSON"));
+        });
         let emits = Arc::new(AtomicU64::new(0));
         let for_emit = emits.clone();
         app.listen("pane-navigate", move |_| {
@@ -27643,6 +27806,7 @@ mod tests_909_agent_navigation {
         let navigates = navigates.lock().unwrap().clone();
         let (done_results, done_tool_calls) = done.lock().unwrap().clone();
         let done_calls = done_tool_calls.len();
+        let data_changed = changed.lock().unwrap().clone();
         Out {
             navigates,
             pane_navigate_emits: emits.load(Ordering::SeqCst),
@@ -27651,6 +27815,7 @@ mod tests_909_agent_navigation {
             done_results,
             done_calls,
             done_tool_calls,
+            data_changed,
         }
     }
 
@@ -27984,6 +28149,228 @@ mod tests_909_agent_navigation {
         // The same call without the stray field still opens the board.
         let plain = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
         assert_eq!(plain.navigates.len(), 1, "{:?}", plain.navigates);
+    }
+
+    // ---- #1262: show_view chooses which board columns show ----
+
+    /// Every board choice in `ai_settings`, as `key=value`, in key order.
+    fn board_keys(db: &DbState) -> Vec<String> {
+        let conn = db.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key || '=' || value FROM ai_settings WHERE key LIKE 'kanban:%' ORDER BY key")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn set_setting(db: &DbState, key: &str, value: &str) {
+        db.0.lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO ai_settings (key, value) VALUES (?1, ?2)", [key, value])
+            .expect("set setting");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_saves_the_choice_and_expands_them_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        set_setting(&f.db, "kanban:p-1:done:collapsed", "true");
+        set_setting(&f.db, "kanban:p-1:review:collapsed", "true");
+        let out = run(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["done","cabinet","todo","done"]}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert_eq!(
+            board_keys(&f.db),
+            vec![
+                "kanban:p-1:cabinet:collapsed=false",
+                "kanban:p-1:done:collapsed=false",
+                "kanban:p-1:review:collapsed=true",
+                "kanban:p-1:shown=cabinet,todo,done",
+                "kanban:p-1:todo:collapsed=false",
+            ]
+        );
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[0].starts_with("Showing"), "{:?}", told);
+        assert!(told[0].ends_with("Columns shown: cabinet, todo, done"), "{:?}", told);
+        assert_eq!(out.navigates.len(), 1, "{:?}", out.navigates);
+        assert_eq!(out.data_changed.len(), 1, "{:?}", out.data_changed);
+        assert_eq!(out.data_changed[0]["entity_type"], "project");
+        assert_eq!(out.data_changed[0]["reason"], "edited");
+        assert_eq!(out.data_changed[0]["entity_id"], "p-1");
+
+        // A later plain call says what is still hidden; all five says nothing.
+        let plain = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha"}"#)])], None, &f.db).await;
+        assert!(tool_msgs(&plain.requests[1])[0].ends_with("Columns shown: cabinet, todo, done"), "{}", plain.last_request);
+        let all = run(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["cabinet","todo","in_progress","review","done"]}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert!(!all.last_request.contains("Columns shown:"), "{}", all.last_request);
+        assert!(board_keys(&f.db).contains(&"kanban:p-1:shown=cabinet,todo,in_progress,review,done".to_string()));
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_in_another_project_writes_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let out = run(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Beta","columns":["todo"]}"#)])],
+            Some(serde_json::json!({ "projectId": "p-1" })),
+            &f.db,
+        )
+        .await;
+        assert!(board_keys(&f.db).is_empty(), "{:?}", board_keys(&f.db));
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(out.data_changed.is_empty(), "{:?}", out.data_changed);
+        assert!(tool_msgs(&out.requests[1])[0].contains("The columns were not changed."), "{}", out.last_request);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_bad_values_open_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_folder(&f.db, "f-1", "Design", "p-1", 0);
+        for args in [
+            r#"{"project_id":"Alpha","columns":"todo"}"#,
+            r#"{"project_id":"Alpha","columns":["todo","blocked"]}"#,
+            r#"{"project_id":"Alpha","columns":[1]}"#,
+            r#"{"view":"settings","columns":["todo"]}"#,
+            r#"{"view":"project_config","project_id":"Alpha","columns":["todo"]}"#,
+            r#"{"view":"blursday","project_id":"Alpha","columns":["todo"]}"#,
+            r#"{"project_id":"Nope","columns":["todo"]}"#,
+            r#"{"project_id":"f-1","columns":["todo"]}"#,
+        ] {
+            let out = run(vec![calls_body(&[("show_view", args)])], None, &f.db).await;
+            assert!(out.navigates.is_empty(), "{}: {:?}", args, out.navigates);
+            assert!(out.data_changed.is_empty(), "{}: {:?}", args, out.data_changed);
+            assert!(board_keys(&f.db).is_empty(), "{}: {:?}", args, board_keys(&f.db));
+            let told = tool_msgs(&out.requests[1]);
+            assert!(told[0].contains("Nothing was opened"), "{}: {:?}", args, told);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_only_the_replys_view_writes_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        for first in [("show_view", r#"{"project_id":"Alpha"}"#), ("navigate_all_tasks", "{}")] {
+            let out = run(
+                vec![calls_body(&[first, ("show_view", r#"{"project_id":"Beta","columns":["todo"]}"#)])],
+                None,
+                &f.db,
+            )
+            .await;
+            assert!(board_keys(&f.db).is_empty(), "{}: {:?}", first.0, board_keys(&f.db));
+            assert!(out.data_changed.is_empty(), "{}: {:?}", first.0, out.data_changed);
+        }
+        let out = run(
+            vec![calls_body(&[("navigate", r#"{"project_id":"Alpha"}"#), ("show_view", r#"{"project_id":"Alpha","columns":["todo"]}"#)])],
+            None,
+            &f.db,
+        )
+        .await;
+        assert!(board_keys(&f.db).contains(&"kanban:p-1:shown=todo".to_string()), "{:?}", board_keys(&f.db));
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[1].starts_with("Already opening") && told[1].ends_with("Columns shown: todo."), "{:?}", told);
+        assert_eq!(out.data_changed.len(), 1, "{:?}", out.data_changed);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_columns_a_failed_save_is_told_and_keeps_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        f.db.0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_shown BEFORE INSERT ON ai_settings WHEN NEW.key = 'kanban:p-1:shown'
+                 BEGIN SELECT RAISE(ABORT, 'disk says no'); END;",
+            )
+            .unwrap();
+        let out = run(vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["todo"]}"#)])], None, &f.db).await;
+        assert!(board_keys(&f.db).is_empty(), "all or nothing: {:?}", board_keys(&f.db));
+        assert!(out.data_changed.is_empty(), "{:?}", out.data_changed);
+        let told = tool_msgs(&out.requests[1]);
+        assert!(told[0].contains("The columns could not be saved"), "{:?}", told);
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn navigate_with_columns_is_refused_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        let out = run(vec![calls_body(&[("navigate", r#"{"project_id":"Alpha","columns":["todo"]}"#)])], None, &f.db).await;
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(board_keys(&f.db).is_empty(), "{:?}", board_keys(&f.db));
+        assert!(
+            out.last_request.contains("navigate does not take columns. Use show_view with columns to choose a board's columns."),
+            "{}",
+            out.last_request
+        );
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn context_names_the_shown_columns_only_when_some_are_hidden_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        seed_project(&f.db, "p-2", "Beta");
+        let line = "Board columns shown: cabinet, todo. The others are hidden.";
+        let context_of = |context: serde_json::Value| {
+            let conn = f.db.0.lock().unwrap();
+            build_context_prompt_with_breakdown(&conn, &Some(context), None).0
+        };
+        let home = serde_json::json!({ "deskProjectId": "p-1" });
+        let own = serde_json::json!({ "projectId": "p-1" });
+        for stored in [None, Some(""), Some("junk"), Some("cabinet,todo,in_progress,review,done")] {
+            if let Some(v) = stored {
+                set_setting(&f.db, "kanban:p-1:shown", v);
+            }
+            for c in [&home, &own] {
+                assert!(!context_of(c.clone()).contains("Board columns shown"), "{:?} {}", stored, c);
+            }
+        }
+        set_setting(&f.db, "kanban:p-1:shown", "todo,cabinet,junk");
+        assert!(context_of(home).contains(line), "Home, Desk project");
+        assert!(context_of(own).contains(line), "project session");
+        let other = context_of(serde_json::json!({ "projectId": "p-2", "deskProjectId": "p-1" }));
+        assert!(!other.contains("Board columns shown"), "another project's choice is not named: {}", other);
+    }
+
+    /// Green before the change: nothing was ever written. Kept as pins.
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_without_columns_or_from_a_job_writes_nothing_1262() {
+        let f = fixture();
+        seed_project(&f.db, "p-1", "Alpha");
+        for args in [r#"{"project_id":"Alpha","columns":[]}"#, r#"{"project_id":"Alpha","columns":null}"#] {
+            let out = run(vec![calls_body(&[("show_view", args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 1, "{}: {:?}", args, out.navigates);
+            assert!(board_keys(&f.db).is_empty(), "{}: {:?}", args, board_keys(&f.db));
+        }
+        let job = Some(serde_json::json!({ "projectId": "p-1" }));
+        let out = run_as(
+            vec![calls_body(&[("show_view", r#"{"project_id":"Alpha","columns":["todo"]}"#)])],
+            job,
+            &f.db,
+            TurnOrigin::Job,
+            None,
+        )
+        .await;
+        assert!(out.navigates.is_empty(), "{:?}", out.navigates);
+        assert!(board_keys(&f.db).is_empty(), "{:?}", board_keys(&f.db));
     }
 
     // ---- #1137: every show_view call leaves one result ----

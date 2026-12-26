@@ -679,7 +679,7 @@ async function settleDeskMotion(page: import('@playwright/test').Page) {
   }), { message: 'the Desk has finished opening' }).toBe(true);
 }
 
-async function openFolderBoard(page: import('@playwright/test').Page, width: number, folderNames: string[]) {
+async function openFolderBoard(page: import('@playwright/test').Page, width: number, folderNames: string[], settings: Record<string, string> = {}) {
   const rows = boardRows(folderNames);
   await page.setViewportSize({ width, height: 900 });
   await setupHomeView(page, { projects: rows.all });
@@ -695,6 +695,8 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
         }));
       }
       if (cmd === 'get_folders') return data.folders;
+      if (cmd === 'get_ai_setting' && args.key in data.settings) return data.settings[args.key];
+      if (cmd === 'set_ai_setting') data.settings[args.key] = args.value;
       return inner(cmd, args);
     };
     const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
@@ -703,7 +705,7 @@ async function openFolderBoard(page: import('@playwright/test').Page, width: num
       view: 'kanban', data: {},
       context: { projectId: data.projectId, projectName: data.projectName },
     });
-  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders });
+  }, { projectId: BOARD_PROJECT_ID, projectName: rows.project.name, folders: rows.folders, settings });
   await expect(page.locator('[data-testid="kanban-board"]')).toBeVisible();
   await expect(page.locator('[data-testid="folder-tabs"] [role="tablist"]')).toBeVisible();
   await settleDeskMotion(page);
@@ -785,12 +787,14 @@ for (const [band, viewport] of Object.entries(VIEWPORTS)) {
     await openFolderBoard(page, viewport.width, [...BOARD_MANY, BOARD_LONG]);
     let last = await folderTabBoxes(page);
     await expect.poll(async () => { last = await folderTabBoxes(page); return folderTabProblems(last, BOARD_MANY.length + 1); }).toEqual([]);
-    expect(last.tabs.length, 'All cards and at least one folder').toBeGreaterThanOrEqual(2);
+    // #1262: "Columns" takes room in the row, so at the narrow window All cards can be the only tab left.
+    expect(last.tabs.length, 'All cards, and at least one folder above the narrow window').toBeGreaterThanOrEqual(band === 'narrow' ? 1 : 2);
     console.log(`#910 ${viewport.width}: row ${last.row.width.toFixed(1)} wide, ${last.tabs.length} tabs, More ${last.more ? last.more.count : 'none'}`);
   });
 }
 
-for (const width of [1000, 1400]) {
+// #1262: 1100, not 1000: "Columns" takes room in the row, so three folders no longer fit at 1000.
+for (const width of [1100, 1400]) {
   test(`#910 words stay spelled out when they fit (${width}px)`, async ({ page }) => {
     await openFolderBoard(page, width, ['Ads', 'Launch', 'Notes']);
     const b = await folderTabBoxes(page);
@@ -814,7 +818,8 @@ async function setTabRowWidth(page: import('@playwright/test').Page, w: number |
 }
 
 test('#910 stepping the window down: folders go under More from the end, one at a time; the More number equals the hidden number; All cards never goes under More; and when More shows, the next tab would not have fit', async ({ page }) => {
-  await openFolderBoard(page, 1400, BOARD_MANY);
+  // #1262: 1800 wide, so every folder still fits at the first step with "Columns" in the row.
+  await openFolderBoard(page, 1800, BOARD_MANY);
   const start = Math.floor((await folderTabBoxes(page)).row.width);
   const report: string[] = [];
   let previousHidden = 0;
@@ -1464,8 +1469,10 @@ test.describe('#912 the "+" in the row', () => {
       await setTabRowWidth(page, width);
       let b = await folderTabBoxes(page);
       await expect.poll(async () => { b = await folderTabBoxes(page); return folderTabProblems(b, MANY_FOLDERS.length); }, { message: `settled at ${width}` }).toEqual([]);
-      // The reserved width is the real "+" box, never a number in the code.
-      expect(Math.abs(b.trailingMeasure - b.plus!.width), `the measured "+" is the real one at ${width}`).toBeLessThanOrEqual(0.5);
+      // The reserved width is the real "+" box and, since #1262, the gap and the real "Columns" control, never a number in the code.
+      const control = await page.locator('[data-testid="folder-tabs"] .folder-tabs-end').evaluate((el) => el.getBoundingClientRect().width);
+      expect(control, `the control has a box at ${width}`).toBeGreaterThan(0);
+      expect(Math.abs(b.trailingMeasure - (b.plus!.width + b.gap + control)), `the measured trailing item is the real one at ${width}`).toBeLessThanOrEqual(0.5);
       expect(b.trailingMeasure).toBeGreaterThan(0);
       const lastBeforePlus = b.more ?? b.tabs[b.tabs.length - 1];
       expect(b.plus!.left - lastBeforePlus.right, `the gap before the "+" at ${width}`).toBeGreaterThanOrEqual(b.gap - 0.5);
@@ -1538,7 +1545,7 @@ test('#912 the name dialog stays inside the window, in a narrow and in a short w
 });
 
 test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with the first item focused', async ({ page }) => {
-  await openFolderBoard(page, 1000, FEW_FOLDERS);
+  await openFolderBoard(page, 1100, FEW_FOLDERS); // #1262: "Content" is under More at 1000 with "Columns" in the row
   await page.locator('[data-testid="folder-tabs"] [role="tab"]', { hasText: 'Content' }).focus();
   await page.keyboard.press('Shift+F10');
   const menu = page.locator('[role="menu"][aria-label="Folder actions"]');
@@ -1556,7 +1563,8 @@ test('#912 Shift+F10 on a focused tab opens the menu in the real engine, with th
 // The chat at its minimum at every width, and at its usual (default) width at the wider windows (Matt, Dec 23).
 const TOPMOST_RUNS: Array<{ width: number; chat: 'minimum' | 'usual' }> = [
   { width: 900, chat: 'minimum' }, { width: 1000, chat: 'minimum' }, { width: 1400, chat: 'minimum' },
-  { width: 1000, chat: 'usual' }, { width: 1400, chat: 'usual' },
+  // #1262: 1100, not 1000: "Columns" takes room in the row, and "Art" has to be in it.
+  { width: 1100, chat: 'usual' }, { width: 1400, chat: 'usual' },
 ];
 for (const { width, chat: chatWidth } of TOPMOST_RUNS) {
   test(`#912 the tab menu, the name dialog, the delete confirm, and the More list are the topmost element when open over the chat (${width}px${chatWidth === 'usual' ? ', the usual chat width' : ''})`, async ({ page }) => {
@@ -2073,7 +2081,7 @@ test('#915 card round trip: leaving by a card click and coming back with Board r
  * and scroll. Measured before leaving and after the board has rendered.
  */
 test('#1123 gear round trip: the back link reads "Board", and the folder tab, the row\'s scrollLeft, and two columns\' different scrollTop come back, measured before leaving and after the board has rendered', async ({ page }) => {
-  await openScrollBoard(page, 900);
+  await openScrollBoard(page, 1100); // #1262: with "Columns" in the row no folder tab shows at 900
   const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
   // A folder tab other than All cards, picked by position (the tab names are the app's, not ours).
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
@@ -2367,7 +2375,7 @@ test('#1139 New Sheet from a note (the band button) creates a sheet in the note\
 });
 
 test('#1139 after a create from a note opened from a folder tab, Board opens All cards, where the new note is', async ({ page }) => {
-  await openScrollBoard(page, 900);
+  await openScrollBoard(page, 1100); // #1262: with "Columns" in the row no folder tab shows at 900
   await recordCreates(page, () => null);
   const selectedTab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
@@ -8186,7 +8194,7 @@ test('#1222 Back\'s words are cut with an ellipsis before the name is, and never
 });
 
 test('#1222 board, note, Back: the same folder tab and scroll', async ({ page }) => {
-  await openScrollBoard(page, 900);
+  await openScrollBoard(page, 1100); // #1262: with "Columns" in the row no folder tab shows at 900
   await page.locator('[role="tablist"] [role="tab"]').nth(1).click();
   const tab = () => page.locator('[role="tablist"] [role="tab"][aria-selected="true"] .folder-tab-name').first().innerText();
   const tabBefore = await tab();
@@ -8795,3 +8803,78 @@ for (const side of SIDES) {
     await check('.tpl-srow__meta');
   });
 }
+
+/**
+ * #1262: "Columns" sits at the right end of the folder tab row. At the
+ * narrowest Desk the row cannot hold the tabs and the control on one line, so
+ * the control takes a second line of the same row.
+ */
+async function columnRowBoxes1262(page: Pg) {
+  return page.locator('[data-testid="folder-tabs"] [data-fit-row]').evaluate((row) => {
+    const rect = (el: Element) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }; };
+    const cs = getComputedStyle(row);
+    const box = rect(row);
+    const named: [string, Element | null | undefined][] = [
+      ...Array.from(row.querySelectorAll('[role="tab"]')).map((t, i): [string, Element] => [`tab ${i}`, t]),
+      ['More', row.querySelector('[aria-label="More folders"]')],
+      ['+', row.querySelector('.folder-add')],
+      ['Columns', row.querySelector('[title="Columns shown"]')],
+      ['Show all', Array.from(row.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Show all')],
+    ];
+    const items = named.filter((n): n is [string, Element] => !!n[1]).map(([id, el]) => {
+      const r = rect(el);
+      const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+      return { id, text: el.textContent?.trim() ?? '', hit: !!hit && el.contains(hit), ...r };
+    });
+    return { left: box.left + parseFloat(cs.paddingLeft), right: box.right - parseFloat(cs.paddingRight), top: box.top, bottom: box.bottom, items };
+  });
+}
+
+function columnRowProblems1262(b: Awaited<ReturnType<typeof columnRowBoxes1262>>, wanted: string[]): string[] {
+  const EPS = 0.5;
+  const problems = wanted.filter((id) => !b.items.some((i) => i.id === id)).map((id) => `${id} is missing`);
+  for (const [n, a] of b.items.entries()) {
+    if (a.width <= 0) problems.push(`${a.id} has no width`);
+    if (a.left < b.left - EPS || a.right > b.right + EPS) problems.push(`${a.id} is outside the row sideways (${a.left.toFixed(1)} to ${a.right.toFixed(1)} of ${b.left.toFixed(1)} to ${b.right.toFixed(1)})`);
+    if (a.top < b.top - EPS || a.bottom > b.bottom + EPS) problems.push(`${a.id} is outside the row up or down`);
+    for (const c of b.items.slice(n + 1)) {
+      if (a.left < c.right - EPS && c.left < a.right - EPS && a.top < c.bottom - EPS && c.top < a.bottom - EPS) problems.push(`${a.id} overlaps ${c.id}`);
+    }
+  }
+  return problems;
+}
+
+test.describe('#1262 the board columns control', () => {
+  test('#1262 at the narrowest Desk the tabs, "+", "Columns: 3 hidden", and "Show all" are inside the row, apart, and reachable, and "Show all" brings five columns back', async ({ page }) => {
+    await openFolderBoard(page, 1400, [...BOARD_MANY, BOARD_LONG], { [`kanban:${BOARD_PROJECT_ID}:shown`]: 'cabinet,todo' });
+    const columns = page.locator('[data-testid="kanban-board"] .kanban-column');
+    await expect(columns).toHaveCount(2);
+    const wanted = ['tab 0', 'More', '+', 'Columns', 'Show all'];
+    const item = (b: Awaited<ReturnType<typeof columnRowBoxes1262>>, id: string) => b.items.find((i) => i.id === id)!;
+
+    // With room: one line, the control at the right end.
+    let wide = await columnRowBoxes1262(page);
+    await expect.poll(async () => { wide = await columnRowBoxes1262(page); return columnRowProblems1262(wide, wanted); }).toEqual([]);
+    expect(Math.abs(item(wide, 'Show all').right - wide.right), 'at the right end of the row').toBeLessThanOrEqual(0.5);
+    expect(item(wide, 'Columns').top, 'on the tabs\' line').toBeLessThan(item(wide, 'tab 0').bottom);
+
+    // The app's narrowest tab row (see the #910 note above).
+    await setTabRowWidth(page, 398);
+    let b = await columnRowBoxes1262(page);
+    await expect.poll(async () => { b = await columnRowBoxes1262(page); return columnRowProblems1262(b, wanted); }, { message: 'settled at 398' }).toEqual([]);
+    expect(item(b, 'Columns').text).toBe('Columns: 3 hidden');
+    expect(item(b, 'Columns').hit, 'Columns is reachable').toBe(true);
+    expect(item(b, 'Show all').hit, 'Show all is reachable').toBe(true);
+    expect(Math.abs(item(b, 'Show all').right - b.right), 'at the right end of the row').toBeLessThanOrEqual(0.5);
+    const secondLine = item(b, 'Columns').top >= item(b, 'tab 0').bottom;
+    const tabsSpare = b.right - item(b, '+').right;
+    const controlSpare = item(b, 'Columns').left - (secondLine ? b.left : item(b, '+').right);
+    console.log(`#1262 398: second line ${secondLine}, tabs spare ${tabsSpare.toFixed(1)}, control spare ${controlSpare.toFixed(1)}`);
+    expect(tabsSpare, 'spare after the "+"').toBeGreaterThanOrEqual(10);
+    expect(controlSpare, 'spare before the control').toBeGreaterThanOrEqual(10);
+
+    await page.locator('[data-testid="folder-tabs"] [data-fit-row]').getByRole('button', { name: 'Show all' }).click();
+    await expect(columns).toHaveCount(5);
+    await expect(page.locator('[data-testid="folder-tabs"] [data-fit-row] [title="Columns shown"]')).toHaveText('Columns');
+  });
+});

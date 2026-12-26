@@ -2106,7 +2106,8 @@ async fn exchange_refresh_token(
         .await
         .map_err(|e| match refresh_transport_not_reached(&e) {
             Some(class) => RefreshExchangeError::NotReached(class),
-            None => RefreshExchangeError::Rejected(format!("the refresh request failed: {}", e)),
+            // The detail is logged, and the error's own text carries the address.
+            None => RefreshExchangeError::Rejected(format!("the refresh request failed: {}", e.without_url())),
         })?;
 
     let status = response.status();
@@ -2124,7 +2125,11 @@ async fn exchange_refresh_token(
         Err(e) if e.is_timeout() => return Err(RefreshExchangeError::NotReached("transport_timeout")),
         Err(_) => String::new(),
     };
-    serde_json::from_str(&text).map_err(|e| RefreshExchangeError::Rejected(format!("couldn't parse the refresh response: {}", e)))
+    // The parse error's own text can quote what the service sent, which here may
+    // be a token, so only its class and place are kept.
+    serde_json::from_str(&text).map_err(|e| {
+        RefreshExchangeError::Rejected(format!("couldn't parse the refresh response: class={:?}, line={}, column={}", e.classify(), e.line(), e.column()))
+    })
 }
 
 /// Piece 5's whole mechanism, shared by the production entry point
@@ -5888,6 +5893,35 @@ mod refresh_tests {
             .await;
         let r = exchange_once_946(quick(), &format!("{}/slow", server.url())).await;
         assert!(matches!(r, Err(RefreshExchangeError::NotReached("transport_timeout"))), "a timeout mid-reply must be not reached, got {:?}", r.err());
+    }
+
+    /// #1264: the detail is logged, so it carries no address and nothing the
+    /// service sent. Two causes: a send that fails after the connection opened
+    /// (not a failed connect and not a timeout), and a reply of the wrong
+    /// shape, whose parse error quotes the value it found.
+    #[tokio::test]
+    async fn a_refresh_failure_detail_carries_no_address_1264() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+        let url = format!("http://{}/token-1264", listener.local_addr().unwrap());
+        let hang_up = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("one request");
+            let _ = std::io::Read::read(&mut stream, &mut [0u8; 1024]);
+        });
+        let mut server = mockito::Server::new_async().await;
+        server.mock("POST", "/quoted").with_status(200).with_body(format!("\"{}\"", SENTINEL_ACCESS_946)).create_async().await;
+
+        for (url, starts_with) in [(url, "the refresh request failed"), (format!("{}/quoted", server.url()), "couldn't parse the refresh response")] {
+            match exchange_once_946(reqwest::Client::new(), &url).await {
+                Err(RefreshExchangeError::Rejected(detail)) => {
+                    assert!(detail.starts_with(starts_with), "{}", detail);
+                    for private in ["http", "127.0.0.1", "token-1264", SENTINEL_ACCESS_946] {
+                        assert!(!detail.contains(private), "the detail must not carry {:?}: {}", private, detail);
+                    }
+                }
+                other => panic!("a failed send and an unreadable reply are rejections, got {:?}", other.err()),
+            }
+        }
+        hang_up.join().unwrap();
     }
 
     /// Test 2. The issue's own case: the token endpoint's name cannot be
