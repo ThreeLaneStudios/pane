@@ -26,34 +26,21 @@
 // convention.
 //
 // Entry point traced against src/lib/components/AgentCreateOverlay.svelte
-// (module header comment, "voluntary" path) and Settings.svelte's
-// `openCreateFlow()` (forcedCreate=false): Settings → Agents tab → "+ New
-// agent" opens the overlay straight onto Step R ("Choose a provider").
-// Neither Settings.svelte nor Onboarding.svelte is modified by this PR —
-// both are reached and read through their existing, already-shipped
-// surface only.
+// and Settings.svelte's `openCreateFlow()`: Settings → Agents tab → "+ New
+// agent" opens the overlay on one screen with Name, Provider, and Model
+// (#1288). The first three overlay steps fill those fields in that order.
+// Neither Settings.svelte nor Onboarding.svelte is modified by this journey;
+// both are reached and read through their existing, already-shipped surface
+// only.
 //
 // Each step's `action` drives the app from the PREVIOUS step's screen to
 // THIS step's screen; the runner asserts the step's `check`, THEN
 // captures the screenshot, so the image always shows the screen the
 // step's own caption is describing, proven rather than assumed.
 //
-// Round 3's fix for the same wrinkle round 2 worked around (steps
-// 'choose-model' and 'name-your-agent'): selecting a model
-// (AgentCreateOverlay.svelte's `handlePickModel`) advances Step M → Step 1
-// synchronously -- there is no app state where a model is "selected" AND
-// the model-picker screen is still on screen, short of an app-code change
-// (out of scope, forbidden for this PR). Round 2's workaround was a real,
-// existing-UI path (select → "← Back", which does not reset
-// `selectedModel` → re-select) but Matt didn't want a reader walking a
-// path no real user would take. Round 3 instead screenshots the moment
-// BEFORE the click: 'choose-model' opens the picker and waits for the
-// target option to be visible in the open list -- the check asserts
-// exactly that -- then its screenshot captures the list with the option
-// found but not yet selected. 'name-your-agent' clicks that same option
-// first (the actual selection), then fills the name field, same as any
-// other step whose action continues from where the previous one left the
-// screen.
+// (The progress dots and the three-screen steps that the two notes below
+// describe were removed by #1288. They are kept as the record of why no step
+// here polls paint.)
 //
 // Round 4 (PR 2 of #470's "journey hardening" group, §25.13 rule 8's
 // amendment): #476 ("wrong progress dot lit") was closed not-a-bug --
@@ -138,10 +125,27 @@ const steps: JourneyStep[] = [
       // step needs its own paint check.
       await tauriPage.waitForSelector('[data-testid="agents-captain-crew-helper"]', 10000);
       // Round 3 review: still no overlay open at this point (it's
-      // 'choose-provider's action, below, that opens it) -- this check's
+      // 'name-your-agent's action, below, that opens it) -- this check's
       // own "+ New agent" button is the real, uncovered, on-top thing on
       // screen. Left as-is.
       expect(await tauriPage.getByText('+ New agent', { exact: true }).isVisible()).toBe(true);
+    },
+  },
+  {
+    name: 'name-your-agent',
+    title: `Name your agent.`,
+    caption: `Type a name, such as “Research Agent.” You can rename it any time.`,
+    action: async (tauriPage) => {
+      // Opens the New agent screen: Name, Provider, and Model on one screen
+      // (#1288). The click leaves the "+ New agent" button mounted behind the
+      // dialog, so `_frame.ts`'s Half 1 drops it from this step's frame.
+      await tauriPage.getByText('+ New agent', { exact: true }).click();
+      await tauriPage.waitForSelector('[data-testid="agent-create-name-input"]', 10000);
+      await tauriPage.fill('[data-testid="agent-create-name-input"]', 'Research Agent');
+    },
+    check: async (tauriPage) => {
+      await tauriPage.waitForSelector('[data-testid="agent-create-cta"]', 10000);
+      expect(await tauriPage.inputValue('[data-testid="agent-create-name-input"]')).toBe('Research Agent');
     },
   },
   {
@@ -149,97 +153,34 @@ const steps: JourneyStep[] = [
     title: `Choose a provider.`,
     caption: `Pick which connected provider this agent runs on. You can’t change it later, so choose the one you want this agent to live on.`,
     action: async (tauriPage) => {
-      // The only path to the voluntary create flow (forcedCreate=false),
-      // which opens the overlay straight onto Step R, "Choose a provider".
-      // Round 3 review: this is the exact element the diagnosis names as
-      // staying mounted (merely covered, not gone) once the click below
-      // opens the dialog on top of it -- it is correctly recorded as an
-      // ACTION touch, so `_frame.ts`'s Half 1 drops it from this step's
-      // frame once it's covered, rather than stretching the union out to
-      // it. No change to this selector itself; the fix lives in how the
-      // runner treats a covered action-touched element, not in scoping
-      // this one more tightly.
-      await tauriPage.getByText('+ New agent', { exact: true }).click();
-      // PR #473's seeded fixture is the only connected, non-openclaw
-      // runtime, so its provider card is the one and only thing to wait
-      // for here (loadRuntimeOptions() fires on mount for this path).
-      await tauriPage.waitForSelector('[data-runtime="ollama"]', 10000);
+      // The dropdown opens on the input's `focus` event
+      // (SearchableSelect.svelte's handleFocus) -- `.focus()` rather than
+      // `.click()` because the plugin's click command is a bare DOM
+      // `el.click()`, which isn't guaranteed to focus a text input. The list
+      // is left open so the screenshot shows the choice.
+      await tauriPage.focus('[data-testid="agent-create-provider-input"]');
+      await tauriPage.waitForSelector('[data-testid="provider-option-ollama"]', 10000);
     },
     check: async (tauriPage) => {
-      expect(await tauriPage.isVisible('[data-runtime="ollama"]')).toBe(true);
+      expect(await tauriPage.isVisible('[data-testid="provider-option-ollama"]')).toBe(true);
     },
   },
   {
     name: 'choose-model',
     title: `Choose a model.`,
-    // PR 483 round 2: wording changed from "...click it in the list to
-    // select it" -- the final clause was redundant with "click it", and
-    // this step's own action (see below) deliberately does NOT select
-    // the option yet, so "to select it" overclaimed what the screenshot
-    // actually shows. Matt's exact replacement text.
-    caption: `Search for a model, then click it in the list. You can change the model later in the agent’s settings.`,
+    caption: `Search for a model and click it in the list, then click “Create Research Agent.” You can change the model later in the agent’s settings.`,
     action: async (tauriPage) => {
-      // Picking the provider card advances Step R → Step M and fires
-      // fetch_available_models (→ GET /api/tags on the mock Ollama
-      // endpoint, §3 of the PR 4 scope). The dropdown opens on the input's
-      // `focus` event (SearchableSelect.svelte's handleFocus) -- using
-      // `.focus()` rather than `.click()` here because the plugin's click
-      // command is a bare DOM `el.click()`, which fires a `click` event
-      // only and isn't guaranteed to also focus a text input the way a
-      // real user's click does.
-      await tauriPage.click('[data-runtime="ollama"]');
-      await tauriPage.waitForSelector('[data-testid="agent-create-model-search-input"]', 10000);
+      // The row buttons listen for `onmousedown` only (so they can
+      // preventDefault() and dodge the input's blur-before-click race), so
+      // both picks are dispatched as `mousedown`, not clicked. Picking the
+      // model leaves all three fields filled and Create enabled.
+      await tauriPage.dispatchEvent('[data-testid="provider-option-ollama"]', 'mousedown');
       await tauriPage.focus('[data-testid="agent-create-model-search-input"]');
       await tauriPage.waitForSelector('[data-testid="model-option-llama3.2"]', 10000);
-
-      // Round 3: deliberately does NOT click the option. Selecting it
-      // (SearchableSelect.svelte's `selectItem()`) advances Step M → Step
-      // 1 synchronously -- there is no app state where the model is
-      // "selected" AND the picker is still on screen, short of an
-      // app-code change (out of scope). Rather than walk a path no real
-      // user would take to fake that state (round 2's select → Back →
-      // re-select), this step stops here: the list is open and the
-      // target option is visible, in the DOM, in the list the user is
-      // actually searching -- the moment before the click, not a state
-      // the app passes through after it. The click itself happens as the
-      // next step's action (see 'name-your-agent' below).
-    },
-    check: async (tauriPage) => {
-      // The target option is genuinely visible in the open list --
-      // not merely attached to the DOM -- before the screenshot captures
-      // it, same real-settled-state guarantee every other step's check
-      // provides.
-      expect(await tauriPage.isVisible('[data-testid="model-option-llama3.2"]')).toBe(true);
-    },
-  },
-  {
-    name: 'name-your-agent',
-    title: `Name your agent.`,
-    caption: `Type a name, such as “Research Agent,” then create it. You can rename it any time.`,
-    action: async (tauriPage) => {
-      // Click the option the previous step's screenshot showed open and
-      // visible in the list -- the real selection, once, not a round
-      // trip. Dispatched as `mousedown`, not clicked:
-      // SearchableSelect.svelte's row button only listens for
-      // `onmousedown` (so it can preventDefault() and dodge the input's
-      // own blur-before-click race) -- it has no `onclick` handler at
-      // all, so the plugin's bare `el.click()` would never reach
-      // `selectItem()`. This advances Step M → Step 1 (Name).
       await tauriPage.dispatchEvent('[data-testid="model-option-llama3.2"]', 'mousedown');
-      await tauriPage.waitForSelector('[data-testid="agent-create-name-input"]', 10000);
-      await tauriPage.fill('[data-testid="agent-create-name-input"]', 'Research Agent');
     },
     check: async (tauriPage) => {
-      // Plain check that we're on the right screen: the CTA is present
-      // (not just the name input, which the action already waited for).
-      // Round 4 added a bespoke `ctaPaintedEnabledExpr` poll here because
-      // the CTA's disabled->enabled repaint could lag the `disabled`
-      // attribute by up to 150ms; PR 480 round 2 removed it -- the shared
-      // screenshot helper now waits out that same transition (and every
-      // other one) before every capture, so this step no longer needs to
-      // know the CTA has a transition at all.
-      await tauriPage.waitForSelector('[data-testid="agent-create-cta"]', 10000);
-      expect(await tauriPage.inputValue('[data-testid="agent-create-name-input"]')).toBe('Research Agent');
+      expect(await tauriPage.inputValue('[data-testid="agent-create-model-search-input"]')).toContain('llama3.2');
     },
   },
   {

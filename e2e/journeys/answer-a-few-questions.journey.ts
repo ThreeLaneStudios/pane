@@ -12,8 +12,8 @@
 //
 // Per §25.13 rule 13 ("journeys do not depend on each other"), this
 // journey reaches the fork point the same way `create-an-agent.journey.ts`
-// does — its own first five steps (open Settings, choose a provider,
-// choose a model, name the agent, see the confirmation screen) are
+// does — its own first five steps (open Settings, name the agent, choose a
+// provider, choose a model, see the confirmation screen) are
 // deliberately repeated here rather than shared/imported, the same way
 // `generate-an-image.journey.ts` repeats its own path to Settings
 // instead of reusing another journey's steps. Same seeded agent name,
@@ -80,43 +80,43 @@ const steps: JourneyStep[] = [
     },
   },
   {
-    name: 'choose-provider',
-    title: `Choose a provider.`,
-    caption: `Pick which connected provider this agent runs on. You can’t change it later, so choose the one you want this agent to live on.`,
-    action: async (tauriPage) => {
-      await tauriPage.getByText('+ New agent', { exact: true }).click();
-      await tauriPage.waitForSelector('[data-runtime="ollama"]', 10000);
-    },
-    check: async (tauriPage) => {
-      expect(await tauriPage.isVisible('[data-runtime="ollama"]')).toBe(true);
-    },
-  },
-  {
-    name: 'choose-model',
-    title: `Choose a model.`,
-    caption: `Search for a model, then click it in the list. You can change the model later in the agent’s settings.`,
-    action: async (tauriPage) => {
-      await tauriPage.click('[data-runtime="ollama"]');
-      await tauriPage.waitForSelector('[data-testid="agent-create-model-search-input"]', 10000);
-      await tauriPage.focus('[data-testid="agent-create-model-search-input"]');
-      await tauriPage.waitForSelector('[data-testid="model-option-llama3.2"]', 10000);
-    },
-    check: async (tauriPage) => {
-      expect(await tauriPage.isVisible('[data-testid="model-option-llama3.2"]')).toBe(true);
-    },
-  },
-  {
     name: 'name-your-agent',
     title: `Name your agent.`,
-    caption: `Type a name, such as “Research Agent,” then create it. You can rename it any time.`,
+    caption: `Type a name, such as “Research Agent.” You can rename it any time.`,
     action: async (tauriPage) => {
-      await tauriPage.dispatchEvent('[data-testid="model-option-llama3.2"]', 'mousedown');
+      await tauriPage.getByText('+ New agent', { exact: true }).click();
       await tauriPage.waitForSelector('[data-testid="agent-create-name-input"]', 10000);
       await tauriPage.fill('[data-testid="agent-create-name-input"]', 'Research Agent');
     },
     check: async (tauriPage) => {
       await tauriPage.waitForSelector('[data-testid="agent-create-cta"]', 10000);
       expect(await tauriPage.inputValue('[data-testid="agent-create-name-input"]')).toBe('Research Agent');
+    },
+  },
+  {
+    name: 'choose-provider',
+    title: `Choose a provider.`,
+    caption: `Pick which connected provider this agent runs on. You can’t change it later, so choose the one you want this agent to live on.`,
+    action: async (tauriPage) => {
+      await tauriPage.focus('[data-testid="agent-create-provider-input"]');
+      await tauriPage.waitForSelector('[data-testid="provider-option-ollama"]', 10000);
+    },
+    check: async (tauriPage) => {
+      expect(await tauriPage.isVisible('[data-testid="provider-option-ollama"]')).toBe(true);
+    },
+  },
+  {
+    name: 'choose-model',
+    title: `Choose a model.`,
+    caption: `Search for a model and click it in the list, then click “Create Research Agent.” You can change the model later in the agent’s settings.`,
+    action: async (tauriPage) => {
+      await tauriPage.dispatchEvent('[data-testid="provider-option-ollama"]', 'mousedown');
+      await tauriPage.focus('[data-testid="agent-create-model-search-input"]');
+      await tauriPage.waitForSelector('[data-testid="model-option-llama3.2"]', 10000);
+      await tauriPage.dispatchEvent('[data-testid="model-option-llama3.2"]', 'mousedown');
+    },
+    check: async (tauriPage) => {
+      expect(await tauriPage.inputValue('[data-testid="agent-create-model-search-input"]')).toContain('llama3.2');
     },
   },
   {

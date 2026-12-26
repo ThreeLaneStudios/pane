@@ -257,7 +257,7 @@ Every `is_main` change on this path remains a single demote-then-promote transac
 The full selection contract is specified in §24.7A, §24.7C, and ADR-0059.
 
 ### 24.6 Settings → Agents UI
-> **Status:** BUILT v0.68.64 — #2030 PR B (two-group view, create overlay, picker modal, set-main); OC-gate BUILT — #2392 (disabled button + note + OC empty-state)  
+> **Status:** BUILT v0.68.64 — #2030 PR B (two-group view, create overlay, set-main). The picker modal (#1288) and the #2392 OpenClaw gate (#2522) are retired.  
 > **spec-covered-by:** #2030, #2395
 
 **Data loading discipline.** Settings tab data loaders (agents, templates, logs) use a `loaded` flag guard — not array-length checks — to prevent reactive loops when the backend returns empty results. The `$effect` fires once on initial tab open; subsequent visits short-circuit on the flag. Mutations (create, delete, rename) call the load function directly rather than resetting the flag. **Cross-component refresh:** `ProviderConnectionsPanel` fires an `onAgentsChanged` callback after `handleConnectionSaved` completes (OC import, provider add/disconnect) so Settings can reset `agentsLoaded`, triggering the `$effect` re-fetch — the panel has no direct access to Settings' agent state. `onChange` (the callback passed to every `ProviderConnectionCard`, covering card-level mutations including disconnect) triggers the same refresh via `handleCardChange`, not just `handleConnectionSaved`. (D24 #2649, PR #2263, #2261; D25 #2649.)
@@ -268,16 +268,9 @@ The full selection contract is specified in §24.7A, §24.7C, and ADR-0059.
 
 No status indicators. The static "Active" green dot was removed (v0.67.100, PR #1953) because it showed every agent as active regardless of real state; real live-status display deferred to post-launch.
 
-**Creating agents.** Local agent creation ships in v1 (#2030, §24.10.1) - the earlier "import only, AI-assisted creation is future" scope is superseded. Agents are created either from this list or by the forced create flow on a provider switch to an API provider with no local agents (§24.5.5).
+**Creating agents.** Local agent creation ships in v1 (#2030, §24.10.1) - the earlier "import only, AI-assisted creation is future" scope is superseded. Agents are created from this list with "+ New agent", the only entry point.
 
-**The "+ New agent" control is gated by the active provider (#2392).**
-
-- **Active provider is an API provider** (OpenRouter / Anthropic / Ollama / Venice): the control opens the local create flow directly at the name step - one step, name-first (§24.10.1). Unchanged. *(Verified for Venice at #2795: `AgentCreateOverlay`'s runtime-picker loader admits any `connected && runtime_type !== 'openclaw'` row from `listRuntimeConnections()` — the filter is runtime-agnostic, not a named enum, so a connected Venice runtime reaches Step R exactly like the other three with no code change required.)*
-- **Active provider is OpenClaw:** the control is **disabled - visible, not hidden** - and does not open the create flow. A short note accompanies it. The exact copy is Design's; the note must convey two facts: (1) OpenClaw agents are created in OpenClaw and imported automatically (§24.5.5), and (2) to create a Pane-local agent, the customer switches to an API provider in the AI tab.
-
-**Why disabled rather than name-first-then-disabled-agent.** A locally-created agent has `oc_agent_id IS NULL` and is unusable while OpenClaw is active (§24.7C); OpenClaw agents are gateway-minted, not Pane-authored (#956). Opening the create flow on OpenClaw would therefore produce an agent that is disabled the moment it lands - a dead-end. Disabling the control instead, with the note, redirects both intents: a new OpenClaw agent is made in OpenClaw and imported; a new local agent requires switching provider first. The disabled control mirrors §24.7C's disabled-not-hidden grammar for agents outside the active class.
-
-**Boundary.** This gate keys only off the active provider. It does not touch the forced create flow reached via a provider switch (§24.5.5 / §24.10.1), which is unchanged - including the pending-credentials skip that suppresses a second key prompt on that path (#2268). No local agent is created while OpenClaw is the committed active provider outside a provider-switch flow - the forced-create and picker-"create new" paths both require an in-progress switch and apply the D3 / §24.5.5 contract, not this gate.
+**The "+ New agent" control is always available (#2522).** It opens the create screen (§24.10.1) whatever runtimes are connected. The OpenClaw gate that disabled it (#2392) is retired: there is no single active provider. OpenClaw is never offered as a provider for a new local agent, because OpenClaw agents are created in OpenClaw and imported automatically (§24.5.5). If OpenClaw is the only connected runtime, the create screen says "Connect a provider in Settings, AI" and offers no Create button.
 
 **No deletion or archiving in v1.** The agent list only grows. System files persist on disk. This follows §24.5.4's existing posture: Pane does not delete files that were once the customer's (ADR-0007). Agents removed OC-side are deactivated (`is_active = 0`), not removed.
 
@@ -444,9 +437,26 @@ ALTER TABLE chat_messages_local ADD COLUMN agent_id TEXT REFERENCES ai_agents(id
 > **Status:** BUILT v0.68.64 — #2030 PR B (`create_local_agent` command, `AgentCreateOverlay.svelte`); seeding paths BUILT (Bug 7 fix, fix/2030-seeding-paths-and-cleanup)  
 > **spec-covered-by:** #2030, #2264
 
-Local agents are created from Settings → Agents (§24.6). (The Settings → Agents "+ New agent" control is disabled while OpenClaw is the active provider - §24.6, #2392. Voluntary creation runs only under an API provider.) The flow carries the atomicity guarantee above. The forced create flow on a provider switch (§24.5.5) and its picker retired with ADR-0063, and their code was removed (#1288).
+Local agents are created from Settings → Agents (§24.6). The flow carries the atomicity guarantee above. The forced create flow on a provider switch (§24.5.5) and its picker retired with ADR-0063, and their code was removed (#1288).
 
-**Shape — onboarding parity (enumerated).** The customer names the agent, then chooses one of the three seeding paths: **upload documents**, **answer questions**, or **just start chatting**. "Parity" is the enumerated behavior of §24.10.1a–e, shared with onboarding via one component (§24.10.1d) — not merely the same three buttons. This subsection is the canonical contract for both flows; onboarding references it.
+**The create screen (#1288).** One screen, headed "New agent", with three fields in this order, then "Never mind" and "Create {name}":
+
+1. **Name.** A slug preview sits below. A name already in use disables Create and says so.
+2. **Provider.** A dropdown of the connected runtimes, never OpenClaw. It shows no key, masked key, or endpoint. Below it: "This can't be changed later."
+3. **Model.** A searchable dropdown of the chosen provider's models, from one `fetch_available_models` call. If the list cannot load, or is empty for that provider, the screen shows the error and "Try again". There is no skipping the model.
+
+Create is enabled only when Name, Provider, and Model are all set. Create is the name-commit; the seeding chooser follows.
+
+**Starting values** come from the default agent (the `is_default` entry in `ai_list_runtime_connections`):
+
+| Case | Provider starts on | Model starts on |
+|---|---|---|
+| Default agent on a connected provider | that provider | its model, if the fetched list has it, else empty |
+| No default agent, or it is on OpenClaw or a disconnected provider | the only connected provider if there is exactly one, else empty | empty |
+
+Changing the provider clears the model, or restores the default agent's model if the new provider is the default agent's. With no connected runtime other than OpenClaw there is no form and no Create (§24.6).
+
+**Shape — onboarding parity (enumerated).** The customer creates the agent on the screen above, then chooses one of the three seeding paths: **upload documents**, **answer questions**, or **just start chatting**. "Parity" is the enumerated behavior of §24.10.1a–e, shared with onboarding via one component (§24.10.1d) — not merely the same three buttons. This subsection is the canonical contract for both flows; onboarding references it.
 
 **§24.10.1a — Required file set (ADR-0060 D1).** At creation a local agent has exactly three system files: **IDENTITY.md, SOUL.md, MEMORY.md**, all required, all written at creation. IDENTITY.md carries the name (ADR-0039). USER.md, TOOLS.md, AGENTS.md, HEARTBEAT.md, RULES.md, INVARIANTS.md are OC-only (§6.6.4 whitelist) — never generated locally, absent-and-correct for a local agent. The read block includes USER/TOOLS/AGENTS if present (§27.3); HEARTBEAT/RULES/INVARIANTS are synced but outside the read set. Flat file canonical, DB note derived (ADR-0060 D2). An agent whose *seeding* is thin is still valid — the three files exist; content deepens with use.
 
