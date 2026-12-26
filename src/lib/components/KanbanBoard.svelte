@@ -1155,7 +1155,6 @@
 
   .kanban-columns {
     --column-gap: 24px;
-    --column-min: 280px;
     --strip-width: 44px;
     display: flex;
     gap: var(--column-gap);
@@ -1166,11 +1165,11 @@
     min-height: 0;
   }
 
-  /* #1277: as wide as with all five on the board (100% is the row's content box), whatever is hidden. */
+  /* #1277: as wide as with all five on the board (100% is the row's content box), whatever is hidden; min-width is the floor. */
   .kanban-column {
     flex: 0 0 auto;
-    width: max(var(--column-min), calc((100% - var(--gap-count) * var(--column-gap) - var(--strip-count) * var(--strip-width)) / var(--open-count)));
-    min-width: var(--column-min);
+    width: calc((100% - var(--gap-count) * var(--column-gap) - var(--strip-count) * var(--strip-width)) / var(--open-count));
+    min-width: 280px;
     display: flex;
     flex-direction: column;
     background: rgba(255,255,255,0.02);
