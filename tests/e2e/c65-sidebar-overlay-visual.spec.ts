@@ -8631,23 +8631,6 @@ const darkBoxes1242 = (page: Pg) => page.evaluate(() => {
     .map((el) => (el.getAttribute('class') ?? el.tagName).replace(/\s*svelte-\w+/g, ''));
 });
 
-/** A card of All Tasks, with the note its side editor reads. */
-async function openSideEditor1242(page: Pg) {
-  await page.evaluate(() => {
-    const w = window as any;
-    const inner = w.__TAURI_INTERNALS__.invoke;
-    const stamp = new Date().toISOString();
-    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
-      if (cmd === 'get_note' && String(args?.noteId).startsWith('task_')) {
-        return { meta: { id: args.noteId, slug: args.noteId, title: 'Seeded task 0', project_id: 'proj_1', folder_id: null, note_type: null, status: 'todo', tags: [], created_at: stamp, updated_at: stamp }, content: 'Body text' };
-      }
-      return inner(cmd, args);
-    };
-  });
-  await page.locator('.kanban-container .pane-card').first().click();
-  await expect(page.locator('.editor-panel [data-testid="note-editor"]')).toBeVisible();
-}
-
 const JOB_ROWS_1242 = JOB_ROWS_927.map((row, i) => (i === 0 ? { ...row, needs_ok: false, status: 'pending', last_error: 'no', failure: 'failed' } : row));
 
 /** The Jobs page on the Desk, with a failed, a running, and a paused job. */
@@ -8678,10 +8661,6 @@ for (const side of SIDES) {
       }
       found[key] = await darkBoxes1242(page);
     }
-    await goToDeskPage(page, 'allTasks');
-    await deskPageUp(page, 'allTasks');
-    await openSideEditor1242(page);
-    found.sideEditor = await darkBoxes1242(page);
     await openJobs1242(page, JOB_ROWS_1242);
     found.jobs = await darkBoxes1242(page);
     for (const [key, boxes] of Object.entries(found)) expect.soft(boxes, key).toEqual([]);
@@ -9013,3 +8992,104 @@ test.describe('#1277 an open column is always one width, and the group sits cent
     expect(end.cols[1].right, 'the last column is fully reachable').toBeLessThanOrEqual(end.right - end.pad + 1);
   });
 });
+
+/** #1282 (part of #799): a card on All Tasks opens the note on the whole Desk. Real engine, each chat side. */
+
+/** #1282: All Tasks with enough Personal Journal and Website tasks to scroll. 'Garden plan' is note_j, the note
+ *  `startPlaces1215` can open. */
+async function startAllTasks1282(page: Pg, side: Side925) {
+  await startPlaces1215(page, side);
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    const stamp = '2026-12-01T10:00:00Z';
+    const task = (id: string, title: string, project_id: string, status: string, priority: string) => ({
+      id, title, project_id, folder_id: null, status, priority, created_at: stamp, updated_at: stamp, tags: [], sort_order: 0,
+    });
+    const names = ['Pick a hero image', 'Write the pricing copy', 'Order seed trays', 'Fix the footer links', 'Sharpen the shears', 'Review the sitemap'];
+    const todo = Array.from({ length: 18 }, (_, i) => (i === 6
+      ? task('note_j', 'Garden plan', 'proj_2', 'todo', 'high')
+      : task(`task_${i}`, `${names[i % names.length]} ${i + 1}`, i % 2 ? 'proj_2' : 'proj_1', 'todo', 'high')));
+    const tasks = [
+      ...todo,
+      task('task_m', 'Tidy the image folder', 'proj_1', 'todo', 'medium'),
+      task('task_p', 'Draft the launch email', 'proj_1', 'in_progress', 'high'),
+      task('task_r', 'Read last month back', 'proj_2', 'review', 'medium'),
+    ];
+    // An active agent, so the chat's session can be written in.
+    const agent = { id: 'agent-0', name: 'Agent 1', slug: 'agent-0', role: 'main', is_default: true, is_active: true, runtime_type: 'mock', runtime_ref: null, workspace_path: '', config_json: '{}', source: 'local', created_at: '', updated_at: '' };
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_tasks') return tasks;
+      // The open note says what its card says.
+      if (cmd === 'get_note' && args?.noteId === 'note_j') {
+        const note = await inner(cmd, args);
+        return { ...note, meta: { ...note.meta, priority: 'high' } };
+      }
+      if (cmd === 'get_note_task_fields') return { task_status: 'todo', task_priority: 'high' };
+      if (cmd === 'get_agents') return [agent];
+      if (cmd === 'ai_list_runtime_connections') return [{ runtime_type: 'mock', connected: true, masked_credential: null, endpoint: null, error: null, agents: [] }];
+      return inner(cmd, args);
+    };
+  });
+}
+async function openAllTasks1282(page: Pg) {
+  await page.hover('.sidebar');
+  await page.locator('.sidebar [title="All Tasks"]').click();
+  await page.mouse.move(720, 880);
+  await expect(page.locator('.all-tasks-view .pane-card').first()).toBeVisible();
+  await settleDeskMotion(page);
+}
+
+const gardenCard1282 = (page: Pg) => page.locator('.all-tasks-view .pane-card', { hasText: 'Garden plan' });
+const todo1282 = (page: Pg) => page.locator('.all-tasks-view .kanban-column[data-status="todo"] .column-content');
+
+/** The note, the frame's body it should fill, and what is left of a side editor, read in one frame. */
+const filled1282 = async (page: Pg) => {
+  await expect(page.locator('[data-testid="desk-note"]')).toBeVisible();
+  await settleDeskMotion(page);
+  return page.evaluate(() => {
+    const width = (sel: string) => document.querySelector(sel)!.getBoundingClientRect().width;
+    return {
+      note: width('[data-testid="desk-note"]'), body: width('[data-testid="desk-frame-body"]'),
+      side: document.querySelectorAll('.editor-panel, .all-tasks-view').length,
+    };
+  });
+};
+
+for (const side of SIDES) {
+  test(`#1282 a card on All Tasks fills the Desk, and Back brings All Tasks back as it was left (chat ${side})`, async ({ page }) => {
+    await startAllTasks1282(page, side);
+    await clickInMenu1215(page, 'Website Redesign');
+    await expect.poll(async () => (await parts1215(page)).said).toEqual(['Said in Website']);
+    await openAllTasks1282(page);
+    await page.locator('.all-tasks-view .filter-select').selectOption('high');
+    await expect(page.locator('.all-tasks-view .task-count')).toHaveText('19 tasks');
+    const scrolled = await todo1282(page).evaluate((el) => { el.scrollTop = 500; return el.scrollTop; });
+    expect(scrolled, 'the column scrolls').toBe(500);
+    await gardenCard1282(page).click();
+
+    const filled = await filled1282(page);
+    expect(Math.abs(filled.note - filled.body), JSON.stringify(filled)).toBeLessThanOrEqual(1);
+    expect(filled.side, 'nothing of All Tasks is left beside it').toBe(0);
+    const band = await backBand1222(page);
+    expect(band.problems, JSON.stringify(band)).toEqual([]);
+    console.log(`#1282 the note's band, chat ${side}: room ${band.room}, spare ${band.spare}`);
+    expect(band.back, JSON.stringify(band)).toMatchObject({ label: 'Back to All Tasks', words: 'All Tasks', wordsCut: false });
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'Personal Journal', board: false });
+
+    await page.locator('[data-testid="desk-band-back"]').click();
+    await expect(page.locator('[data-testid="desk-band-title"]')).toHaveText('All Tasks');
+    await expect(page.locator('.all-tasks-view .filter-select')).toHaveValue('high');
+    await expect.poll(async () => Math.abs((await todo1282(page).evaluate((el) => el.scrollTop)) - scrolled)).toBeLessThanOrEqual(1);
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Personal Journal', session: 'Evening notes', said: ['Said in Journal'], desk: 'All Tasks', board: false });
+  });
+
+  test(`#1282 from Home a card fills the Desk and the chat stays on Home (chat ${side})`, async ({ page }) => {
+    await startAllTasks1282(page, side);
+    await openAllTasks1282(page);
+    await gardenCard1282(page).click();
+    const filled = await filled1282(page);
+    expect(Math.abs(filled.note - filled.body), JSON.stringify(filled)).toBeLessThanOrEqual(1);
+    await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
+  });
+}

@@ -86,6 +86,7 @@ const scrolls = new WeakMap<Element, Record<string, number>>();
 beforeAll(() => {
   forwardWindowEvents();
   (globalThis.window as any).DOMParser ??= DOMParser;
+  (globalThis.window as any).setTimeout ??= globalThis.setTimeout.bind(globalThis);
   for (const name of ['scrollLeft', 'scrollTop']) {
     Object.defineProperty(Element.prototype, name, {
       configurable: true,

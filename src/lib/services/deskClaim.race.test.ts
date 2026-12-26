@@ -36,7 +36,7 @@ const board = (projectId: string) => navigateTo({ view: 'kanban', projectId });
 const meta = (id: string) => ({ id, slug: id, title: id, notebook: '', project_id: NOTES[id] }) as unknown as NoteMeta;
 /** A link's lookup, as `selectNote` starts it. */
 const open = (id: string) => selectNote(meta(id), { projectId: NOTES[id] });
-/** A wiki link, wired as `DeskNote.svelte` and `AllTasksView.svelte` wire it. */
+/** A wiki link, wired as `DeskNote.svelte` wires it. */
 const link = (title: string) => navigateWikiLink(title, {
   searchFn: (q) => api.searchNotes(q),
   selectNoteFn: (note, contextOverride) => selectNote(note, contextOverride),

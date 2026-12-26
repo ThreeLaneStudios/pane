@@ -12,6 +12,7 @@
  */
 import { derived, get, writable, type Readable } from 'svelte/store';
 import { canvasState, type CanvasState, type CanvasViewType } from '$lib/stores/canvas';
+import { handOverAllTasksReturn } from '$lib/stores/allTasksReturn';
 import { activeChatThreadId, activeNote, activeSessionOrigin, jobSessionBackTarget, projects } from '$lib/stores/app';
 import { peekBoardReturn, returnToBoard } from '$lib/stores/boardReturn';
 import { showDeskNotice } from '$lib/stores/deskNotice';
@@ -229,6 +230,8 @@ function open(place: DeskStep): Promise<unknown> {
   if (view === 'kanban' && projectId && peekBoardReturn(projectId)?.folderId === (folderId ?? null) && returnToBoard(projectId, options)) {
     return Promise.resolve();
   }
+  // #1282: All Tasks comes back as it was left.
+  if (view === 'all_tasks') handOverAllTasksReturn();
   const to: NavigateDestination = { view, projectId, noteId, folderId, date, searchQuery };
   return navigateTo(to, options);
 }

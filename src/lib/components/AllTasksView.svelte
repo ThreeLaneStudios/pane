@@ -1,24 +1,21 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import type { NoteMeta, Project, TaskStatus, TaskPriority } from '$lib/types';
   import * as api from '$lib/api';
   import * as noteService from '$lib/services/noteService';
   import { claimDesk } from '$lib/services/deskClaim';
-  import { activeNote } from '$lib/stores/app';
+  import { navigateTo } from '$lib/services/navigation';
+  import { canvasState } from '$lib/stores/canvas';
+  import { showDeskNotice } from '$lib/stores/deskNotice';
+  import { whenEditorSaved } from '$lib/stores/editorSave';
+  import {
+    clearAllTasksReturn,
+    rememberAllTasksReturn,
+    takeAllTasksReturn,
+    type AllTasksLeft,
+  } from '$lib/stores/allTasksReturn';
   import { get } from 'svelte/store';
-  import Editor from './Editor.svelte';
-  import StatusBar from './StatusBar.svelte';
-  import { navigateWikiLink } from '$lib/utils/wikiLinkNavigation';
-  // probe: instrument all $activeNote write sites — investigating #2214 delete-close latch
-  const DEBUG = typeof localStorage !== 'undefined' && localStorage.getItem('pane-debug') === '1';
-  function logAnSet(caller: string, newVal: unknown): void {
-    if (!DEBUG) return;
-    const oldId = get(activeNote)?.meta?.id ?? 'null';
-    const newId = (newVal as any)?.meta?.id ?? 'null';
-    console.log(`[PANE-DEBUG] $activeNote SET in ${caller} | old="${oldId}" new="${newId}"`);
-    console.log('[PANE-DEBUG] stack:', new Error().stack?.split('\n').slice(1, 5).join('\n'));
-  }
   import Card from './Card.svelte';
   import { normalizeNoteMeta } from '$lib/utils/cardNormalizers';
   import { getStageColor } from '$lib/utils/stageColors';
@@ -60,58 +57,7 @@
   let loading = $state(false);
   let selectedProject = $state('all');
   let selectedPriority = $state('all');
-  let showEditor = $state(false);
-  let allTasksEditorWidth = $state(parseInt(localStorage.getItem('pane-alltasks-editor-width') || '560'));
-  // #2339 PR9 ruling 2: sheet overlay width persists under its OWN localStorage
-  // key, separate from the note-width key above, defaulting to 1000px
-  // (README ruling 4). Notes' key/semantics are untouched.
-  let allTasksSheetWidth = $state(parseInt(localStorage.getItem('pane-alltasks-editor-width-sheet') || '1000'));
-  let splitViewRef: HTMLElement | undefined = $state();
-
-  // #2331 parity (audit §4.1): guards the relocated close-handler against a synthetic click
-  // landing outside .editor-panel after a resize-drag ends with the pointer off the panel.
-  // Set BEFORE attaching mousemove/mouseup, cleared via a deferred setTimeout(...,0) in
-  // mouseup so a synthetic click firing after mouseup (but within the same dispatch
-  // sequence) is still caught. Mirrors KanbanBoard.svelte:73-101.
-  let isEditorResizing = $state(false);
-
-  function startEditorResize(e: MouseEvent) {
-    e.preventDefault();
-    // #2339 PR9 ruling 2: resize a separate width state/localStorage key when
-    // the panel is showing a sheet note vs. a doc note.
-    const isSheetResize = $activeNote?.meta?.note_type === 'sheet';
-    // #2331: set BEFORE attaching mousemove/mouseup listeners — ordering matters.
-    isEditorResizing = true;
-    const startX = e.clientX;
-    const startWidth = isSheetResize ? allTasksSheetWidth : allTasksEditorWidth;
-    function onMouseMove(ev: MouseEvent) {
-      const delta = startX - ev.clientX;
-      // #4.1: dynamic max-width from the live split-view ref, replacing the hardcoded 800.
-      const maxWidth = splitViewRef ? splitViewRef.clientWidth : 1200;
-      const newWidth = Math.max(350, Math.min(maxWidth, startWidth + delta));
-      if (isSheetResize) allTasksSheetWidth = newWidth;
-      else allTasksEditorWidth = newWidth;
-    }
-    function onMouseUp() {
-      if (isSheetResize) {
-        localStorage.setItem('pane-alltasks-editor-width-sheet', String(allTasksSheetWidth));
-      } else {
-        localStorage.setItem('pane-alltasks-editor-width', String(allTasksEditorWidth));
-      }
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      // #2331: deferred clear — a synthetic click (if one fires) arrives after this handler
-      // returns but within the same dispatch sequence; setTimeout(...,0) defers past that.
-      setTimeout(() => { isEditorResizing = false; }, 0);
-    }
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-  }
-  let selectedNote: NoteMeta | null = $state(null);
+  let columnsRef: HTMLElement | undefined = $state();
   let draggedNote: NoteMeta | null = $state(null);
   let dragOverColumn: TaskStatus | null = $state(null);
 
@@ -198,7 +144,14 @@
   }
 
   onMount(() => {
-    loadData();
+    // #1282: no note is open on this page, so the chat is never told one is.
+    noteService.clearStaleActiveNoteOnMount();
+    const left = takeAllTasksReturn();
+    if (left) {
+      selectedPriority = left.priority;
+      collapsedColumns = new Set(left.collapsed);
+    }
+    void loadData().then(() => left && restoreScroll(left));
     // #2972 stage 3 (item 4): one shared helper hearing BOTH channels —
     // backend `listen()` (Tauri IPC is invisible to window.addEventListener,
     // #2215) AND the app `CustomEvent` — replacing Stage 2's backend-only
@@ -291,44 +244,51 @@
       });
   }
 
-  // #1250: a reply's Desk change ends no claim, so a card still loading checks the page is here.
+  // #1250: a reply's Desk change ends no claim, so a card still waiting checks the page is here.
   let pageGone = false;
   onDestroy(() => { pageGone = true; });
 
-  async function handleCardClick(note: NoteMeta) {
-    const isNewest = claimDesk(); // #1237
-    selectedNote = note;
-    showEditor = true;
-    // Load note content WITHOUT triggering canvas navigation
-    // (noteService.selectNote changes canvasState to note_editor, which navigates away from All Tasks)
-    try {
-      const noteContent = await api.readNote(note.notebook || '', note.slug || note.id);
-      // Enrich task metadata from DB (mirrors what noteService.selectNote does without the nav side-effect)
-      try {
-        const taskFields = await api.getNoteTaskFields(note.id);
-        if (noteContent.meta && taskFields) {
-          noteContent.meta = { ...noteContent.meta, ...taskFields };
-        }
-      } catch (e2) {
-        console.warn('[AllTasksView] getNoteTaskFields failed, using stale meta:', e2);
-      }
-      if (!isNewest() || pageGone) return;
-      logAnSet('AllTasksView.handleNoteOpen', noteContent);
-      $activeNote = noteContent;
-    } catch (e) {
-      console.error('[AllTasksView] Failed to load note:', e);
+  /** #1282: what Back brings the page back to, read from the live page. */
+  function readLeft(): AllTasksLeft {
+    const columns: Record<string, number> = {};
+    for (const column of columnsRef?.querySelectorAll<HTMLElement>('.kanban-column[data-status]') ?? []) {
+      const content = column.querySelector<HTMLElement>('.column-content');
+      if (content && column.dataset.status) columns[column.dataset.status] = content.scrollTop;
+    }
+    return { priority: selectedPriority, collapsed: [...collapsedColumns], left: columnsRef?.scrollLeft ?? 0, columns };
+  }
+
+  /** The cards have loaded: the scroll is put back once Svelte has drawn them. */
+  async function restoreScroll({ left, columns }: AllTasksLeft) {
+    await tick();
+    if (pageGone || !columnsRef) return;
+    columnsRef.scrollLeft = left;
+    for (const column of columnsRef.querySelectorAll<HTMLElement>('.kanban-column[data-status]')) {
+      const top = columns[column.dataset.status ?? ''];
+      const content = column.querySelector<HTMLElement>('.column-content');
+      if (top !== undefined && content) content.scrollTop = top;
     }
   }
 
-  // handleCloseEditor's body stays UNTOUCHED (audit §5.1 blast radius — must keep writing
-  // only $activeNote = null so CanvasRenderer's #2385 reload-guard reasoning still holds).
-  function handleCloseEditor() {
-    claimDesk(); // #1237: a card or link still loading must not reopen it
-    showEditor = false;
-    selectedNote = null;
-    logAnSet('AllTasksView.handleCloseEditor', null);
-    activeNote.set(null);
-    setTimeout(() => loadData(true), 300);
+  // #1282: a card opens its note or sheet on the whole Desk, as a board card does.
+  async function handleCardClick(note: NoteMeta) {
+    const isNewest = claimDesk(); // #1237
+    console.log('[AllTasksView] Open on the Desk:', note.id);
+    // A note just left has finished saving first.
+    await whenEditorSaved();
+    if (!isNewest() || pageGone) return;
+    rememberAllTasksReturn(readLeft());
+    try {
+      await navigateTo({ view: 'note_editor', projectId: note.project_id, noteId: note.id });
+    } catch (e) {
+      console.error('[AllTasksView] Failed to open the card on the Desk:', note.id, e);
+      clearAllTasksReturn();
+      // If the Desk is already on this note, the note view shows it or its own failed state.
+      const now = get(canvasState);
+      if (now.view !== 'note_editor' || now.context.noteId !== note.id) {
+        showDeskNotice('This task could not be opened.', now.view);
+      }
+    }
   }
 
   function handleDragStart(note: NoteMeta) { draggedNote = note; }
@@ -489,21 +449,6 @@
   function getProjectName(notebook: string): string { return (notebook || '').split('/')[0]; }
 
   function clearFilters() { selectedPriority = 'all'; }
-
-  // Donor pattern (KanbanBoard.svelte:538-556) — wiki-link click navigation from the All
-  // Tasks editor panel. #3044 ruling: navigation-only, open an existing note; a missing
-  // note stays inert (no create, no confirm).
-  async function handleAllTasksWikiLinkNavigation(title: string) {
-    try {
-      await navigateWikiLink(title, {
-        searchFn: (q) => api.searchNotes(q),
-        selectNoteFn: (note, contextOverride) => noteService.selectNote(note, contextOverride),
-        getNoteRawFn: async (id) => { const raw: any = await api.getNoteRaw(id); return raw?.meta ?? null; },
-      });
-    } catch (e) {
-      console.error('[handleAllTasksWikiLinkNavigation] Failed to navigate from wiki link:', e);
-    }
-  }
 </script>
 
 <div class="all-tasks-view">
@@ -525,19 +470,8 @@
     </div>
   </div>
 
-  <div class="tasks-body" bind:this={splitViewRef}>
-    <!-- Close-handler relocation (#2329 class fix, audit §3): moved OFF .all-tasks-view (the
-         view root, a shared ancestor of both the card columns AND the editor mount) onto this
-         wrapper around .kanban-columns only — sibling of .editor-panel, mirroring Kanban's
-         .kanban-left-panel (KanbanBoard.svelte:597). .editor-panel is now structurally outside
-         this handler's bubble path, so a checklist click inside an open task can never reach it. -->
-    <div class="kanban-container" onclick={(e) => {
-      // #2331 guard is consumed FIRST, before the closest() denylist (audit §4.1 piece 4).
-      if (isEditorResizing) return;
-      if (showEditor && !(e.target as HTMLElement).closest('.editor-panel') && !(e.target as HTMLElement).closest('.pane-card')) {
-        handleCloseEditor();
-      }
-    }}>
+  <div class="tasks-body">
+    <div class="kanban-container" bind:this={columnsRef}>
       {#if loading}
         <div class="loading-state">Loading tasks...</div>
       {:else}
@@ -545,6 +479,7 @@
           {#each taskColumns as column}
             <div
               class="kanban-column"
+              data-status={column.status}
               class:collapsed={collapsedColumns.has(column.status)}
               class:drag-target={dragOverColumn === column.status}
               role="region"
@@ -587,40 +522,6 @@
       {/if}
     </div>
 
-    {#if showEditor && $activeNote}
-      {@const isActiveSheet = $activeNote.meta?.note_type === 'sheet'}
-      <div class="editor-panel" style:width="{isActiveSheet ? allTasksSheetWidth : allTasksEditorWidth}px">
-        <div class="editor-resize"
-          onmousedown={startEditorResize}
-          role="separator"
-          aria-orientation="vertical"
-          tabindex="-1"
-        ></div>
-        {#key $activeNote.meta?.id}
-          {@const noteMeta = {
-            ...$activeNote.meta,
-            task_status: $activeNote.meta?.task_status || 'todo',
-            task_priority: $activeNote.meta?.task_priority || undefined,
-            task_due_date: $activeNote.meta?.task_due_date || undefined,
-            task_assignee: $activeNote.meta?.task_assignee || undefined,
-          }}
-          <Editor
-            slug={$activeNote.meta?.slug || $activeNote.meta?.id?.split('/').pop() || ''}
-            currentProject={$activeNote.meta?.notebook || ''}
-            content={$activeNote.content || ''}
-            title={$activeNote.meta?.title || ''}
-            jsonContent={$activeNote.jsonContent}
-            noteId={$activeNote.meta?.id || ''}
-            noteMeta={noteMeta}
-            onUpdate={() => {}}
-            onTitleUpdate={(newTitle) => { allTaskNotes = allTaskNotes.map(n => n.id === $activeNote?.meta?.id ? { ...n, title: newTitle } : n); }}
-            onNavigate={handleAllTasksWikiLinkNavigation}
-            onMoved={() => handleCloseEditor()}
-          />
-          <StatusBar note={noteMeta} />
-        {/key}
-      </div>
-    {/if}
   </div>
 
   {#if contextMenuState}
@@ -710,8 +611,6 @@
   }
   .clear-btn:hover { color: #e0e0e0; border-color: rgba(255,255,255,0.1); }
 
-  /* Split-view structure (audit §4.2), aligned to donor arrangement:
-     .tasks-body === .kanban-split-view, .kanban-container === .kanban-left-panel. */
   .tasks-body { flex: 1; display: flex; overflow: hidden; min-height: 0; }
   /* overflow-x:auto kept as narrow-viewport fallback (audit §4.2.2) even though columns now
      grow via flex:1 like the donor — 4 columns (no Cabinet) can still overflow a narrow pane. */
@@ -775,30 +674,6 @@
     border: 1px dashed rgba(255,255,255,0.06); border-radius: 4px;
   }
   .loading-state { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--fg-2); }
-
-  .editor-panel {
-    flex-shrink: 0;
-    display: flex; flex-direction: column; overflow: hidden;
-    border-left: 1px solid rgba(255,255,255,0.06);
-    position: relative; /* Anchor for drag handle */
-  }
-
-  /* Ensure chips and dropdowns render above editor content */
-  .editor-panel :global(.title-row) {
-    z-index: 20;
-    position: relative;
-    overflow: visible;
-    flex-shrink: 0;
-  }
-
-  .editor-panel :global(.metadata-pills-inline) {
-    z-index: 20;
-    position: relative;
-    overflow: visible;
-  }
-
-  /* position: fixed is owned by Editor.svelte (#2208 contract) — do not override here */
-  /* .editor-panel :global(.pill-dropdown) z-index is already 1000 in Editor.svelte */
 
   .context-overlay {
     position: fixed;
@@ -874,18 +749,4 @@
     letter-spacing: 0.5px;
   }
 
-  .editor-resize {
-    position: absolute;
-    top: 0;
-    left: -2px;
-    bottom: 0;
-    width: 4px;
-    cursor: col-resize;
-    background: transparent;
-    transition: background 0.15s ease;
-    z-index: 56;
-  }
-  .editor-resize:hover {
-    background: rgba(0, 228, 228, 0.3);
-  }
 </style>
