@@ -75,6 +75,8 @@
   let loadingModels = $state(false);
   let modelFetchError = $state('');
   let selectedModel = $state('');
+  // #1295: sent with Create; the backend decides who holds the default seat.
+  let makeDefault = $state(false);
 
   const modelOptions = $derived(allModels.filter((m) => m.provider === selectedRuntimeType));
   const modelError = $derived(
@@ -227,9 +229,11 @@
     collisionDebounceTimer = setTimeout(async () => {
       // An in-flight check never disables Create: a click would be silently lost,
       // and create_local_agent rejects a taken name itself.
+      const checked = agentName.trim();
       try {
-        const taken = await checkNameCollision(agentName.trim());
-        if (taken) nameError = 'collision';
+        const taken = await checkNameCollision(checked);
+        // A late answer for a name since changed says nothing about this one.
+        if (taken && agentName.trim() === checked) nameError = 'collision';
       } catch {
         // Swallow — create_local_agent will also check via UNIQUE constraint
       }
@@ -248,6 +252,7 @@
         model: selectedModel,
         description: undefined,
         runtime_type: selectedRuntimeType,
+        make_default: makeDefault,
       });
 
       createdAgent = agent;
@@ -659,6 +664,11 @@
           {/if}
         </div>
 
+        <label class="agent-default-choice">
+          <input type="checkbox" bind:checked={makeDefault} />
+          Make this my default agent
+        </label>
+
         {#if createError}
           <div class="agent-error">{createError}</div>
         {/if}
@@ -886,6 +896,23 @@
     margin-top: 8px;
     font-size: 12px;
     color: var(--fg-3);
+  }
+
+  .agent-default-choice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 20px;
+    font-size: 14px;
+    color: var(--fg-1);
+    cursor: pointer;
+  }
+
+  .agent-default-choice input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: var(--accent);
   }
 
   .agent-retry {

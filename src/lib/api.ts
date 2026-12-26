@@ -2629,8 +2629,9 @@ export async function getAgents(): Promise<Agent[]> {
 
 /**
  * Create a new locally-sourced agent (ADR-0059 D4).
- * Performs: filesystem write + single demote-then-promote transaction.
- * Returns the newly created Agent (is_default=1).
+ * Performs: filesystem write + a single transaction that inserts the agent and
+ * settles the default seat (#1295).
+ * Returns the newly created Agent. `is_default` is set only if it took the seat.
  */
 export async function createLocalAgent(request: CreateLocalAgentRequest): Promise<Agent> {
   return invoke<Agent>('create_local_agent', { request });
