@@ -970,7 +970,14 @@
     {:else if error}
       <div class="error">{error}</div>
     {:else}
-    <div class="kanban-columns" tabindex="-1" bind:this={kanbanColumnsEl} ondragstart={watchDragEnd}>
+    <!-- #1277: the count is of all five columns, whatever is shown or collapsed, so neither moves a width. -->
+    <div
+      class="kanban-columns"
+      tabindex="-1"
+      bind:this={kanbanColumnsEl}
+      ondragstart={watchDragEnd}
+      style:--column-count={KANBAN_COLUMN_STATUSES.length}
+    >
       {#each shownColumns as column (column.status)}
         <div
           class="kanban-column"
@@ -1145,8 +1152,10 @@
   }
 
   .kanban-columns {
+    --column-gap: 24px;
+    --strip-width: 44px;
     display: flex;
-    gap: 24px;
+    gap: var(--column-gap);
     padding: 24px;
     padding-inline: var(--board-pad-x);
     overflow-x: auto;
@@ -1154,8 +1163,10 @@
     min-height: 0;
   }
 
+  /* #1277: as wide as with all five on the board and open (100% is the row's content box); min-width is the floor. */
   .kanban-column {
-    flex: 1;
+    flex: 0 0 auto;
+    width: calc((100% - (var(--column-count) - 1) * var(--column-gap)) / var(--column-count));
     min-width: 280px;
     display: flex;
     flex-direction: column;
@@ -1165,9 +1176,19 @@
   }
 
   .kanban-column.collapsed {
-    flex: 0 0 44px;
-    min-width: 44px;
-    max-width: 44px;
+    width: var(--strip-width);
+    min-width: var(--strip-width);
+    max-width: var(--strip-width);
+  }
+
+  /* #1277: centred by auto margins, which are 0 when the row overflows, so it scrolls from the left.
+     Not justify-content: it would push the first column past the edge, out of reach. */
+  .kanban-column:first-child {
+    margin-inline-start: auto;
+  }
+
+  .kanban-column:last-child {
+    margin-inline-end: auto;
   }
 
   .kanban-column.collapsed .column-header {

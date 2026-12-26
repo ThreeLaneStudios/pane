@@ -7683,6 +7683,9 @@ for (const side of SIDES) {
     await openScrollBoard(page, 2560, 900);
     await setChatSide(page, side);
     await settleDeskMotion(page);
+    // #1277: the group is centred, so the first column is on this line only with all five open (or no room to spare).
+    await page.locator('.kanban-column.collapsed .column-header').click();
+    await expect(page.locator('.kanban-column.collapsed')).toHaveCount(0);
     const room = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--board-pad-x')));
     for (const width of PAGE_WIDTHS) {
       await setFrameWidth(page, width);
@@ -8876,5 +8879,137 @@ test.describe('#1262 the board columns control', () => {
     await page.locator('[data-testid="folder-tabs"] [data-fit-row]').getByRole('button', { name: 'Show all' }).click();
     await expect(columns).toHaveCount(5);
     await expect(page.locator('[data-testid="folder-tabs"] [data-fit-row] [title="Columns shown"]')).toHaveText('Columns');
+  });
+});
+
+/**
+ * #1277 (part of #799, spec home-views §42.4): an open column is always as wide as when all five are on the
+ * board and open, whatever is collapsed or hidden, and the shown columns and strips sit together, centred.
+ * Every number is a measured box or a value read from the page.
+ */
+async function boardBoxes1277(page: Pg) {
+  await frames2(page);
+  return page.locator('[data-testid="kanban-board"] .kanban-columns').evaluate((row) => {
+    const box = row.getBoundingClientRect();
+    const cs = getComputedStyle(row);
+    const cols = Array.from(row.querySelectorAll<HTMLElement>('.kanban-column')).map((c) => {
+      const r = c.getBoundingClientRect();
+      return { status: c.dataset.status!, collapsed: c.classList.contains('collapsed'), left: r.left, right: r.right, width: r.width };
+    });
+    return {
+      left: box.left, right: box.right,
+      pad: parseFloat(cs.paddingLeft), gap: parseFloat(cs.columnGap),
+      content: row.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
+      scrollWidth: row.scrollWidth, clientWidth: row.clientWidth, scrollLeft: row.scrollLeft, cols,
+    };
+  });
+}
+type Board1277 = Awaited<ReturnType<typeof boardBoxes1277>>;
+const col1277 = (b: Board1277, status: string) => b.cols.find((c) => c.status === status)!;
+
+function expectCentred1277(b: Board1277, step: string) {
+  const before = b.cols[0].left - b.left;
+  const after = b.right - b.cols[b.cols.length - 1].right;
+  expect(Math.abs(before - after), `${step}: the room is split either side (${before.toFixed(1)} and ${after.toFixed(1)})`).toBeLessThanOrEqual(1);
+}
+
+/** The all-five-open width, from the row's own numbers: a fifth of its content less the gaps, never under 280. */
+const fifth1277 = (b: Board1277) => Math.max(280, (b.content - 4 * b.gap) / 5);
+
+function expectOneWidth1277(b: Board1277, step: string) {
+  for (const c of b.cols) {
+    const want = c.collapsed ? 44 : fifth1277(b);
+    expect(Math.abs(c.width - want), `${step}: ${c.status} is ${c.width.toFixed(1)}, not ${want.toFixed(1)}`).toBeLessThanOrEqual(1);
+  }
+}
+
+const boardColumns1277 = (page: Pg) => page.locator('[data-testid="kanban-board"] .kanban-column');
+
+const collapsedKey1277 = (status: string) => `kanban:${BOARD_PROJECT_ID}:${status}:collapsed`;
+
+/**
+ * A board on a wide Desk (the frame at 1,600), or on the width given, with the given stored choice and
+ * collapsed columns (stored, so Done is closed only when it is named).
+ */
+async function openBoard1277(page: Pg, shown: string | null, frame = 1600, collapsed: string[] = []) {
+  const settings: Record<string, string> = shown ? { [`kanban:${BOARD_PROJECT_ID}:shown`]: shown } : {};
+  for (const status of ['cabinet', 'todo', 'in_progress', 'review', 'done']) settings[collapsedKey1277(status)] = String(collapsed.includes(status));
+  await openFolderBoard(page, 1900, ['Ads', 'Launch'], settings);
+  await setFrameWidth(page, frame);
+  await expect(boardColumns1277(page)).toHaveCount(shown ? shown.split(',').length : 5);
+  await expect(page.locator('[data-testid="kanban-board"] .kanban-column.collapsed')).toHaveCount(collapsed.filter((c) => !shown || shown.split(',').includes(c)).length);
+}
+
+/** One click on a column's checkmark in the "Columns" menu, which is closed again. */
+async function toggleColumn1277(page: Pg, name: string) {
+  const button = page.locator('[data-testid="folder-tabs"] [data-fit-row] [title="Columns shown"]');
+  await button.click();
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^${name}`) }).click();
+  await button.click();
+  await expect(page.getByRole('menu', { name: 'Columns' })).toHaveCount(0);
+}
+
+const showAll1277 = async (page: Pg) => {
+  await page.locator('[data-testid="folder-tabs"] [data-fit-row]').getByRole('button', { name: 'Show all' }).click();
+  await expect(boardColumns1277(page)).toHaveCount(5);
+};
+
+test.describe('#1277 an open column is always one width, and the group sits centred', () => {
+  for (const [name, collapsed] of [['none', []], ['Done', ['done']], ['Cabinet, Review, and Done', ['cabinet', 'review', 'done']]] as const) {
+    test(`#1277 with ${name} collapsed, 5 to 1 columns shown are all the all-five-open width, centred`, async ({ page }) => {
+      await openBoard1277(page, null, 1600, [...collapsed]);
+      let left = 5;
+      for (const hide of [null, 'Done', 'Cabinet', 'Review', 'In Progress']) {
+        if (hide) {
+          await toggleColumn1277(page, hide);
+          await expect(boardColumns1277(page)).toHaveCount(--left);
+        }
+        const b = await boardBoxes1277(page);
+        console.log(`#1277 collapsed ${name}, ${left} shown: ${b.cols.map((c) => c.width.toFixed(1)).join(', ')}; room ${(b.cols[0].left - b.left).toFixed(1)} and ${(b.right - b.cols[b.cols.length - 1].right).toFixed(1)}`);
+        expectOneWidth1277(b, `${left} shown`);
+        expectCentred1277(b, `${left} shown`);
+      }
+    });
+  }
+
+  test('#1277 collapsing columns one by one widens no other column', async ({ page }) => {
+    await openBoard1277(page, null);
+    for (const [n, name] of ['Done', 'Cabinet', 'Review'].entries()) {
+      await boardColumns1277(page).filter({ hasText: name }).locator('.column-header').click();
+      await expect(page.locator('[data-testid="kanban-board"] .kanban-column.collapsed')).toHaveCount(n + 1);
+      const b = await boardBoxes1277(page);
+      expectOneWidth1277(b, `${n + 1} collapsed`);
+      expectCentred1277(b, `${n + 1} collapsed`);
+    }
+  });
+
+  test('#1277 PIN: hiding a column and showing it again changes no width', async ({ page }) => {
+    await openBoard1277(page, null);
+    const before = await boardBoxes1277(page);
+    await toggleColumn1277(page, 'Review');
+    await expect(boardColumns1277(page)).toHaveCount(4);
+    await toggleColumn1277(page, 'Review');
+    await expect(boardColumns1277(page)).toHaveCount(5);
+    const after = await boardBoxes1277(page);
+    for (const c of after.cols) expect(Math.abs(c.width - col1277(before, c.status).width), c.status).toBeLessThanOrEqual(1);
+  });
+
+  test('#1277 PIN: with all five shown and open the columns fill the row from side room to side room', async ({ page }) => {
+    await openBoard1277(page, null);
+    const b = await boardBoxes1277(page);
+    expectOneWidth1277(b, 'all open');
+    expect(Math.abs(b.cols[0].left - b.left - b.pad), 'left side room').toBeLessThanOrEqual(1);
+    expect(Math.abs(b.right - b.cols[4].right - b.pad), 'right side room').toBeLessThanOrEqual(1);
+  });
+
+  test('#1277 PIN: on the narrowest Desk the row scrolls from the first column to the last', async ({ page }) => {
+    await openBoard1277(page, 'cabinet,todo', 400);
+    const start = await boardBoxes1277(page);
+    expect(start.scrollWidth, 'the row overflows').toBeGreaterThan(start.clientWidth);
+    expect(start.scrollLeft).toBe(0);
+    expect(Math.abs(start.cols[0].left - start.left - start.pad), `the first column is reachable: ${(start.cols[0].left - start.left).toFixed(1)}`).toBeLessThanOrEqual(1);
+    await page.locator('[data-testid="kanban-board"] .kanban-columns').evaluate((row) => { row.scrollLeft = row.scrollWidth; });
+    const end = await boardBoxes1277(page);
+    expect(end.cols[1].right, 'the last column is fully reachable').toBeLessThanOrEqual(end.right - end.pad + 1);
   });
 });
