@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.109] - 2026-12-25
+
 - Board columns now always keep one width: closing or hiding a column no longer widens the others, and they sit in the middle. This changes your everyday board too: with Done closed, the other columns are a little narrower than before, with some room at the sides. (#1277)
 - Your agents can now edit their own docs: Soul, Rules, Identity, User, and Tools. (#1247)
 - The agent can create a category, pick its colour, and move a project into it. (#1226)
