@@ -7683,6 +7683,9 @@ for (const side of SIDES) {
     await openScrollBoard(page, 2560, 900);
     await setChatSide(page, side);
     await settleDeskMotion(page);
+    // #1277: the group is centred, so the first column is on this line only with all five open (or no room to spare).
+    await page.locator('.kanban-column.collapsed .column-header').click();
+    await expect(page.locator('.kanban-column.collapsed')).toHaveCount(0);
     const room = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--board-pad-x')));
     for (const width of PAGE_WIDTHS) {
       await setFrameWidth(page, width);

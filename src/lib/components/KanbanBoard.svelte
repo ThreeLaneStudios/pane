@@ -970,15 +970,13 @@
     {:else if error}
       <div class="error">{error}</div>
     {:else}
-    <!-- #1277: the counts are of all five columns, shown or not, so hiding one moves no width. -->
+    <!-- #1277: the count is of all five columns, whatever is shown or collapsed, so neither moves a width. -->
     <div
       class="kanban-columns"
       tabindex="-1"
       bind:this={kanbanColumnsEl}
       ondragstart={watchDragEnd}
-      style:--strip-count={collapsedColumns.size}
-      style:--open-count={Math.max(1, KANBAN_COLUMN_STATUSES.length - collapsedColumns.size)}
-      style:--gap-count={KANBAN_COLUMN_STATUSES.length - 1}
+      style:--column-count={KANBAN_COLUMN_STATUSES.length}
     >
       {#each shownColumns as column (column.status)}
         <div
@@ -1165,10 +1163,10 @@
     min-height: 0;
   }
 
-  /* #1277: as wide as with all five on the board (100% is the row's content box), whatever is hidden; min-width is the floor. */
+  /* #1277: as wide as with all five on the board and open (100% is the row's content box); min-width is the floor. */
   .kanban-column {
     flex: 0 0 auto;
-    width: calc((100% - var(--gap-count) * var(--column-gap) - var(--strip-count) * var(--strip-width)) / var(--open-count));
+    width: calc((100% - (var(--column-count) - 1) * var(--column-gap)) / var(--column-count));
     min-width: 280px;
     display: flex;
     flex-direction: column;
