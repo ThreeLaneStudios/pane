@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A card on All Tasks now opens its note or sheet on the whole Desk. Back returns to All Tasks where you left it, and the chat moves to the note's project. (#1282)
+
 ## [1.0.109] - 2026-12-25
 
 - Board columns now always keep one width: closing or hiding a column no longer widens the others, and they sit in the middle. This changes your everyday board too: with Done closed, the other columns are a little narrower than before, with some room at the sides. (#1277)
