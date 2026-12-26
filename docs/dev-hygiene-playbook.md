@@ -321,7 +321,7 @@ Every change passes through these gates in order. Skipping a gate = high risk of
 | Build approval | **Discipline** | Removed from pre-build script (#3243, PR D2), was `BUILD_APPROVED_BY=matt`, honor-system even when present. The tag push is now the approval point. | No mechanical prompt; pure honor-system |
 | Matt verification | **Discipline** | Issue close rule - closes on merge via `Fixes #X`; Matt/Brit reopens on a failed live test | Process failure - a failed fix stays closed unreported |
 
-| Fresh-install visual smoke (Gate 4d) | **Mechanical (CI comment)** | `visual-smoke-check.yml` - posts bot comment on PRs touching `*.svelte`/`*.css`/`*.ts` in `src/`. Requires `4d: PASS` or `4d-skip: [40+ char reason]` in PR body. `4d-skip:` triggers visible ⚠️ bot comment. Not a merge blocker initially - promote if comment-only proves insufficient. | Bot comment audit trail - skips are visible, not buried |
+| Fresh-install visual smoke (Gate 4d) | **Mechanical (CI comment)** | `gate-4d-comment.yml` - posts bot comment on PRs touching `*.svelte`/`*.css`/`*.ts` in `src/`. Requires `4d: PASS` or `4d-skip: [40+ char reason]` in PR body. `4d-skip:` triggers visible ⚠️ bot comment. Not a merge blocker initially - promote if comment-only proves insufficient. | Bot comment audit trail - skips are visible, not buried |
 
 **Why this matters**: When a gate is violated, the diagnosis is different. CI failure = fix the code. Discipline failure = fix the process (or mechanize it).
 
@@ -329,7 +329,7 @@ Every change passes through these gates in order. Skipping a gate = high risk of
 
 ### Gate 4d: Fresh-install visual smoke
 
-**Trigger:** PRs that modify files matching `src/lib/components/**/*.svelte`, `src/lib/components/**/*.css`, `src/lib/components/**/*.ts`, or `src/lib/stores/*.ts`. CI action (`visual-smoke-check.yml`) detects matching paths and posts a bot comment.
+**Trigger:** PRs that modify files matching `src/lib/components/**/*.svelte`, `src/lib/components/**/*.css`, `src/lib/components/**/*.ts`, or `src/lib/stores/*.ts`. CI action (`gate-4d-comment.yml`) detects matching paths and posts a bot comment.
 
 **Who:** Brit runs it. Never Stia on own work (author-bias risk). Quinn can substitute if Brit is unavailable.
 
