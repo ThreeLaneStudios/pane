@@ -2514,6 +2514,7 @@ mod tests {
                     model: Some("anthropic/claude-sonnet-4-5".to_string()), // CI-ALLOW: hardcoded-model
                     description: None,
                     runtime_type: "openrouter".to_string(),
+                    make_default: false,
                 },
                 db_state,
             )
@@ -2588,6 +2589,7 @@ mod tests {
                     model: Some("anthropic/claude-sonnet-4-5".to_string()), // CI-ALLOW: hardcoded-model
                     description: None,
                     runtime_type: "openrouter".to_string(),
+                    make_default: false,
                 },
                 db_state,
             )
@@ -2649,6 +2651,7 @@ mod tests {
                     model: Some("openclaw-pending".to_string()),
                     description: None,
                     runtime_type: "openclaw".to_string(),
+                    make_default: false,
                 },
                 db_state,
             )
