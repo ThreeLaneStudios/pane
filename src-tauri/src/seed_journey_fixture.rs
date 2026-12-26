@@ -646,6 +646,7 @@ mod tests {
                 model: Some("llama3.2".to_string()), // CI-ALLOW: hardcoded-model
                 description: None,
                 runtime_type: "ollama".to_string(),
+                make_default: false,
             },
             db_state,
         )
