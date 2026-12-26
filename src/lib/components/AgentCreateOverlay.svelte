@@ -156,7 +156,6 @@
   let agentName = $state('');
   let nameError = $state('');       // '' | 'collision' | 'empty'
   let collisionDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let checkingCollision = $state(false);
   let creating = $state(false);
   let createError = $state('');
 
@@ -217,8 +216,7 @@
     return `Create ${agentName.trim()}`;
   });
   const ctaDisabled = $derived(
-    hasCollision || !agentName.trim() || !selectedRuntimeType || !selectedModel ||
-      checkingCollision || creating
+    hasCollision || !agentName.trim() || !selectedRuntimeType || !selectedModel || creating
   );
 
   // ── Setup: Name collision ────────────────────────────────────────────────
@@ -227,14 +225,13 @@
     if (collisionDebounceTimer) clearTimeout(collisionDebounceTimer);
     if (!agentName.trim()) return;
     collisionDebounceTimer = setTimeout(async () => {
-      checkingCollision = true;
+      // An in-flight check never disables Create: a click would be silently lost,
+      // and create_local_agent rejects a taken name itself.
       try {
         const taken = await checkNameCollision(agentName.trim());
         if (taken) nameError = 'collision';
       } catch {
         // Swallow — create_local_agent will also check via UNIQUE constraint
-      } finally {
-        checkingCollision = false;
       }
     }, 300);
   }
