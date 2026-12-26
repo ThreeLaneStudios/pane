@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- When you hide columns on a board, the others now keep their usual width and sit in the middle. (#1277)
 - Your agents can now edit their own docs: Soul, Rules, Identity, User, and Tools. (#1247)
 - The agent can create a category, pick its colour, and move a project into it. (#1226)
 - A new project made by the agent in a new category now gets a category colour. (#1226)

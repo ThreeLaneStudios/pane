@@ -970,7 +970,16 @@
     {:else if error}
       <div class="error">{error}</div>
     {:else}
-    <div class="kanban-columns" tabindex="-1" bind:this={kanbanColumnsEl} ondragstart={watchDragEnd}>
+    <!-- #1277: the counts are of all five columns, shown or not, so hiding one moves no width. -->
+    <div
+      class="kanban-columns"
+      tabindex="-1"
+      bind:this={kanbanColumnsEl}
+      ondragstart={watchDragEnd}
+      style:--strip-count={collapsedColumns.size}
+      style:--open-count={Math.max(1, KANBAN_COLUMN_STATUSES.length - collapsedColumns.size)}
+      style:--gap-count={KANBAN_COLUMN_STATUSES.length - 1}
+    >
       {#each shownColumns as column (column.status)}
         <div
           class="kanban-column"
@@ -1145,8 +1154,11 @@
   }
 
   .kanban-columns {
+    --column-gap: 24px;
+    --column-min: 280px;
+    --strip-width: 44px;
     display: flex;
-    gap: 24px;
+    gap: var(--column-gap);
     padding: 24px;
     padding-inline: var(--board-pad-x);
     overflow-x: auto;
@@ -1154,9 +1166,11 @@
     min-height: 0;
   }
 
+  /* #1277: as wide as with all five on the board (100% is the row's content box), whatever is hidden. */
   .kanban-column {
-    flex: 1;
-    min-width: 280px;
+    flex: 0 0 auto;
+    width: max(var(--column-min), calc((100% - var(--gap-count) * var(--column-gap) - var(--strip-count) * var(--strip-width)) / var(--open-count)));
+    min-width: var(--column-min);
     display: flex;
     flex-direction: column;
     background: rgba(255,255,255,0.02);
@@ -1165,9 +1179,19 @@
   }
 
   .kanban-column.collapsed {
-    flex: 0 0 44px;
-    min-width: 44px;
-    max-width: 44px;
+    width: var(--strip-width);
+    min-width: var(--strip-width);
+    max-width: var(--strip-width);
+  }
+
+  /* #1277: centred by auto margins, which are 0 when the row overflows, so it scrolls from the left.
+     Not justify-content: it would push the first column past the edge, out of reach. */
+  .kanban-column:first-child {
+    margin-inline-start: auto;
+  }
+
+  .kanban-column:last-child {
+    margin-inline-end: auto;
   }
 
   .kanban-column.collapsed .column-header {

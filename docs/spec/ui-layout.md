@@ -117,6 +117,7 @@ Separate from collapse: a column that is not chosen is not drawn at all (`home-v
 - **Key:** `kanban:{projectId}:shown` in `ai_settings`, per project, per device, never synced. No migration.
 - **Value:** the shown statuses, comma separated, in board order. A missing or unreadable value, or one with no known status in it, means all five.
 - **Writers:** the board's "Columns" control, and `show_view`'s `columns` in Rust (`home-views.md` §42.7). A column that becomes shown also gets its collapse key set to `'false'`.
+- **Width:** see `home-views.md` §42.4; a hidden column does not give its room to the others.
 
 ---
 
