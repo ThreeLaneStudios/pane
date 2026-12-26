@@ -3,16 +3,14 @@
   Spec: §24.10, §24.10.1, ADR-0059 D4
   Pattern: Reuses onboarding-overlay / onboarding-center structure (Onboarding.svelte)
 
-  Steps:
-    R — Runtime picker: choose which connected provider owns the new agent (#2522 Stage 6b)
-    M — Model picker: choose a model for the chosen runtime (#2522 Stage 6b)
-    1 — Name the agent
-    2 — Seeding chooser (after name-commit)
+  Steps (#1288):
+    setup   — one screen: Name, Provider, Model, then Create
+    seeding — seeding chooser (after name-commit)
 
-  Entry point: Settings → "+ New agent" (Step R → Step M → Step 1 → Step 2).
+  Entry point: Settings → "+ New agent".
 
   ADR-0059 D4: Name-commit = transaction boundary.
-    Pressing CTA on Step 1 calls create_local_agent (Rust).
+    Pressing Create on the setup screen calls create_local_agent (Rust).
     Cancellation before name-commit = clean no-op (nothing written).
     Cancellation after name-commit = seeding is optional; agent already live.
 
@@ -33,6 +31,7 @@
   } from '$lib/onboarding/seedGeneration';
   import WorkshopReview from './WorkshopReview.svelte';
   import SearchableModelSelect from './SearchableModelSelect.svelte';
+  import SearchableSelect from './SearchableSelect.svelte';
   import { sessionStore } from '$lib/stores/sessionStore';
   import { openSessionInChat } from '$lib/services/openInChat';
 
@@ -46,14 +45,13 @@
   } = $props();
 
   // ── Step state ───────────────────────────────────────────────────────────
-  // 'runtime' | 'model' | 'name' | 'seeding'
-  let step = $state<'runtime' | 'model' | 'name' | 'seeding'>('runtime');
+  let step = $state<'setup' | 'seeding'>('setup');
 
-  // ── Step R: Runtime picker (#2522 Stage 6b) ─────────────────────────────
+  // ── Setup: Provider and Model (#1288, agents.md §24.10.1) ────────────────
   // Design ruling (README-group-b.md "The model these surfaces express" #2):
   // "Every agent permanently belongs to one provider. No change-provider control
-  // anywhere, by design." — this picker is the ONE place that choice gets made;
-  // there is no equivalent control anywhere else in the app.
+  // anywhere, by design." — the Provider field is the ONE place that choice gets
+  // made; there is no equivalent control anywhere else in the app.
   const RUNTIME_LABELS: Record<string, string> = {
     openrouter: 'OpenRouter',
     anthropic: 'Anthropic',
@@ -61,84 +59,100 @@
     venice: 'Venice',
     openclaw: 'OpenClaw',
   };
+  const runtimeLabel = (runtimeType: string) => RUNTIME_LABELS[runtimeType] ?? runtimeType;
+
+  type ModelOption = { id: string; name: string; provider: string };
+
   let runtimeOptions = $state<RuntimeConnectionInfo[]>([]);
-  let loadingRuntimes = $state(false);
+  let loadingRuntimes = $state(true);
   let runtimeLoadError = $state('');
+  let onlyOpenClawConnected = $state(false);
+  // What the default agent uses; the starting values of the two fields.
+  let defaultChoice: { runtimeType: string; model: string | null } | null = null;
   let selectedRuntimeType = $state('');
 
-  // ── Step M: Model picker (#2522 Stage 6b) ────────────────────────────────
-  let modelOptions = $state<Array<{ id: string; name: string; provider: string }>>([]);
+  let allModels = $state<ModelOption[]>([]);
   let loadingModels = $state(false);
-  let modelLoadError = $state('');
-  let selectedModel = $state<string | undefined>(undefined);
+  let modelFetchError = $state('');
+  let selectedModel = $state('');
 
-  /** Load connected, non-openclaw runtimes for Step R. */
+  const modelOptions = $derived(allModels.filter((m) => m.provider === selectedRuntimeType));
+  const modelError = $derived(
+    modelFetchError ||
+      (selectedRuntimeType && modelOptions.length === 0
+        ? `No models available for ${runtimeLabel(selectedRuntimeType)}.`
+        : '')
+  );
+
+  /** An error message fit for this screen, which never shows an endpoint. */
+  function screenError(e: any): string {
+    const message: string = e?.message || String(e);
+    return message.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s)"']+/gi, '(address hidden)');
+  }
+
+  /** The default agent's model, if it belongs to `runtimeType` and was fetched. */
+  function defaultModelFor(runtimeType: string): string {
+    const model = defaultChoice?.runtimeType === runtimeType ? defaultChoice.model : null;
+    return model && allModels.some((m) => m.provider === runtimeType && m.id === model) ? model : '';
+  }
+
+  /** Load the connected, non-openclaw runtimes and pick the starting provider. */
   async function loadRuntimeOptions() {
-    loadingRuntimes = true;
-    runtimeLoadError = '';
     try {
       const connections = await listRuntimeConnections();
-      // Design ruling: exclude openclaw — it has no local-agent creation UI of its
-      // own (matches the seam comment `resolveRuntimeTypeForCreate` used to carry).
-      runtimeOptions = connections.filter(
-        (c) => c.connected && c.runtime_type !== 'openclaw'
-      );
+      const connected = connections.filter((c) => c.connected);
+      // Design ruling: exclude openclaw — it has no local-agent creation UI of its own.
+      runtimeOptions = connected.filter((c) => c.runtime_type !== 'openclaw');
+      onlyOpenClawConnected = runtimeOptions.length === 0 && connected.length > 0;
+
+      for (const c of connections) {
+        const agent = c.agents.find((a) => a.is_default);
+        if (agent) defaultChoice = { runtimeType: c.runtime_type, model: agent.model };
+      }
+      const usable = runtimeOptions.map((c) => c.runtime_type as string);
+      if (defaultChoice && usable.includes(defaultChoice.runtimeType)) {
+        selectedRuntimeType = defaultChoice.runtimeType;
+      } else if (usable.length === 1) {
+        selectedRuntimeType = usable[0];
+      }
+      if (usable.length > 0) await loadModels();
     } catch (e: any) {
       console.error('[AGENT-CREATE] Failed to load runtime connections:', e);
-      runtimeLoadError = e?.message || String(e);
-      runtimeOptions = [];
+      runtimeLoadError = screenError(e);
     } finally {
       loadingRuntimes = false;
     }
   }
 
-  /** User picked a runtime on Step R — advance to Step M and fetch its models. */
-  async function handlePickRuntime(runtimeType: string) {
-    selectedRuntimeType = runtimeType;
-    selectedModel = undefined;
-    step = 'model';
-    await loadModelsForRuntime(runtimeType);
-  }
-
-  /** Fetch models for the chosen runtime. `fetch_available_models` returns models for
-   *  every connected runtime merged together (provider-namespaced), so filter down to
-   *  the one the user just picked — same command Settings.svelte's AI tab already uses. */
-  async function loadModelsForRuntime(runtimeType: string) {
+  /** `fetch_available_models` returns every connected runtime's models merged
+   *  together, so one fetch serves every provider the user can pick. */
+  async function loadModels() {
     loadingModels = true;
-    modelLoadError = '';
+    modelFetchError = '';
     try {
-      const models = await invoke<Array<{ id: string; name: string; provider: string }>>(
-        'fetch_available_models'
-      );
-      modelOptions = models.filter((m) => m.provider === runtimeType);
-      if (modelOptions.length === 0) {
-        modelLoadError = `No models available for ${RUNTIME_LABELS[runtimeType] ?? runtimeType}.`;
-      }
+      allModels = await invoke<ModelOption[]>('fetch_available_models');
+      if (!selectedModel) selectedModel = defaultModelFor(selectedRuntimeType);
     } catch (e: any) {
-      console.error('[AGENT-CREATE] Failed to load models for', runtimeType, e);
-      modelLoadError = e?.message || String(e);
-      modelOptions = [];
+      console.error('[AGENT-CREATE] Failed to load models:', e);
+      modelFetchError = screenError(e);
+      allModels = [];
     } finally {
       loadingModels = false;
     }
   }
 
-  function handlePickModel(modelId: string) {
-    selectedModel = modelId;
-    step = 'name';
+  function handlePickProvider(runtimeType: string) {
+    if (runtimeType === selectedRuntimeType) return;
+    selectedRuntimeType = runtimeType;
+    selectedModel = defaultModelFor(runtimeType);
   }
 
-  function handleSkipModel() {
-    selectedModel = undefined;
-    step = 'name';
-  }
-
-  // Kick off Step R's fetch on mount — mirrors the top-level-init pattern other overlays
+  // Kick off the fetch on mount — mirrors the top-level-init pattern other overlays
   // use instead of onMount for a single fire-once async load (Svelte 5 <script> body
   // runs once).
   loadRuntimeOptions();
 
-  // ── Step 1: Name ─────────────────────────────────────────────────────────
+  // ── Setup: Name ──────────────────────────────────────────────────────────
   let agentName = $state('');
   let nameError = $state('');       // '' | 'collision' | 'empty'
   let collisionDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -203,21 +217,11 @@
     return `Create ${agentName.trim()}`;
   });
   const ctaDisabled = $derived(
-    hasCollision || !agentName.trim() || checkingCollision || creating
+    hasCollision || !agentName.trim() || !selectedRuntimeType || !selectedModel ||
+      checkingCollision || creating
   );
 
-  // Step indicator: runtime, model, name, seeding
-  const stepCount = 4;
-  const activeStepIdx = $derived((): number => {
-    switch (step) {
-      case 'runtime': return 0;
-      case 'model': return 1;
-      case 'name': return 2;
-      default: return 3; // 'seeding'
-    }
-  });
-
-  // ── Step 1: Name collision ────────────────────────────────────────────────
+  // ── Setup: Name collision ────────────────────────────────────────────────
   function handleNameInput() {
     nameError = '';
     if (collisionDebounceTimer) clearTimeout(collisionDebounceTimer);
@@ -235,28 +239,18 @@
     }, 300);
   }
 
-  // ── Step 1: Create agent (name-commit = D4 transaction boundary) ──────────
-  // #2522 Stage 6b: resolve the runtime_type synchronously from picker state. The picker
-  // only renders connected runtimes (loadRuntimeOptions filters on `connected === true`),
-  // and clicking a card is both the selection and the advance. 'openrouter' fallback only
-  // exists to match resolve_runtime_type_for_new_local_agent's own default (agents.rs) in
-  // the defensive case the selection is somehow empty.
-  function resolveRuntimeTypeForCreate(): string {
-    return selectedRuntimeType || 'openrouter';
-  }
-
+  // ── Setup: Create agent (name-commit = D4 transaction boundary) ───────────
   async function handleCreate() {
     if (ctaDisabled) return;
 
     creating = true;
     createError = '';
     try {
-      const runtimeType = resolveRuntimeTypeForCreate();
       const agent = await createLocalAgent({
         name: agentName.trim(),
         model: selectedModel,
         description: undefined,
-        runtime_type: runtimeType,
+        runtime_type: selectedRuntimeType,
       });
 
       createdAgent = agent;
@@ -270,7 +264,8 @@
       if (msg.includes('already exists')) {
         nameError = 'collision';
       } else {
-        createError = msg;
+        console.error('[AGENT-CREATE] Failed to create agent:', e);
+        createError = screenError(e);
       }
     } finally {
       creating = false;
@@ -528,13 +523,8 @@
   // Dismiss with Escape key
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
-      if (step === 'seeding') {
-        // After name-commit — agent exists, just dismiss
-        onClose();
-      } else {
-        // Before name-commit — clean no-op
-        onClose();
-      }
+      // Before name-commit this is a clean no-op; after it, the agent already exists.
+      onClose();
     }
   }
 </script>
@@ -585,142 +575,111 @@
      reads `[role="dialog"]` scoped to this component (confirmed by grep) -- so this is
      a pure accessibility-marking move, not a behavior change. -->
 <div class="agent-create-overlay">
-  <div class="agent-create-center" role="dialog" aria-modal="true" aria-label="Create agent">
+  <div
+    class="agent-create-center"
+    class:agent-create-center--setup={step === 'setup'}
+    role="dialog"
+    aria-modal="true"
+    aria-label="Create agent"
+  >
 
-    <!-- Step indicator dots -->
-    <div class="agent-create-steps">
-      {#each Array(stepCount) as _, i}
-        <span class="agent-create-step-dot" class:active={i === activeStepIdx()}></span>
-      {/each}
-    </div>
-
-    <!-- ── STEP R: Runtime picker (#2522 Stage 6b) ── -->
-    <!-- README-group-b.md §8 "New Agent — provider, model, name": pick the runtime
-         first, from CONNECTED runtimes only (openclaw excluded — no local-agent
-         creation UI of its own). This is the one place "which provider owns this
-         agent" gets decided; nothing else in the app offers a change-provider control. -->
-    {#if step === 'runtime'}
-      <h1>Choose a provider</h1>
-      <p class="agent-create-subtitle">
-        Pick which connected provider this agent will run on. This can't be changed later.
-      </p>
+    <!-- ── Setup: Name, Provider, Model (#1288) ── -->
+    {#if step === 'setup'}
+      <h1 class="agent-setup-heading">New agent</h1>
 
       {#if loadingRuntimes}
         <p class="agent-create-subtitle agent-create-subtitle--faint">Loading connected providers…</p>
       {:else if runtimeLoadError}
         <div class="agent-error">{runtimeLoadError}</div>
+      {:else if onlyOpenClawConnected}
+        <div class="agent-error">Connect a provider in Settings, AI</div>
       {:else if runtimeOptions.length === 0}
         <div class="agent-error">
           No connected providers found. Connect a provider in Settings › AI before creating an agent.
         </div>
       {:else}
-        <div class="path-options" role="radiogroup" aria-label="Provider">
-          {#each runtimeOptions as opt (opt.runtime_type)}
-            <button
-              type="button"
-              class="path-card"
-              class:path-card--active={selectedRuntimeType === opt.runtime_type}
-              role="radio"
-              aria-checked={selectedRuntimeType === opt.runtime_type}
-              data-runtime={opt.runtime_type}
-              onclick={() => handlePickRuntime(opt.runtime_type)}
-            >
-              <div class="path-title">{RUNTIME_LABELS[opt.runtime_type] ?? opt.runtime_type}</div>
-              <div class="path-desc">
-                {opt.masked_credential ?? opt.endpoint ?? 'Connected'}
-              </div>
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      <div class="agent-create-actions">
-        <button class="ag-btn ag-btn--ghost" onclick={onClose}>Never mind</button>
-      </div>
-    {/if}
-
-    <!-- ── STEP M: Model picker (#2522 Stage 6b; #2590 UX batch 2 item 4: searchable
-         dropdown, same SearchableModelSelect.svelte component Smart Features/Settings
-         use, replacing the card-wall picker) ── -->
-    {#if step === 'model'}
-      <h1>Choose a model</h1>
-      <p class="agent-create-subtitle">
-        Pick a model for {RUNTIME_LABELS[selectedRuntimeType] ?? selectedRuntimeType}. You can change this later in agent settings.
-      </p>
-
-      {#if loadingModels}
-        <p class="agent-create-subtitle agent-create-subtitle--faint">Loading available models…</p>
-      {:else if modelLoadError}
-        <div class="agent-error">{modelLoadError}</div>
-      {:else}
-        <div class="agent-model-picker" data-testid="agent-create-model-picker">
-          <SearchableModelSelect
-            models={modelOptions}
-            provider={selectedRuntimeType}
-            selectedModel={selectedModel ?? ''}
-            placeholder="Search models... (e.g. Claude, GPT, Gemini)"
-            onSelect={(modelId) => handlePickModel(modelId)}
-            testId="agent-create-model-search-input"
+        <div class="agent-field">
+          <div class="agent-field-label">Name</div>
+          <input
+            type="text"
+            class="agent-name-input"
+            class:agent-name-input--error={hasCollision}
+            data-testid="agent-create-name-input"
+            aria-label="Name"
+            placeholder="e.g. Research Agent"
+            bind:value={agentName}
+            oninput={handleNameInput}
+            onkeydown={(e) => { if (e.key === 'Enter' && !ctaDisabled) handleCreate(); }}
+            autofocus
           />
+          {#if slugPreview}
+            <div class="agent-slug-preview">slug: {slugPreview}</div>
+          {/if}
+          <!-- §10.6 / Collision CTA copy design ruling: show "Enter a different name" (disabled) -->
+          {#if hasCollision}
+            <div class="agent-error">
+              An agent named <strong>{agentName.trim()}</strong> already exists — pick a different name.
+            </div>
+          {/if}
         </div>
-      {/if}
 
-      <div class="agent-create-actions">
-        <button class="ag-btn ag-btn--ghost" onclick={() => { step = 'runtime'; selectedModel = undefined; }}>← Back</button>
-        <button class="ag-btn ag-btn--ghost" onclick={handleSkipModel}>Skip — decide later</button>
-      </div>
-    {/if}
+        <div class="agent-field" role="group" aria-label="Provider">
+          <div class="agent-field-label">Provider</div>
+          <SearchableSelect
+            items={runtimeOptions.map((c) => ({ id: c.runtime_type }))}
+            selectedId={selectedRuntimeType}
+            placeholder="Choose a provider"
+            onSelect={handlePickProvider}
+            getDisplayText={(id) => (id ? runtimeLabel(id) : '')}
+            filterItem={(item, search) => runtimeLabel(item.id).toLowerCase().includes(search)}
+            sortItems={(items) => items}
+            testId="agent-create-provider-input"
+            testIdForItem={(item) => `provider-option-${item.id}`}
+          >
+            {#snippet renderItem(item)}
+              {runtimeLabel(item.id)}
+            {/snippet}
+          </SearchableSelect>
+          <div class="agent-field-hint">This can't be changed later.</div>
+        </div>
 
-    <!-- ── STEP 1: Name ── -->
-    {#if step === 'name'}
-      <h1>Name your agent</h1>
-      <p class="agent-create-subtitle">
-        {#if selectedRuntimeType}
-          Creating on {RUNTIME_LABELS[selectedRuntimeType] ?? selectedRuntimeType}. Give your agent a name to continue.
-        {:else}
-          Give your agent a name. You can always rename it later.
-        {/if}
-      </p>
-
-      <div class="agent-name-block">
-        <input
-          type="text"
-          class="agent-name-input"
-          class:agent-name-input--error={hasCollision}
-          data-testid="agent-create-name-input"
-          placeholder="e.g. Research Agent"
-          bind:value={agentName}
-          oninput={handleNameInput}
-          onkeydown={(e) => { if (e.key === 'Enter' && !ctaDisabled) handleCreate(); }}
-          autofocus
-        />
-        {#if slugPreview}
-          <div class="agent-slug-preview">slug: {slugPreview}</div>
-        {/if}
-
-        <!-- §10.6 / Collision CTA copy design ruling: show "Enter a different name" (disabled) -->
-        {#if hasCollision}
-          <div class="agent-error">
-            An agent named <strong>{agentName.trim()}</strong> already exists — pick a different name.
-          </div>
-        {/if}
+        <div class="agent-field" role="group" aria-label="Model" data-testid="agent-create-model-picker">
+          <div class="agent-field-label">Model</div>
+          {#if loadingModels}
+            <p class="agent-create-subtitle agent-create-subtitle--faint">Loading available models…</p>
+          {:else if modelError}
+            <div class="agent-error">{modelError}</div>
+            <button type="button" class="ag-btn ag-btn--ghost agent-retry" onclick={loadModels}>Try again</button>
+          {:else}
+            <SearchableModelSelect
+              models={modelOptions}
+              provider={selectedRuntimeType}
+              {selectedModel}
+              placeholder="Search models..."
+              onSelect={(modelId) => (selectedModel = modelId)}
+              testId="agent-create-model-search-input"
+            />
+          {/if}
+        </div>
 
         {#if createError}
           <div class="agent-error">{createError}</div>
         {/if}
-      </div>
+      {/if}
 
-      <div class="agent-create-actions">
-        <button class="ag-btn ag-btn--ghost" onclick={() => step = 'model'}>← Back</button>
-        <!-- §10.6: while collision error shows, CTA reads "Enter a different name" (disabled) -->
-        <button
-          class="ag-btn ag-btn--primary"
-          data-testid="agent-create-cta"
-          onclick={handleCreate}
-          disabled={ctaDisabled}
-        >
-          {creating ? 'Creating…' : ctaLabel()}
-        </button>
+      <div class="agent-create-actions agent-setup-actions">
+        <button class="ag-btn ag-btn--ghost" onclick={onClose}>Never mind</button>
+        {#if !loadingRuntimes && runtimeOptions.length > 0}
+          <!-- §10.6: while collision error shows, CTA reads "Enter a different name" (disabled) -->
+          <button
+            class="ag-btn ag-btn--primary"
+            data-testid="agent-create-cta"
+            onclick={handleCreate}
+            disabled={ctaDisabled}
+          >
+            {creating ? 'Creating…' : ctaLabel()}
+          </button>
+        {/if}
       </div>
     {/if}
 
@@ -906,24 +865,38 @@
     padding: 40px 24px;
   }
 
-  /* ── Step dots ── */
-  .agent-create-steps {
-    display: flex;
-    gap: 6px;
+  /* ── Setup screen: a 514px column (562 less the 24px side padding) ── */
+  .agent-create-center--setup {
+    max-width: 562px;
+  }
+
+  .agent-setup-heading {
     margin-bottom: 28px;
-    justify-content: center;
   }
 
-  .agent-create-step-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: var(--radius-pill);
-    background: var(--border-strong);
-    transition: background 0.2s;
+  .agent-field {
+    margin-bottom: 20px;
   }
 
-  .agent-create-step-dot.active {
-    background: var(--accent);
+  .agent-field-label {
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg-1);
+  }
+
+  .agent-field-hint {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--fg-3);
+  }
+
+  .agent-retry {
+    margin-top: 10px;
+  }
+
+  .agent-setup-actions {
+    margin-top: 28px;
   }
 
   /* ── Typography ── */
@@ -999,11 +972,7 @@
     border-color: var(--border-strong);
   }
 
-  /* ── Step 1: Name block ── */
-  .agent-name-block {
-    margin-bottom: 24px;
-  }
-
+  /* ── Setup: Name input ── */
   .agent-name-input {
     width: 100%;
     padding: 12px 16px;
@@ -1050,11 +1019,6 @@
     margin-top: 8px;
   }
 
-  /* ── Step M: model picker (#2590 UX batch 2 item 4) ── */
-  .agent-model-picker {
-    margin-bottom: 28px;
-  }
-
   /* ── Step 2: seeding — self-contained card styles (Svelte CSS is scoped; cannot inherit from Onboarding.svelte) ── */
   .path-options {
     display: flex;
@@ -1085,12 +1049,6 @@
   .path-card:disabled {
     opacity: 0.35;
     cursor: not-allowed;
-  }
-
-  /* #2522 Stage 6b: selected-state for the runtime/model radiogroup cards (Steps R/M) */
-  .path-card--active {
-    border-color: var(--accent);
-    background: var(--accent-soft);
   }
 
   .path-title {

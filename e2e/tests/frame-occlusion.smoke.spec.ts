@@ -22,7 +22,7 @@ async function openSettingsAgentsAndCreateDialog(tauriPage: TauriPage) {
   await tauriPage.getByText('Agents', { exact: true }).click();
   await tauriPage.waitForSelector('[data-testid="agents-captain-crew-helper"]', 10000);
   await tauriPage.getByText('+ New agent', { exact: true }).click();
-  await tauriPage.waitForSelector('[data-runtime="ollama"]', 10000);
+  await tauriPage.waitForSelector('[data-testid="agent-create-name-input"]', 10000);
 }
 
 // `e2e-linux.yml` starts exactly one Pane instance and runs BOTH the
@@ -46,10 +46,10 @@ async function closeCreateDialog(tauriPage: TauriPage) {
 test('Half 1: a covered ACTION-touched element is dropped, frame stays tight', async ({ tauriPage }) => {
   await openSettingsAgentsAndCreateDialog(tauriPage);
   try {
-    // Reproduce exactly what the real journey's 'choose-provider' step
+    // Reproduce exactly what the real journey's 'name-your-agent' step
     // does: an ACTION touches the "+ New agent" button (the click that
-    // opened the dialog now covering it) and the dialog's own provider
-    // card. If Half 1 is not dropping the covered button, the union
+    // opened the dialog now covering it) and the dialog's own name
+    // field. If Half 1 is not dropping the covered button, the union
     // spans from the button (top-right of the Settings screen) to the
     // dialog card (screen centre) and the climb is forced out past
     // `.agent-create-center` -- exactly round 2's regression.
@@ -62,7 +62,7 @@ test('Half 1: a covered ACTION-touched element is dropped, frame stays tight', a
     // exactly what the real journey step does (its own `action` touches
     // the button, then waits for the dialog).
     await actionPage.getByText('+ New agent', { exact: true }).isVisible();
-    await actionPage.isVisible('[data-runtime="ollama"]');
+    await actionPage.isVisible('[data-testid="agent-create-name-input"]');
 
     const frame = await deriveStepFrame(tauriPage, 'half-1-proof-step', touched);
 

@@ -53,6 +53,10 @@ if (typeof (globalThis.window as any).dispatchEvent !== 'function') {
   (globalThis.window as any).dispatchEvent = () => true;
 }
 
+if (!(globalThis.window as any).document) {
+  (globalThis.window as any).document = globalThis.document;
+}
+
 function makeConn(overrides: Partial<RuntimeConnectionInfo> = {}): RuntimeConnectionInfo {
   return {
     runtime_type: 'anthropic',
@@ -160,6 +164,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  document.body.innerHTML = '';
 });
 
 // ---------------------------------------------------------------------------

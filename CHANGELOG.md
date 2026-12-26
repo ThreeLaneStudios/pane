@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- New agent is now one screen: Name, Provider, and Model. Provider and Model start on what your default agent uses, and a model is now required. (#1288)
 - internal: removed the unreachable forced-create path and agent picker from the New agent flow. (#1288)
 
 ## [1.0.110] - 2026-12-26
