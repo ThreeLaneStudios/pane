@@ -47,3 +47,8 @@ jobs:
       # pull request's own code. Needs git and PyYAML (installed above).
       - name: Run the Home screenshot workflow tests
         run: bash scripts/tests/c65-baselines/run-tests.sh
+
+      # pane #1240. The screen test's skip rule, shard setup, and final job are
+      # tested here, on the pull request's own code. Needs git and PyYAML.
+      - name: Run the screen test workflow tests
+        run: bash scripts/tests/visual-regression/run-tests.sh

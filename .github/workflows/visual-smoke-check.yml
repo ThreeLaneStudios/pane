@@ -1,140 +1,72 @@
 name: CI — Visual Smoke Check (Gate 4d)
 
+# #1240. The screen test, split into four shards. The check named
+# `sidebar-overlay-visual-regression` is the last job: it reports once per run,
+# green only when every shard passed or the run was correctly skipped. There is
+# no `paths:` filter: a workflow that never starts would leave that check
+# waiting. The Gate 4d comment job is in gate-4d-comment.yml.
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visual-regression-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  visual-smoke-check:
+  # The changed list comes from git against the PR's base commit. --no-renames
+  # lists both paths of a rename. A list that cannot be read means run.
+  visual-changes:
     runs-on: ubuntu-latest
-    # #3207 audit: this job is the only writer in the repo with zero
-    # permissions coverage — it posts/deletes Gate 4d PR comments via
-    # `gh pr comment` / `gh api ... -X DELETE`. Job-level (not
-    # workflow-level) because the second job below (sidebar-overlay-
-    # visual-regression) never writes to GitHub state and doesn't need
-    # pull-requests: write — same job-level-override pattern already used
-    # in this repo by release-publish.yml/updater-release-assets.yml for
-    # the one job out of several that needs elevated scope.
-    permissions:
-      contents: read
-      pull-requests: write
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Check Gate 4d requirement
-        run: |
-          # #3207: fail loudly, not silently, once the repo flips to a
-          # read-only GITHUB_TOKEN default. Without this, a 403 on
-          # `gh pr comment`/`gh api ... DELETE` below would be swallowed by
-          # the script's own unconditional final `exit 0` ("comment gate,
-          # not a merge blocker"), reporting green while Gate 4d quietly
-          # stopped posting/clearing comments. set -e must be above every
-          # writing call in this step so the first one that 403s halts the
-          # script instead of limping on to the explicit exit 0 at the end.
-          set -e
-          # Get changed files in this PR
-          CHANGED=$(git diff --name-only origin/main...HEAD)
-          
-          # UI paths that trigger Gate 4d
-          UI_CHANGED=$(echo "$CHANGED" | grep -E '^(src/lib/components/.*\.(svelte|css|ts)|src/lib/stores/.*\.ts)$' || true)
-          
-          if [ -z "$UI_CHANGED" ]; then
-            echo "✅ No UI files changed — Gate 4d not required"
-            exit 0
-          fi
-          
-          echo "🔍 UI files changed:"
-          echo "$UI_CHANGED"
-          echo ""
-          
-          PR_BODY="$PR_BODY_ENV"
-          
-          # Check for 4d: PASS in PR body
-          PASS_MARKER=$(echo "$PR_BODY" | grep -iE '^[[:space:]]*4d:.*PASS' || true)
-          
-          # Check for 4d-skip in PR body
-          SKIP_MARKER=$(echo "$PR_BODY" | grep -iE '^[[:space:]]*4d-skip:' || true)
-          
-          # Check for 4d walkthrough section
-          WALKTHROUGH=$(echo "$PR_BODY" | grep -iE '^## 4d walkthrough' || true)
-          
-          NEEDS_COMMENT=""
-          COMMENT_BODY=""
-          
-          if [ -n "$PASS_MARKER" ]; then
-            if [ -z "$WALKTHROUGH" ]; then
-              # PASS found but no walkthrough section — post warning, still exit 0
-              EXISTING_COMMENTS=$(gh api repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments --paginate -q '.[] | select(.body | contains("Gate 4d")) | .id' 2>/dev/null || true)
-              for cid in $EXISTING_COMMENTS; do
-                gh api repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments/$cid -X DELETE 2>/dev/null || true
-              done
-              WARN_BODY="⚠️ Gate 4d: PASS recorded without walkthrough section. Walkthroughs are required per playbook §5 for auditability.\n\nUI files changed:\n\`\`\`\n$UI_CHANGED\n\`\`\`"
-              echo -e "$WARN_BODY" | gh pr comment ${{ github.event.pull_request.number }} --body-file -
-              echo "⚠️ Gate 4d: PASS without walkthrough — warning posted"
-            else
-              echo "✅ Gate 4d: PASS with walkthrough — all good"
-            fi
-            exit 0
-          fi
-          
-          if [ -n "$SKIP_MARKER" ]; then
-            SKIP_REASON=$(echo "$PR_BODY" | sed -n '/^[[:space:]]*4d-skip:/,/^$/{ s/.*4d-skip:[[:space:]]*//; /^$/d; p; }' | tr '\n' ' ' | sed 's/ *$//')
-            REASON_LEN=${#SKIP_REASON}
-            if [ "$REASON_LEN" -lt 40 ]; then
-              COMMENT_BODY="⚠️ **Gate 4d skip justification too short** ($REASON_LEN chars, minimum 40).\n\nSkip reason: $SKIP_REASON\n\nUI files changed:\n\`\`\`\n$UI_CHANGED\n\`\`\`"
-              NEEDS_COMMENT="true"
-            else
-              # Valid skip — post visible warning comment
-              COMMENT_BODY="⚠️ **Gate 4d (Fresh-Install Visual Smoke) skipped.**\n\nReason: $SKIP_REASON\n\nUI files changed:\n\`\`\`\n$UI_CHANGED\n\`\`\`\n\nSkips are audit-trailed. If this PR introduces a visual regression, this skip is the root cause."
-              NEEDS_COMMENT="true"
-            fi
-          else
-            # No pass, no skip — needs attention
-            MISSING_ITEMS=""
-            if [ -z "$WALKTHROUGH" ]; then
-              MISSING_ITEMS="${MISSING_ITEMS}\n- [ ] Add \`## 4d walkthrough\` section listing screens/interactions to verify"
-            fi
-            MISSING_ITEMS="${MISSING_ITEMS}\n- [ ] After fresh-install smoke test, add \`4d: PASS\` to PR description"
-            MISSING_ITEMS="${MISSING_ITEMS}\n- [ ] Or add \`4d-skip: [reason, 40+ chars]\` if not applicable"
-            
-            COMMENT_BODY="📋 **Gate 4d: Fresh-Install Visual Smoke required.**\n\nThis PR touches UI files:\n\`\`\`\n$UI_CHANGED\n\`\`\`\n\n**To satisfy Gate 4d:**$MISSING_ITEMS\n\n**What Gate 4d catches:** State timing races, CSS positioning bugs, and component lifecycle issues that code review and CI miss. See playbook §5 Gate 4d.\n\n*This is an audit comment, not a merge blocker.*"
-            NEEDS_COMMENT="true"
-          fi
-          
-          if [ "$NEEDS_COMMENT" = "true" ]; then
-            # Delete any previous Gate 4d comments to avoid spam
-            EXISTING_COMMENTS=$(gh api repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments --paginate -q '.[] | select(.body | contains("Gate 4d")) | .id' 2>/dev/null || true)
-            for cid in $EXISTING_COMMENTS; do
-              gh api repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments/$cid -X DELETE 2>/dev/null || true
-            done
-            
-            # Post new comment
-            echo -e "$COMMENT_BODY" | gh pr comment ${{ github.event.pull_request.number }} --body-file -
-            echo ""
-            echo "📋 Gate 4d comment posted on PR"
-          fi
-          
-          # Always exit 0 — this is a comment gate, not a merge blocker
-          exit 0
+      - name: Decide whether the screen test needs to run
+        id: decide
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_BODY_ENV: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          export CHANGED_FILES_ERROR=""
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BASE_SHA" || true
+          fi
+          if ! git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}" > "$RUNNER_TEMP/changed-files.txt"; then
+            CHANGED_FILES_ERROR="git diff failed"
+            : > "$RUNNER_TEMP/changed-files.txt"
+          fi
+          bash scripts/ci/visual-needed.sh < "$RUNNER_TEMP/changed-files.txt" | tee -a "$GITHUB_OUTPUT"
 
-  # #3190 (C65 final): the job above is a pure PR-body text-marker check
-  # (grep for `4d: PASS`/`4d-skip:`) — it has never run a browser or
-  # asserted a pixel. This job adds that: the six-screenshot sidebar
+  # #3190 (C65 final): the Gate 4d job (gate-4d-comment.yml) is a pure
+  # PR-body text-marker check (grep for `4d: PASS`/`4d-skip:`) — it has never
+  # run a browser or asserted a pixel. This job adds that: the six-screenshot sidebar
   # overlay regression spec (tests/e2e/c65-sidebar-overlay-visual.spec.ts),
   # run via Playwright's own `toHaveScreenshot()` against committed
   # baselines, which natively fails distinctly on a MISSING baseline
   # ("no baseline to compare against") versus a DIFFERING one (pixel/byte
   # diff) — a missing-baseline run is never read as a pass. Alongside,
-  # not replacing, the text-marker job above. Vite + Playwright WebKit
+  # not replacing, that text-marker job. Vite + Playwright WebKit
   # with mocked IPC only (#3179) — never the real app binary, never
   # `cargo run`, never src-tauri/.
-  sidebar-overlay-visual-regression:
+  # #1240: four macOS machines, one quarter of the file each, one test at a
+  # time on each (playwright.config.ts keeps 1 worker on CI).
+  visual-shard:
+    needs: visual-changes
+    if: needs.visual-changes.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     # #3191 correction (C65, pass 2): was ubuntu-latest. The six committed
     # baselines are Playwright's own OS-suffixed `-webkit-darwin.png`
     # filenames (no `snapshotPathTemplate` override anywhere in
@@ -149,6 +81,7 @@ jobs:
     # section-4-enforcement.yml): #3106's checklist bars self-hosted runners
     # on `pull_request` once the repo is public.
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -202,7 +135,7 @@ jobs:
         run: npx playwright install --with-deps webkit
 
       - name: Run sidebar overlay visual regression (WebKit)
-        run: npx playwright test c65-sidebar-overlay-visual.spec.ts --project=webkit
+        run: npx playwright test c65-sidebar-overlay-visual.spec.ts --project=webkit --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=list,html
 
       # `if: always()` so a failing run's actual/expected/diff triptych
       # (and the missing-baseline case's "actual" image) is inspectable
@@ -212,8 +145,32 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: c65-sidebar-overlay-visual-report
+          name: c65-sidebar-overlay-visual-report-${{ matrix.shard }}
           path: |
             playwright-report/
             test-results/
           retention-days: 14
+
+  # `if: always()` is what makes this safe: without it a failed shard would
+  # skip this job, and GitHub counts a skipped check as passing.
+  sidebar-overlay-visual-regression:
+    needs: [visual-changes, visual-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report the screen test result
+        env:
+          CHANGES_RESULT: ${{ needs.visual-changes.result }}
+          RUN: ${{ needs.visual-changes.outputs.run }}
+          SHARD_RESULT: ${{ needs.visual-shard.result }}
+        run: |
+          echo "visual-changes=$CHANGES_RESULT run=$RUN shards=$SHARD_RESULT"
+          if [ "$CHANGES_RESULT" = "success" ] && [ "$RUN" = "true" ] && [ "$SHARD_RESULT" = "success" ]; then
+            echo "Every shard passed."
+          elif [ "$CHANGES_RESULT" = "success" ] && [ "$RUN" = "false" ] && [ "$SHARD_RESULT" = "skipped" ]; then
+            echo "Skipped: nothing that reaches the screen changed."
+          else
+            echo "::error::The screen test did not pass (visual-changes=$CHANGES_RESULT run=$RUN shards=$SHARD_RESULT)."
+            exit 1
+          fi
