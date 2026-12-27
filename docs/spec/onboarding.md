@@ -1088,7 +1088,7 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 
 **OpenClaw.** Lessons marked `Applies to OpenClaw: no` are left out of the state and passed over by next. Numbers are not changed, so the list reads 4 of 12, then 6 of 12.
 
-**Known limit.** If a start is cut off after Guide's folder is written and before its agent row is saved, the launch integrity check (§24) registers that folder as a `recovered` agent. The tour then stays `starting`, and a further start returns an error instead of making a second agent.
+**Cut off before the agent row.** If a start is cut off after Guide's folder is written and before its agent row is saved, the launch integrity check (§24.13 in `agents.md`) leaves that folder alone while the tour is `starting`. With no agent row, setup is shown again, and the next start finishes into the same folder. An edited `SOUL.md` is kept.
 
 ---
 

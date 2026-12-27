@@ -6456,7 +6456,13 @@ pub fn verify_agents_integrity_with_path(
         let _ = agent_id;
     }
 
-    // 3. Scan filesystem for agents not in database
+    // 3. Scan filesystem for agents not in database.
+    // The one exception (§24.13): the folder of a Pane Help start that was cut
+    // off before its agent row was saved. A later start finishes it (#1316).
+    let starting_tour_folder = crate::help_tour::starting_tour_folder(conn).unwrap_or_else(|e| {
+        eprintln!("[INTEGRITY §24] Could not read the help tour, recovering every folder: {}", e);
+        None
+    });
     if let Ok(entries) = std::fs::read_dir(&system_dir) {
         for entry in entries.filter_map(|e| e.ok()) {
             if !entry
@@ -6507,6 +6513,13 @@ pub fn verify_agents_integrity_with_path(
                 .unwrap_or(false);
 
             if !exists {
+                if starting_tour_folder.as_deref() == Some(folder_name.as_str()) {
+                    eprintln!(
+                        "[INTEGRITY §24] Skipping '{}': a Pane Help start has yet to finish it",
+                        folder_name
+                    );
+                    continue;
+                }
                 eprintln!(
                     "[INTEGRITY §24] Found agent directory not in database: {}",
                     folder_name
