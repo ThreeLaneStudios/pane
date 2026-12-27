@@ -76,7 +76,7 @@ Applying template T to note N:
 
 ## §32.4 Template lifecycle
 
-- **List:** the templates grid (`Cmd+Shift+T`) and the Settings → Templates tab, both existing surfaces, both fed from the `templates` table.
+- **List:** the templates grid (`Cmd+Shift+T`) and the Settings → Note templates tab, both existing surfaces, both fed from the `templates` table.
 - **Rename:** in-place UPDATE of `name` (same collision flow as §32.2.2).
 - **Edit content:** v1 has no in-place template editor. To revise a template: apply it to a note, edit, save-as-template over the same name (Overwrite). Flagged as a deliberate simplification.
 - **Delete:** hard DELETE of the row, with confirmation. No soft-delete — templates are not notes; nothing references them.

@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- The Settings tab "Templates" is now called "Note templates", so it is not confused with agent templates. (#1300)
 - New agent can start from a template: Researcher, Strategist, or Writer. A template gives the agent its Soul right away, with no setup questions. (#1288)
 - Errors on the New agent screen no longer show a server address written as host and port. (#1288)
 - A new agent no longer becomes your default agent by itself. Tick "Make this my default agent" on the New agent screen if you want it to. (#1295)
