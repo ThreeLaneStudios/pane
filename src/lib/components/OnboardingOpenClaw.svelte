@@ -271,7 +271,7 @@
 
 <style>
   .fingerprint { padding: 12px 14px; border: 1px solid #3a3a42; border-radius: 8px; background: #18181b; font-family: monospace; font-size: 13px; line-height: 1.5; word-break: break-all; color: #d4d4d8; }
-  .mismatch { margin-top: 10px; font-size: 13px; color: #f87171; }
+  button.ob-link.mismatch { margin-top: 10px; font-size: 13px; color: #f87171; }
   ol, ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
   li { margin-bottom: 6px; }
 </style>
