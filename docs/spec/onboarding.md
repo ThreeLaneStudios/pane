@@ -1074,7 +1074,7 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 
 **Start rules, in order.**
 
-1. A tour with status `starting` is finished, using its saved ids.
+1. A tour with status `starting` is finished, using its saved ids. The exception is one with no agent row, when `onboarding_completed` is `true` or `runtime_type` is `openclaw`: it is dropped, and rules 3 to 7 apply.
 2. Any other tour is returned unchanged.
 3. `onboarding_completed` is `true`: an existing install. No Guide and no tour.
 4. The default agent is an OpenClaw agent: no agent is created, the session is bound to that agent, and its Soul is not written.
@@ -1083,6 +1083,8 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 7. Otherwise Guide is created with the given provider and model (the model must not be empty), with "Make this my default agent" off. It becomes the default because no other agent exists.
 
 **Start and resume.** The tour row is saved with status `starting` and a new agent id before anything is created. Each thing is then made only if it is missing: the agent by id, Guide's Soul only into an empty `SOUL.md`, the Home session by saved id or by agent and title (it becomes the active session), and the first lesson's message under an id derived from the session. A lesson message is the "Guide says" text, then the "Try it" line. Status `active`, `greeting_sent`, and `onboarding_completed` are set together, last. At launch, `should_show_onboarding` finishes a `starting` tour before its other checks when the agent row exists; if that fails it returns the error and the tour stays `starting`. With no agent row, the other checks apply. Guide is never identified by its name, and no second agent is made for its folder.
+
+**Dropping an unfinished start (#1305).** The tour row is deleted. Its agent folder is removed only if no agent holds it, `SOUL.md` and `MEMORY.md` are empty or missing, and it holds nothing else but `IDENTITY.md` and an empty `logs` folder. A folder with any other content is kept, and the launch integrity check can then recover it as an agent. A folder that cannot be removed is logged and does not stop the start.
 
 **State.** One `ai_settings` row, key `help_tour`, JSON: version, status (`starting`, `active`, `done`, or `skipped`), agent id, session id, lesson id, and lesson number. No schema change. A value that cannot be read is an error, not "no tour". The lesson id is what counts; the number is used when an update has removed the id.
 

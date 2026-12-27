@@ -37,8 +37,8 @@ describe('NewProviderModal reads the shared provider module (#1305)', () => {
 
     const rows = screen.getAllByRole('radio');
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toHaveTextContent('Shared Name');
-    expect(rows[0]).toHaveTextContent('Shared description.');
+    expect(rows[0].textContent).toContain('Shared Name');
+    expect(rows[0].textContent).toContain('Shared description.');
   });
 
   it('takes the key link and default address from the module', async () => {
@@ -47,7 +47,7 @@ describe('NewProviderModal reads the shared provider module (#1305)', () => {
     await fireEvent.click(screen.getByRole('radio'));
     await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
-    expect(screen.getByText('Shared key link')).toBeInTheDocument();
-    expect(screen.getByLabelText('Base URL')).toHaveAttribute('placeholder', 'https://shared.example/v1');
+    expect(screen.getByText('Shared key link')).toBeTruthy();
+    expect(screen.getByLabelText('Base URL').getAttribute('placeholder')).toBe('https://shared.example/v1');
   });
 });
