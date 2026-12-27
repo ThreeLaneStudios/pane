@@ -225,6 +225,25 @@ fn message_id(session_id: &str, lesson_id: &str) -> String {
     format!("help-{session_id}-{lesson_id}")
 }
 
+/// The workspace folder name of the agent the tour holds.
+fn guide_folder(agent_id: &str) -> Result<String, String> {
+    Ok(uuid::Uuid::parse_str(agent_id)
+        .map_err(|e| format!("The saved help agent id is not valid: {e}"))?
+        .simple()
+        .to_string()
+        .to_uppercase())
+}
+
+/// The workspace folder name of a `starting` tour, or `None` when no start is
+/// waiting to be finished. The launch integrity check leaves that folder for the
+/// start to finish (`docs/spec/agents.md` §24.13).
+pub(crate) fn starting_tour_folder(conn: &Connection) -> Result<Option<String>, String> {
+    match load_tour(conn)? {
+        Some(tour) if tour.status == TourStatus::Starting => guide_folder(&tour.agent_id).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Creates Guide under the id the tour row already holds.
 fn create_guide(
     conn: &Connection,
@@ -238,13 +257,8 @@ fn create_guide(
     if runtime_type == "openclaw" {
         return Err("The help tour cannot create an OpenClaw agent".to_string());
     }
-    let workspace_path = uuid::Uuid::parse_str(agent_id)
-        .map_err(|e| format!("The saved help agent id is not valid: {e}"))?
-        .simple()
-        .to_string()
-        .to_uppercase();
-    // A start cut off between the folder and the row leaves a folder the launch
-    // integrity check registers under another id. One folder, one agent.
+    let workspace_path = guide_folder(agent_id)?;
+    // One folder, one agent.
     let taken: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM ai_agents WHERE workspace_path = ?1)",
@@ -937,20 +951,72 @@ mod tests {
         f.assert_nothing_created();
     }
 
-    /// A start cut off between Guide's folder and its row: the launch integrity
-    /// check registers the folder under another id.
-    #[test]
-    #[serial(pane_test_root)]
-    fn help_tour_never_makes_a_second_agent_for_guides_folder() {
-        let f = Fixture::new();
-        f.break_write("INSERT ON ai_agents");
-        f.start().expect_err("interrupted");
-        f.repair();
+    fn check_integrity(f: &Fixture) {
         crate::ai::ingest::verify_agents_integrity_with_path(
             &f.db().0.lock().unwrap(),
             f.root.path().to_path_buf(),
         );
-        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 1, "recovered from the folder");
+    }
+
+    /// A start cut off between Guide's folder and its row (#1316): the next
+    /// launch leaves the folder alone, shows setup, and a later start finishes.
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn help_tour_interrupted_before_the_agent_row_can_still_be_finished() {
+        let f = Fixture::new();
+        let _kc = KeychainGuard::set();
+        f.break_write("INSERT ON ai_agents");
+        f.start().expect_err("interrupted");
+        f.repair();
+
+        check_integrity(&f);
+
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0, "no recovered row");
+        assert!(f.launch().unwrap(), "setup is shown again");
+        f.start().unwrap().expect("tour");
+        f.assert_started_once();
+    }
+
+    /// The names of the agent folders on disk.
+    fn agent_folders(f: &Fixture) -> Vec<String> {
+        std::fs::read_dir(f.root.path().join(".pane/system"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect()
+    }
+
+    /// Leaves a `starting` tour with Guide's folder written and no agent row.
+    fn interrupted_before_the_row() -> (Fixture, String) {
+        let f = Fixture::new();
+        f.break_write("INSERT ON ai_agents");
+        f.start().expect_err("interrupted");
+        f.repair();
+        let folders = agent_folders(&f);
+        assert_eq!(folders.len(), 1, "{folders:?}");
+        (f, folders[0].clone())
+    }
+
+    /// An agent folder with a `SOUL.md` and no row, as a damaged database leaves.
+    fn orphan_folder(f: &Fixture, name: &str) {
+        let dir = f.root.path().join(".pane/system").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SOUL.md"), "").unwrap();
+    }
+
+    fn recovered(f: &Fixture, folder: &str) -> i64 {
+        f.count(&format!(
+            "SELECT COUNT(*) FROM ai_agents WHERE workspace_path = '{folder}' AND source = 'recovered'"
+        ))
+    }
+
+    /// Pin: passes before #1316 too. A folder another agent holds is never given
+    /// a second one.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_never_makes_a_second_agent_for_guides_folder() {
+        let (f, folder) = interrupted_before_the_row();
+        // Another agent holds the folder.
+        f.seed_agent(&folder, RUNTIME, None);
 
         let error = f.start().expect_err("the folder is already an agent's");
 
@@ -958,6 +1024,86 @@ mod tests {
         assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 1);
         assert_eq!(f.state().status, TourStatus::Starting);
         f.assert_nothing_created();
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_starting_folder_is_named_only_while_a_start_is_waiting() {
+        let f = Fixture::new();
+        let folder = || starting_tour_folder(&f.db().0.lock().unwrap());
+        assert_eq!(folder(), Ok(None), "no tour");
+
+        f.break_write("INSERT ON ai_agents");
+        f.start().expect_err("interrupted");
+        f.repair();
+        assert_eq!(folder(), Ok(Some(agent_folders(&f)[0].clone())));
+
+        f.start().unwrap();
+        assert_eq!(folder(), Ok(None), "active");
+        help_tour_skip(f.db()).unwrap();
+        assert_eq!(folder(), Ok(None), "skipped");
+
+        f.put_setting(TOUR_KEY, "not json");
+        assert!(folder().unwrap_err().contains("cannot be read"));
+        f.put_setting(
+            TOUR_KEY,
+            r#"{"version":1,"status":"starting","agent_id":"nope","session_id":null,"lesson_id":"x","lesson_number":1}"#,
+        );
+        assert!(folder().unwrap_err().contains("id is not valid"));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_finishing_after_a_cut_before_the_row_keeps_an_edited_soul() {
+        let (f, folder) = interrupted_before_the_row();
+        let soul = f.root.path().join(".pane/system").join(folder).join("SOUL.md");
+        std::fs::write(&soul, "My own Guide.").unwrap();
+
+        check_integrity(&f);
+        f.start().unwrap().expect("tour");
+
+        assert_eq!(std::fs::read_to_string(soul).unwrap(), "My own Guide.");
+    }
+
+    /// Pin: passes before #1316 too. Only the tour's own folder is left alone.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_starting_still_recovers_another_orphan_folder() {
+        let (f, _) = interrupted_before_the_row();
+        let other = "0123456789ABCDEF0123456789ABCDEF";
+        orphan_folder(&f, other);
+
+        check_integrity(&f);
+
+        assert_eq!(recovered(&f, other), 1);
+    }
+
+    /// Pin: passes before #1316 too. A finished start whose row is lost is
+    /// recovered from its folder.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_active_folder_with_no_row_is_still_recovered() {
+        let f = Fixture::new();
+        f.start().unwrap();
+        let folder = agent_folders(&f)[0].clone();
+        f.sql("DELETE FROM chat_messages_local; DELETE FROM chat_sessions; DELETE FROM ai_agents;");
+
+        check_integrity(&f);
+
+        assert_eq!(recovered(&f, &folder), 1);
+    }
+
+    /// Pin: passes before #1316 too. A tour row that cannot be read does not
+    /// stop recovery.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_unreadable_row_does_not_stop_recovery() {
+        let (f, folder) = interrupted_before_the_row();
+        f.put_setting(TOUR_KEY, "not json");
+
+        check_integrity(&f);
+
+        assert_eq!(recovered(&f, &folder), 1);
     }
 
     #[test]

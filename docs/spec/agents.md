@@ -547,6 +547,7 @@ Filesystem unchanged. **No impact on memory system** — `ai_memory`, `chat_mess
 - If DB entry exists but files missing → set `file_missing = 1` flag (never auto-delete)
 - If files return (reconnected storage) → clear `file_missing` flag
 - Recompute `soul_hash` and `memory_hash` on every integrity check
+- **One exception (#1316):** while the Pane Help tour is `starting` (`onboarding.md` §6.8), the folder of the tour's agent is not registered when it has no DB record. The interrupted start creates the record itself. The check logs the skip. Every other folder, and any other tour status, is recovered as above. If the tour row cannot be read, the error is logged and every folder is recovered
 
 **What integrity check does:**
 1. Discover new agents (orphan folders from partial creates or imports)
