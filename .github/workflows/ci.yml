@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'recipes/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'tsconfig.json'
@@ -45,6 +46,7 @@ jobs:
           filters: |
             frontend:
               - 'src/**'
+              - 'recipes/**'
               - 'package.json'
               - 'pnpm-lock.yaml'
               - 'tsconfig.json'
