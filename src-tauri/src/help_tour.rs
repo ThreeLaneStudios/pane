@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::agents::{self, CreateLocalAgentRequest};
+use crate::ai::provider::ChatMessage;
 use crate::database::{self, DbState};
 use crate::help::{self, HelpDoc, Lesson};
 
@@ -482,6 +483,14 @@ fn next(conn: &Connection, expected_lesson_id: &str) -> Result<Option<HelpTourMe
     })?;
     Ok(Some(message))
 }
+
+/// The Pane Help lesson block for this session, or `None` when it gets none.
+fn lesson_block(_conn: &Connection, _session_id: &str) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// Tells the AI which Pane Help lesson the user is on (§6.8).
+pub(crate) fn add_lesson_block(_conn: &Connection, _session_id: &str, _messages: &mut [ChatMessage]) {}
 
 fn lock<'a>(db: &'a State<DbState>) -> Result<std::sync::MutexGuard<'a, database::DbConn>, String> {
     db.0.lock()
@@ -1353,5 +1362,191 @@ mod tests {
         assert_eq!(message["lesson_id"], doc().lessons[1].id.as_str());
         assert_eq!(invoke("help_tour_skip", none)["status"], "skipped");
         drop(f);
+    }
+
+    // ---- #1302: tell the AI which lesson the user is on ----
+
+    const OTHER: &str = "another-session";
+
+    /// The system message and one question, as the chat builds them.
+    fn built(db_context: &str) -> Vec<ChatMessage> {
+        let question = ChatMessage {
+            role: "user".into(),
+            content: "What is a job?".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        };
+        crate::ai::chat::build_messages_with_context_for_runtime(
+            "You are Guide.",
+            &[question],
+            db_context,
+            false,
+            &[],
+            RUNTIME,
+        )
+    }
+
+    const CONTEXT: &str = "Currently viewing note: Plan\nThe first line.\n\nProjects: one";
+
+    /// What the lesson function makes of one built request for `session_id`,
+    /// with the request as it was.
+    fn told(f: &Fixture, session_id: &str) -> (Vec<ChatMessage>, Vec<ChatMessage>) {
+        let before = built(CONTEXT);
+        let mut after = before.clone();
+        add_lesson_block(&f.db().0.lock().unwrap(), session_id, &mut after);
+        (before, after)
+    }
+
+    fn wire(messages: &[ChatMessage]) -> String {
+        serde_json::to_string(messages).unwrap()
+    }
+
+    /// The text the block adds to the system message of `session_id`.
+    fn added(f: &Fixture, session_id: &str) -> String {
+        let (before, after) = told(f, session_id);
+        let (head, tail) = crate::ai::openrouter::split_system_cache_tail(&before[0].content);
+        let tail = tail.expect("rule 24");
+        let rest = after[0].content.strip_prefix(head).expect("the head is unchanged");
+        let block = rest.strip_suffix(tail).expect("rule 24 is still last");
+        assert_eq!(wire(&before[1..]), wire(&after[1..]), "only the system message changes");
+        block.to_string()
+    }
+
+    /// The approved text, with everything but the two framing sentences read
+    /// from the lesson file.
+    fn expected_block(openclaw: bool, current: Option<usize>) -> String {
+        let doc = doc();
+        let mut block = String::from(
+            "\n\n## Pane Help lesson doc\n\nThis is the Pane Help session. Answer questions about Pane from this doc only.",
+        );
+        for lesson in doc.lessons.iter().filter(|l| !openclaw || l.applies_to_openclaw) {
+            block += &format!(
+                "\n\n### Lesson {}: {}\n\n{}",
+                lesson.number,
+                lesson.title,
+                expected_message(lesson)
+            );
+        }
+        if let Some(number) = current {
+            block += &format!(
+                "\n\n## Current lesson\n\nThe user is on lesson {number} of {}: {}. Asking a question does not move the lesson. Only the Next button does.",
+                doc.lessons.len(),
+                doc.lessons[number - 1].title
+            );
+        }
+        block
+    }
+
+    fn started() -> (Fixture, String) {
+        let f = Fixture::new();
+        let session = f.start().unwrap().expect("tour").session_id.expect("session");
+        (f, session)
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_holds_the_whole_doc_and_the_current_lesson() {
+        let (f, session) = started();
+        assert_eq!(added(&f, &session), expected_block(false, Some(1)));
+
+        f.next(&doc().lessons[0].id).expect("lesson two");
+        assert_eq!(added(&f, &session), expected_block(false, Some(2)));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_keeps_the_doc_and_drops_the_number_after_skip_or_done() {
+        let (f, session) = started();
+        help_tour_skip(f.db()).unwrap();
+        assert_eq!(added(&f, &session), expected_block(false, None));
+
+        let (f, session) = started();
+        for lesson in &doc().lessons {
+            f.next(&lesson.id);
+        }
+        assert_eq!(f.state().status, TourStatus::Done);
+        assert_eq!(added(&f, &session), expected_block(false, None));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_for_openclaw_leaves_out_its_skipped_lessons() {
+        let f = Fixture::new();
+        f.seed_agent("oc-main", "openclaw", Some("main"));
+        let session = f.start().unwrap().expect("tour").session_id.expect("session");
+        assert!(doc().lessons.iter().any(|l| !l.applies_to_openclaw));
+
+        assert_eq!(added(&f, &session), expected_block(true, Some(1)));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_goes_only_to_the_saved_session_id() {
+        let (f, session) = started();
+        // Same agent and same title: still not the tour's session.
+        f.sql(&format!(
+            "INSERT INTO chat_sessions (id, project_id, agent_id, title, is_active)
+             SELECT '{OTHER}', project_id, agent_id, title, 0 FROM chat_sessions"
+        ));
+        assert!(!added(&f, &session).is_empty());
+
+        let (before, after) = told(&f, OTHER);
+        assert_eq!(wire(&before), wire(&after));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_is_unchanged_with_no_tour_or_a_starting_one() {
+        let (f, session) = started();
+        assert!(!added(&f, &session).is_empty());
+        let saved = f.setting(TOUR_KEY).expect("tour row");
+
+        f.put_setting(TOUR_KEY, &saved.replace("\"active\"", "\"starting\""));
+        let (before, after) = told(&f, &session);
+        assert_eq!(wire(&before), wire(&after), "starting");
+
+        f.sql("DELETE FROM ai_settings WHERE key = 'help_tour'");
+        let (before, after) = told(&f, &session);
+        assert_eq!(wire(&before), wire(&after), "no tour");
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_with_an_unreadable_row_is_sent_as_built() {
+        let (f, session) = started();
+        assert!(!added(&f, &session).is_empty());
+        f.put_setting(TOUR_KEY, "not json");
+
+        let error = lesson_block(&f.db().0.lock().unwrap(), &session)
+            .expect_err("the failure is reported, to be logged");
+        assert!(error.contains("cannot be read"), "{error}");
+        let (before, after) = told(&f, &session);
+        assert_eq!(wire(&before), wire(&after));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_with_no_system_message_is_left_alone() {
+        let (f, session) = started();
+        assert!(lesson_block(&f.db().0.lock().unwrap(), &session).unwrap().is_some());
+
+        let mut messages = built(CONTEXT).split_off(1);
+        let before = wire(&messages);
+        add_lesson_block(&f.db().0.lock().unwrap(), &session, &mut messages);
+        assert_eq!(wire(&messages), before);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_holds_no_build_material() {
+        let (f, session) = started();
+        let block = added(&f, &session);
+        assert!(block.contains("## Pane Help lesson doc"), "{block}");
+        for banned in ["On the Desk", "Build notes"] {
+            assert!(!block.contains(banned), "block holds {banned:?}");
+        }
     }
 }

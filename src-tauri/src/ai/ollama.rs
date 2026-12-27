@@ -1343,3 +1343,66 @@ mod tests {
             "tool result message must not have tool_calls");
     }
 }
+
+/// Pin (#1302), passes before the change: two assistant messages in a row
+/// (Next pressed twice) are sent as two.
+#[cfg(test)]
+mod pin_back_to_back_assistant_messages_1302 {
+    use super::*;
+
+    #[tokio::test]
+    async fn pin_ollama_sends_two_assistant_messages_as_two() {
+        let body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = body.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .match_request(move |request| {
+                *seen.lock().unwrap() = request.utf8_lossy_body().unwrap_or_default().into_owned();
+                true
+            })
+            .with_status(200)
+            .with_body("{\"message\":{\"content\":\"ok\"},\"done\":true}\n")
+            .create_async()
+            .await;
+        let message = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        };
+        let app = tauri::test::mock_app();
+
+        stream_ollama(
+            app.handle(),
+            "pin-1302",
+            &server.url(),
+            "test-model",
+            vec![
+                message("system", "sys"),
+                message("assistant", "lesson one"),
+                message("assistant", "lesson two"),
+                message("user", "a question"),
+            ],
+            &[],
+            64,
+        )
+        .await
+        .expect("mocked stream");
+
+        mock.assert_async().await;
+        let body: Value = serde_json::from_str(&body.lock().unwrap()).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                { "role": "system", "content": "sys" },
+                { "role": "assistant", "content": "lesson one" },
+                { "role": "assistant", "content": "lesson two" },
+                { "role": "user", "content": "a question" },
+            ])
+        );
+    }
+}
