@@ -16,11 +16,11 @@ const column = (status: string, label: string): Anchor[] => [
 const sessionField = (snippet: string): Anchor => ({ file: c('NewSessionSheet'), snippet: `<span class="ns-eyb">${snippet}</span>` });
 const toolLabel = (value: string, label: string): Anchor => ({ file: c('ConnectionDetail'), snippet: `<option value="${value}">${label}</option>` });
 
-/** The note's status pill: its values, and the function that writes them as words. */
-const statusPill: Anchor[] = [
+/** The note's status pill: its values, and the shared function that writes them as words. */
+const statusPill = (status: string, label: string): Anchor[] => [
   { file: c('Editor'), snippet: "{#each ['cabinet', 'todo', 'in_progress', 'review', 'done'] as s}" },
-  { file: c('Editor'), snippet: "return s.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');" },
-  { file: c('Editor'), snippet: '{formatEditorStatus(s)}' },
+  { file: c('Editor'), snippet: '{getStageLabel(s)}' },
+  { file: 'lib/utils/stageColors.ts', snippet: `case '${status}': return '${label}';` },
 ];
 
 /** Labels checked against a value in the lesson file's header, not against a screen. */
@@ -34,12 +34,11 @@ export const ANCHORS: Record<string, Anchor[]> = {
   'All Projects': [sidebar('All Projects')],
   'New Note': [{ file: c('DeskHeader'), snippet: '<span>New Note</span>' }],
   'New Sheet': [{ file: c('DeskHeader'), snippet: '<span>New Sheet</span>' }],
-  Cabinet: [...column('cabinet', 'Cabinet'), ...statusPill],
-  'To Do': column('todo', 'To Do'),
+  Cabinet: [...column('cabinet', 'Cabinet'), ...statusPill('cabinet', 'Cabinet')],
+  'To Do': [...column('todo', 'To Do'), ...statusPill('todo', 'To Do')],
   'In Progress': column('in_progress', 'In Progress'),
   Review: column('review', 'Review'),
   Done: column('done', 'Done'),
-  Todo: statusPill,
   Medium: [
     { file: c('Editor'), snippet: "{#each ['low', 'medium', 'high', 'urgent'] as p}" },
     { file: c('Editor'), snippet: '{p.charAt(0).toUpperCase() + p.slice(1)}' },

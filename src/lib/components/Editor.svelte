@@ -46,7 +46,7 @@
   import SheetStatusBar from '$lib/components/SheetStatusBar.svelte';
   import FormulaBar from '$lib/components/FormulaBar.svelte';
   import ShVersionHistoryPanel from '$lib/components/ShVersionHistoryPanel.svelte';
-  import { getStageColor } from '$lib/utils/stageColors';
+  import { getStageColor, getStageLabel } from '$lib/utils/stageColors';
   import { filterSupported } from '$lib/utils/sheetView';
 
   import * as api from '$lib/api';
@@ -591,12 +591,6 @@
     obs.observe(toolbarEl);
     return () => obs.disconnect();
   });
-
-  function formatEditorStatus(s: string): string {
-    return s.split('_').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
-  }
-
-
 
   function getEditorPriorityColor(priority: string | null | undefined): string {
     switch(priority) {
@@ -2332,13 +2326,13 @@
             style="color: {getStageColor(noteMeta.task_status)}; border-color: {getStageColor(noteMeta.task_status)}40"
             onclick={(e) => { const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); pillStatusAnchor = { top: r.bottom + 6, left: r.left }; editorStatusOpen = !editorStatusOpen; }}
           >
-            {formatEditorStatus(noteMeta.task_status || 'cabinet')}
+            {getStageLabel(noteMeta.task_status)}
           </button>
           {#if editorStatusOpen && pillStatusAnchor}
             <div class="pill-dropdown" use:fitMenuToWindow={{ x: pillStatusAnchor.left, y: pillStatusAnchor.top }} style:top="{pillStatusAnchor.top}px" style:left="{pillStatusAnchor.left}px">
               {#each ['cabinet', 'todo', 'in_progress', 'review', 'done'] as s}
                 <button class="pill-dropdown-option" class:selected={noteMeta.task_status === s} onclick={() => updateEditorMeta('task_status', s)}>
-                  {formatEditorStatus(s)}
+                  {getStageLabel(s)}
                 </button>
               {/each}
             </div>

@@ -211,7 +211,7 @@ describe('#1123 every Editor save is tracked', () => {
     // Status.
     screen.getByText('Cabinet').click();
     await flush();
-    screen.getByText('Todo').click();
+    screen.getByText('To Do').click();
     await flush();
     expect(h.invokeGates.length, 'the status change started update_note').toBe(1);
     expect(await waitIsPending(), 'status').toBe(true);
