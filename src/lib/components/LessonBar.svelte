@@ -86,7 +86,7 @@
     padding: 7px 8px 7px 14px;
     border: 1px solid var(--accent-light-border);
     border-radius: var(--radius-lg);
-    background: var(--accent-light);
+    background: rgba(0, 228, 228, 0.05);
   }
   .lesson-bar__row {
     display: flex;
@@ -102,7 +102,7 @@
   }
   .lesson-bar__skip {
     background: transparent;
-    color: var(--fg-3);
+    color: var(--fg-2);
   }
   .lesson-bar__skip:hover:not(:disabled) {
     color: var(--fg-1);
