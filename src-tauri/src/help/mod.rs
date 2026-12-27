@@ -1,6 +1,8 @@
 //! Pane Help (#1301): the bundled lesson file and Guide's Soul, compiled into
 //! the app, and the parser for the lesson file (`docs/spec/onboarding.md` §6.8).
 
+use std::collections::HashMap;
+
 pub const LESSONS_MD: &str = include_str!("lessons.md");
 pub const GUIDE_SOUL: &str = include_str!("guide-soul.md");
 
@@ -27,8 +29,198 @@ pub struct Lesson {
 }
 
 /// Reads a lesson file. An error names the header or lesson, and the field.
-pub fn parse(_text: &str) -> Result<HelpDoc, String> {
-    Ok(HelpDoc::default())
+pub fn parse(text: &str) -> Result<HelpDoc, String> {
+    let mut header: Vec<&str> = Vec::new();
+    let mut blocks: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line.strip_prefix("## Lesson ") {
+            blocks.push((number, Vec::new()));
+        } else if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line);
+        } else {
+            header.push(line);
+        }
+    }
+
+    let mut doc = parse_header(&header)?;
+    if blocks.is_empty() {
+        return Err("lesson file has no lessons".to_string());
+    }
+    for (index, (number, lines)) in blocks.iter().enumerate() {
+        let expected = index + 1;
+        if number.parse() != Ok(expected) {
+            return Err(format!(
+                "lesson number out of order: found \"{number}\" where {expected} belongs"
+            ));
+        }
+        let lesson = parse_lesson(expected, lines)?;
+        if doc.lessons.iter().any(|other| other.id == lesson.id) {
+            return Err(format!(
+                "lesson {expected}: field \"Id\" repeats \"{}\"",
+                lesson.id
+            ));
+        }
+        doc.lessons.push(lesson);
+    }
+    Ok(doc)
+}
+
+/// The values read for one header or lesson, checked against the known names.
+struct Fields<'a> {
+    place: String,
+    known: &'a [&'a str],
+    values: HashMap<&'a str, String>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(place: String, known: &'a [&'a str]) -> Self {
+        Fields {
+            place,
+            known,
+            values: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let place = &self.place;
+        let Some(&name) = self.known.iter().find(|known| **known == name) else {
+            return Err(format!("{place}: unknown field \"{name}\""));
+        };
+        if self.values.insert(name, value.trim().to_string()).is_some() {
+            return Err(format!("{place}: repeated field \"{name}\""));
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, name: &str) -> Result<String, String> {
+        let place = &self.place;
+        match self.values.remove(name) {
+            None => Err(format!("{place}: missing field \"{name}\"")),
+            Some(value) if value.is_empty() => Err(format!("{place}: empty field \"{name}\"")),
+            Some(value) => Ok(value),
+        }
+    }
+
+    /// A comma-separated list that ends with a full stop.
+    fn take_list(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let value = self.take(name)?;
+        let items: Vec<String> = value
+            .strip_suffix('.')
+            .unwrap_or(&value)
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .collect();
+        if items.iter().any(String::is_empty) {
+            return Err(format!("{}: empty item in field \"{name}\"", self.place));
+        }
+        Ok(items)
+    }
+}
+
+/// `**Name:** value`, with or without the `- ` of a list item.
+fn split_field(line: &str) -> Option<(&str, &str)> {
+    line.strip_prefix("- ")
+        .unwrap_or(line)
+        .strip_prefix("**")?
+        .split_once(":**")
+}
+
+fn parse_header(lines: &[&str]) -> Result<HelpDoc, String> {
+    const KNOWN: [&str; 4] = [
+        "Session name",
+        "Agent name",
+        "Agent description",
+        "Lesson list page title",
+    ];
+    let mut fields = Fields::new("header".to_string(), &KNOWN);
+    for line in lines.iter().filter(|line| !line.trim().is_empty()) {
+        let (name, value) =
+            split_field(line).ok_or_else(|| format!("header: unknown line \"{line}\""))?;
+        fields.add(name, value)?;
+    }
+    Ok(HelpDoc {
+        session_name: fields.take("Session name")?,
+        agent_name: fields.take("Agent name")?,
+        agent_description: fields.take("Agent description")?,
+        list_title: fields.take("Lesson list page title")?,
+        lessons: Vec::new(),
+    })
+}
+
+fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
+    const GUIDE_SAYS: &str = "Guide says";
+    const TEMPLATES: &str = "Templates named";
+    const KNOWN: [&str; 8] = [
+        "Id",
+        "Title",
+        "Subtitle",
+        "Applies to OpenClaw",
+        GUIDE_SAYS,
+        "Try it",
+        "Menu labels named",
+        TEMPLATES,
+    ];
+    let mut fields = Fields::new(format!("lesson {number}"), &KNOWN);
+    // The "Guide says" text while it is being read. "Try it" ends it.
+    let mut body: Option<Vec<&str>> = None;
+    for &line in lines {
+        let field = split_field(line);
+        if let Some(text) = body.as_mut() {
+            match field {
+                Some(("Try it", _)) => {
+                    fields.add(GUIDE_SAYS, &text.join("\n"))?;
+                    body = None;
+                }
+                // A bold lead-in in a bullet is lesson text. One that starts
+                // the line is a field that does not belong here.
+                Some((name, _)) if line.starts_with("**") => {
+                    return Err(format!(
+                        "lesson {number}: unknown field \"{name}\" before \"Try it\" ends \"Guide says\""
+                    ));
+                }
+                _ => {
+                    text.push(line);
+                    continue;
+                }
+            }
+        }
+        if line == "**Guide says**" {
+            body = Some(Vec::new());
+        } else if let Some((name, value)) = field {
+            fields.add(name, value)?;
+        } else if !line.trim().is_empty() {
+            return Err(format!("lesson {number}: unknown line \"{line}\""));
+        }
+    }
+    if body.is_some() {
+        return Err(format!("lesson {number}: missing field \"Try it\""));
+    }
+
+    let applies_to_openclaw = match fields.take("Applies to OpenClaw")?.as_str() {
+        "yes" => true,
+        "no" => false,
+        other => {
+            return Err(format!(
+                "lesson {number}: field \"Applies to OpenClaw\" must be yes or no, not \"{other}\""
+            ))
+        }
+    };
+    let templates = if fields.values.contains_key(TEMPLATES) {
+        fields.take_list(TEMPLATES)?
+    } else {
+        Vec::new()
+    };
+    Ok(Lesson {
+        number,
+        id: fields.take("Id")?,
+        title: fields.take("Title")?,
+        subtitle: fields.take("Subtitle")?,
+        applies_to_openclaw,
+        guide_says: fields.take(GUIDE_SAYS)?,
+        try_it: fields.take("Try it")?,
+        menu_labels: fields.take_list("Menu labels named")?,
+        templates,
+    })
 }
 
 #[cfg(test)]
@@ -79,8 +271,8 @@ mod tests {
                 title: "A title".into(),
                 subtitle: "A subtitle".into(),
                 applies_to_openclaw: true,
-                guide_says: "First line.\n\n- **Bold:** a bullet with “quotes” and it’s apostrophe."
-                    .into(),
+                guide_says:
+                    "First line.\n\n- **Bold:** a bullet with “quotes” and it’s apostrophe.".into(),
                 try_it: "ask “Hello”".into(),
                 menu_labels: vec!["Home".into(), "Save & Test".into()],
                 templates: vec![],
@@ -106,7 +298,10 @@ mod tests {
         ("Subtitle", "- **Subtitle:** A subtitle\n"),
         ("Applies to OpenClaw", "- **Applies to OpenClaw:** yes\n"),
         ("Try it", "**Try it:** ask “Hello”\n"),
-        ("Menu labels named", "**Menu labels named:** Home, Save & Test.\n"),
+        (
+            "Menu labels named",
+            "**Menu labels named:** Home, Save & Test.\n",
+        ),
     ];
 
     #[test]
@@ -114,7 +309,10 @@ mod tests {
         let good = format!("{HEADER}{}", lesson(1, "one"));
         for (name, line) in FIELDS {
             let label = &line[..line.find(":**").unwrap() + 3];
-            for broken in [good.replace(line, ""), good.replace(line, &format!("{label}\n"))] {
+            for broken in [
+                good.replace(line, ""),
+                good.replace(line, &format!("{label}\n")),
+            ] {
                 assert_ne!(broken, good);
                 let error = error_for(&broken);
                 assert!(
@@ -129,10 +327,7 @@ mod tests {
     fn help_parser_rejects_missing_or_empty_guide_says() {
         let good = format!("{HEADER}{}", lesson(1, "one"));
         let body = "\nFirst line.\n\n- **Bold:** a bullet with “quotes” and it’s apostrophe.\n";
-        for broken in [
-            good.replace("**Guide says**\n", ""),
-            good.replace(body, ""),
-        ] {
+        for broken in [good.replace("**Guide says**\n", ""), good.replace(body, "")] {
             assert_ne!(broken, good);
             let error = error_for(&broken);
             assert!(error.contains("lesson 1"), "{error}");
@@ -145,7 +340,10 @@ mod tests {
         for line in HEADER.split_inclusive('\n') {
             let name = &line[4..line.find(":**").unwrap()];
             let label = &line[..line.find(":**").unwrap() + 3];
-            for header in [HEADER.replace(line, ""), HEADER.replace(line, &format!("{label}\n"))] {
+            for header in [
+                HEADER.replace(line, ""),
+                HEADER.replace(line, &format!("{label}\n")),
+            ] {
                 let error = error_for(&format!("{header}{}", lesson(1, "one")));
                 assert!(
                     error.contains("header") && error.contains(name),
@@ -159,30 +357,60 @@ mod tests {
     fn help_parser_rejects_unknown_fields() {
         let good = format!("{HEADER}{}", lesson(1, "one"));
         for (broken, place) in [
-            (good.replacen("- **Id:**", "- **Colour:** red\n- **Id:**", 1), "lesson 1"),
-            (good.replace("First line.\n", "First line.\n**On the Desk:** a list\n"), "lesson 1"),
-            (good.replace("\n**Try it:**", "\n**Build notes:** internal\n\n**Try it:**"), "lesson 1"),
+            (
+                good.replacen("- **Id:**", "- **Colour:** red\n- **Id:**", 1),
+                "lesson 1",
+            ),
+            (
+                good.replace("First line.\n", "First line.\n**On the Desk:** a list\n"),
+                "lesson 1",
+            ),
+            (
+                good.replace(
+                    "\n**Try it:**",
+                    "\n**Build notes:** internal\n\n**Try it:**",
+                ),
+                "lesson 1",
+            ),
             (good.clone() + "\n**On the Desk:** a list\n", "lesson 1"),
-            (good.replacen("- **Agent name:**", "- **Colour:** red\n- **Agent name:**", 1), "header"),
+            (
+                good.replacen(
+                    "- **Agent name:**",
+                    "- **Colour:** red\n- **Agent name:**",
+                    1,
+                ),
+                "header",
+            ),
         ] {
             assert_ne!(broken, good);
             let error = error_for(&broken);
-            assert!(error.contains(place) && error.contains("unknown"), "{error}");
+            assert!(
+                error.contains(place) && error.contains("unknown"),
+                "{error}"
+            );
         }
     }
 
     #[test]
     fn help_parser_rejects_a_repeated_field() {
-        let text = format!("{HEADER}{}", lesson(1, "one"))
-            .replace("- **Title:** A title\n", "- **Title:** A title\n- **Title:** Again\n");
+        let text = format!("{HEADER}{}", lesson(1, "one")).replace(
+            "- **Title:** A title\n",
+            "- **Title:** A title\n- **Title:** Again\n",
+        );
         let error = error_for(&text);
-        assert!(error.contains("lesson 1") && error.contains("Title"), "{error}");
+        assert!(
+            error.contains("lesson 1") && error.contains("Title"),
+            "{error}"
+        );
     }
 
     #[test]
     fn help_parser_rejects_a_duplicate_id() {
         let error = error_for(&format!("{HEADER}{}{}", lesson(1, "one"), lesson(2, "one")));
-        assert!(error.contains("lesson 2") && error.contains("Id"), "{error}");
+        assert!(
+            error.contains("lesson 2") && error.contains("Id"),
+            "{error}"
+        );
     }
 
     #[test]

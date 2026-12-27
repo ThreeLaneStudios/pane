@@ -1042,6 +1042,29 @@ Multi-machine sync is not a shipping feature. The account/sync engine that would
 
 ---
 
+### 6.8 Pane Help lesson file (#1301)
+
+The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. No screen or command shows them yet.
+
+**File format.** Four header values come first, one list item each: `Session name`, `Agent name`, `Agent description`, and `Lesson list page title`. Each lesson follows under `## Lesson N`, numbered from 1 in order:
+
+| Field | Written as | Rule |
+|---|---|---|
+| Id | `- **Id:**` | Unique in the file |
+| Title | `- **Title:**` | |
+| Subtitle | `- **Subtitle:**` | |
+| Applies to OpenClaw | `- **Applies to OpenClaw:**` | `yes` or `no` only |
+| Guide says | `**Guide says**` on its own line, then the text | Ends at `Try it`. Kept as written |
+| Try it | `**Try it:**` | One line |
+| Menu labels named | `**Menu labels named:**` | Comma-separated, ends with a full stop |
+| Templates named | `**Templates named:**` | Optional. Same list form |
+
+The parser rejects a missing or empty required field, an unknown or repeated field, a duplicate id, and numbers out of order, and it names the header or lesson and the field. Lesson counts come from the parsed list. Notes for the build are never put in a bundled file.
+
+**Label rule.** Every label in `Menu labels named` must be an app label as the app shows it. `src/lib/helpLessonLabels.table.ts` records, for each one, the file and exact snippet that shows it, in a file the app renders, and `src/lib/helpLessonLabels.test.ts` fails when a label has no entry, an entry is unused, or a snippet is gone. A label that is the session name is checked against the header. The only label allowed to be pending is `Next`, which belongs to the lesson bar (#1304). Names in `Templates named` must be agent templates the app offers. `CI — Frontend` watches `src-tauri/src/help/**`, so a lesson-only change runs this test.
+
+---
+
 ## End of §6 replacement.
 
 ---
