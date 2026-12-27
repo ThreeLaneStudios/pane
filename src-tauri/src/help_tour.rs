@@ -1205,6 +1205,98 @@ mod tests {
         }
     }
 
+    fn guide_dir(f: &Fixture, folder: &str) -> PathBuf {
+        f.root.path().join(".pane/system").join(folder)
+    }
+
+    /// #1305: setup finished some other way, so the cut-off start is dropped.
+    /// Guide is not made later, by a start or by the launch integrity check.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_leftover_starting_tour_is_dropped_once_setup_is_complete() {
+        for model in [MODEL, ""] {
+            let (f, folder) = interrupted_before_the_row();
+            f.put_setting("onboarding_completed", "true");
+
+            let started = help_tour_start(RUNTIME.into(), model.into(), f.db()).unwrap();
+
+            assert!(started.is_none());
+            assert_eq!(f.setting(TOUR_KEY), None);
+            assert!(!guide_dir(&f, &folder).exists(), "the empty folder is removed");
+            check_integrity(&f);
+            assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0);
+            assert_eq!(f.count("SELECT COUNT(*) FROM chat_sessions"), 0);
+        }
+    }
+
+    /// #1305: a cut-off start, then OpenClaw. The unusable row is dropped and
+    /// the session is bound to the OpenClaw agent.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_interrupted_start_then_openclaw_binds_the_openclaw_agent() {
+        let (f, folder) = interrupted_before_the_row();
+        f.seed_agent("oc-main", "openclaw", Some("main"));
+
+        let state = help_tour_start("openclaw".into(), String::new(), f.db())
+            .unwrap()
+            .expect("tour");
+
+        assert_eq!(state.agent_id, "oc-main");
+        assert_eq!(state.status, TourStatus::Active);
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM chat_sessions"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM chat_messages_local"), 1);
+        assert!(!guide_dir(&f, &folder).exists(), "the empty folder is removed");
+    }
+
+    /// #1305: with no OpenClaw agent the start still fails, but the unusable row
+    /// is gone, so the next start with a provider works.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_interrupted_start_then_openclaw_with_no_agent_recovers() {
+        let (f, _) = interrupted_before_the_row();
+
+        let error = help_tour_start("openclaw".into(), String::new(), f.db())
+            .expect_err("there is no agent to use");
+
+        assert!(error.contains("no OpenClaw agent"), "{error}");
+        assert_eq!(f.setting(TOUR_KEY), None);
+        f.start().unwrap().expect("tour");
+        f.assert_started_once();
+    }
+
+    /// #1305: a folder that holds anything is never removed.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_dropping_a_start_keeps_a_folder_with_content() {
+        for file in ["SOUL.md", "MEMORY.md", "RULES.md", "logs/2026-01-01.md"] {
+            let (f, folder) = interrupted_before_the_row();
+            let path = guide_dir(&f, &folder).join(file);
+            std::fs::write(&path, "Mine.").unwrap();
+            f.put_setting("onboarding_completed", "true");
+
+            assert!(f.start().unwrap().is_none());
+
+            assert_eq!(f.setting(TOUR_KEY), None, "{file}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "Mine.");
+            assert!(guide_dir(&f, &folder).join("IDENTITY.md").exists(), "{file}");
+        }
+    }
+
+    /// #1305: a folder another agent holds is left as it is.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_dropping_a_start_keeps_another_agents_folder() {
+        let (f, folder) = interrupted_before_the_row();
+        f.seed_agent(&folder, RUNTIME, None);
+        f.put_setting("onboarding_completed", "true");
+
+        assert!(f.start().unwrap().is_none());
+
+        assert_eq!(f.setting(TOUR_KEY), None);
+        assert!(guide_dir(&f, &folder).join("SOUL.md").exists());
+    }
+
     #[test]
     #[serial(pane_test_root)]
     fn help_tour_next_advances_once_for_each_lesson_id() {
