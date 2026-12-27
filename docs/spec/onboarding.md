@@ -1044,7 +1044,7 @@ Multi-machine sync is not a shipping feature. The account/sync engine that would
 
 ### 6.8 Pane Help lesson file (#1301)
 
-The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. The tour commands below read them. The lesson list page calls `help_tour_state` (below); no screen calls the other commands yet.
+The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. The tour commands below read them. The lesson list page calls `help_tour_state`, and the lesson bar calls `help_tour_next` and `help_tour_skip` (both below). No screen calls `help_tour_start` yet.
 
 **File format.** Four header values come first, one list item each: `Session name`, `Agent name`, `Agent description`, and `Lesson list page title`. Each lesson follows under `## Lesson N`, numbered from 1 in order:
 
@@ -1061,7 +1061,7 @@ The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/les
 
 The parser rejects a missing or empty required field, an unknown or repeated field, a duplicate id, and numbers out of order, and it names the header or lesson and the field. Lesson counts come from the parsed list. Notes for the build are never put in a bundled file.
 
-**Label rule.** Every label in `Menu labels named` must be an app label as the app shows it. `src/lib/helpLessonLabels.table.ts` records, for each one, the file and exact snippet that shows it, in a file the app renders, and `src/lib/helpLessonLabels.test.ts` fails when a label has no entry, an entry is unused, or a snippet is gone. A label that is the session name is checked against the header. The only label allowed to be pending is `Next`, which belongs to the lesson bar (#1304). Names in `Templates named` must be agent templates the app offers. `CI — Frontend` watches `src-tauri/src/help/**`, so a lesson-only change runs this test.
+**Label rule.** Every label in `Menu labels named` must be an app label as the app shows it. `src/lib/helpLessonLabels.table.ts` records, for each one, the file and exact snippet that shows it, in a file the app renders, and `src/lib/helpLessonLabels.test.ts` fails when a label has no entry, an entry is unused, or a snippet is gone. A label that is the session name is checked against the header. No label is pending: `Next` is anchored in the lesson bar. Names in `Templates named` must be agent templates the app offers. `CI — Frontend` watches `src-tauri/src/help/**`, so a lesson-only change runs this test.
 
 **Tour commands** (`src-tauri/src/help_tour.rs`). Lesson text, the session title, the agent's name and description, and lesson counts come from the lesson file. No command takes a key or calls a model.
 
@@ -1099,6 +1099,15 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 - A tour that cannot be read is logged under `[HELP-TOUR]`, and the message is sent without the block. Chat does not fail.
 
 **Lesson list page (#1303).** `GettingStarted.svelte` draws the state on the Desk, read through `stores/helpTour.ts` when the app starts and when the page is shown. The tour commands emit no event, so what changes the tour reads it again. The title and every lesson's number, title, and subtitle come from the state. The band shows the title and, at the right, "Lesson N of M" (M is the file's lesson count), or when the tour is `done`, "All M lessons done", or "All lessons done" when fewer lessons apply. Below are a progress line (done lessons over listed lessons) and one row for each listed lesson. A done lesson has a tick in place of its number and "Done"; the current one reads "You are here", also after Skip. The rows are not controls. With no tour the page says "No lessons to show." and has no title; a read that fails shows its error. Nothing opens the page yet (#1304).
+
+**Lesson bar (#1304).** `LessonBar.svelte` sits above the message box, under the read-only notice when there is one. It shows only while the tour is `active` and the open session is the tour's saved session, found by id and never by title. It reads "Lesson N of M" (M is the file's lesson count), with Skip and Next. On the last lesson that applies, the button reads "Finish" and there is no Skip. Neither button calls a model, and asking a question leaves the bar where it is.
+
+- Next calls `help_tour_next` with the current lesson id. The returned message is added to the chat once, without reloading the session. If the user sent a question while the lesson was being saved, the question and its reply stay after the lesson.
+- Next is off while the AI is answering or reconnecting. Skip stays on.
+- One call runs at a time, so a double click moves one lesson. After every call the tour is read again.
+- A call or read that fails shows its error in the bar.
+
+**Earlier lessons.** In the tour's session, each lesson message before the current lesson is one line, "Lesson N, title". A click opens it under that line, and another click closes it. This also holds after the tour is `skipped`, and after it is `done`, when the last lesson stays open.
 
 ---
 

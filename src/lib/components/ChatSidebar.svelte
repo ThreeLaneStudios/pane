@@ -30,6 +30,8 @@
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
+  import LessonBar from './LessonBar.svelte';
+  import { helpTour } from '$lib/stores/helpTour';
   import { sessionStore } from '$lib/stores/sessionStore';
   import { openSessionRecord, syncOpenSessionRecord } from '$lib/stores/openSessionRecord';
   import { HOME_PROJECT_ID, refreshSessionGroups } from '$lib/stores/sessionGroups';
@@ -144,6 +146,36 @@
   let messages = $derived(
     allMessages.filter(m => m.thread_id === $activeChatThreadId)
   );
+
+  // #1304: in the tour's session, every lesson before the current one is drawn as its title line.
+  let lessonLines = $derived.by(() => {
+    const tour = $helpTour.tour;
+    if (!tour || tour.session_id !== $activeChatThreadId) return undefined;
+    return new Map(
+      tour.lessons
+        .filter((l) => l.number < tour.lesson_number)
+        .map((l) => [`help-${tour.session_id}-${l.id}`, `Lesson ${l.number}, ${l.title}`])
+    );
+  });
+
+  /**
+   * #1304: shows the lesson `help_tour_next` saved, without reloading (that would reset paging).
+   * A question sent while the lesson was being saved stays last with its reply: the send and the
+   * empty-reply retry both take the thread's last message to be the user's.
+   */
+  function addLesson(lesson: api.HelpTourMessage) {
+    if (allMessages.some((m) => m.id === lesson.id)) return;
+    const message: ChatMessage = {
+      id: lesson.id, thread_id: lesson.session_id, role: 'assistant',
+      content: lesson.content, created_at: new Date().toISOString(),
+    };
+    const asked = replyOf(lesson.session_id).isStreaming
+      ? allMessages.map((m) => m.thread_id === lesson.session_id && m.role === 'user').lastIndexOf(true)
+      : -1;
+    allMessages = asked < 0
+      ? [...allMessages, message]
+      : [...allMessages.slice(0, asked), message, ...allMessages.slice(asked)];
+  }
 
   // True when there's an active session with no messages yet — shows fresh-session hint in ChatPanel.
   let isFreshSession = $derived(
@@ -1638,8 +1670,17 @@
         ? `Reconnecting… (attempt ${reply.attempt} of 5)`
         : ''}
       {isFreshSession}
+      {lessonLines}
       {jobAwareHint}
-    />
+    >
+      {#snippet lessonBar()}
+        <LessonBar
+          sessionId={$activeChatThreadId}
+          replying={reply.isStreaming || reply.reconnect === 'reconnecting'}
+          onLesson={addLesson}
+        />
+      {/snippet}
+    </ChatPanel>
 </div>
 
 <style>

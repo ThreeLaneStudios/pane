@@ -237,7 +237,7 @@ describe('Next', () => {
     };
     await fireEvent.click(nextButton()!);
     await waitFor(() => expect(bar()!.querySelector('[role="alert"]')!.textContent).toContain('Failed to save the lesson message'));
-    expect(nextButton()!.disabled).toBe(false);
+    await waitFor(() => expect(nextButton()!.disabled).toBe(false));
     next = null;
     await fireEvent.click(nextButton()!);
     await waitFor(() => expect(bar()!.textContent).toContain('Lesson 4 of 6'));

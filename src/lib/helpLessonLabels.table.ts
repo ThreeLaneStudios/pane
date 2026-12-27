@@ -23,17 +23,13 @@ const statusPill: Anchor[] = [
   { file: c('Editor'), snippet: '{formatEditorStatus(s)}' },
 ];
 
-/** Labels that belong to a screen that does not exist yet, by the issue that builds it. */
-export const PENDING: Record<string, string> = {
-  Next: '#1304',
-};
-
 /** Labels checked against a value in the lesson file's header, not against a screen. */
 export const FROM_HEADER: Record<string, string> = {
   'Pane Help': 'Session name',
 };
 
 export const ANCHORS: Record<string, Anchor[]> = {
+  Next: [{ file: c('LessonBar'), snippet: "{isLast ? 'Finish' : 'Next'}" }],
   Home: [sidebar('Home'), { file: 'lib/utils/sessionGroupOptions.ts', snippet: "HOME_OPTION_LABEL = 'Home'" }],
   'All Projects': [sidebar('All Projects')],
   'New Note': [{ file: c('DeskHeader'), snippet: '<span>New Note</span>' }],
