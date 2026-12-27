@@ -1014,6 +1014,65 @@ mod per_provider_redirect_tests {
         assert_eq!(anthropic_api_base(), "http://127.0.0.1:18333");
     }
 
+    /// Pin (#1302), passes before the change: two assistant messages in a row
+    /// (Next pressed twice) are sent as two, not merged.
+    #[tokio::test]
+    #[serial(pane_test_base_url_env)]
+    async fn pin_two_assistant_messages_in_a_row_are_sent_as_two() {
+        let body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = body.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/v1/messages")
+            .match_request(move |request| {
+                *seen.lock().unwrap() = request.utf8_lossy_body().unwrap_or_default().into_owned();
+                true
+            })
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: {\"type\":\"message_stop\"}\n\n")
+            .create_async()
+            .await;
+        let _guard = EnvVarGuard::set("PANE_TEST_ANTHROPIC_BASE_URL", &server.url());
+        let message = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        };
+        let app = tauri::test::mock_app();
+
+        stream_anthropic(
+            app.handle(),
+            "pin-1302",
+            "dummy-key",
+            "test-model",
+            vec![
+                message("system", "sys"),
+                message("assistant", "lesson one"),
+                message("assistant", "lesson two"),
+                message("user", "a question"),
+            ],
+            &[],
+            64,
+        )
+        .await
+        .expect("mocked stream");
+
+        mock.assert_async().await;
+        let body: Value = serde_json::from_str(&body.lock().unwrap()).unwrap();
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[0], json!({ "role": "assistant", "content": "lesson one" }));
+        assert_eq!(sent[1]["role"], "assistant");
+        // The second-to-last message carries the cache marker.
+        assert_eq!(sent[1]["content"][0]["text"], "lesson two");
+        assert_eq!(sent[2]["role"], "user");
+    }
+
     #[test]
     #[serial(pane_test_base_url_env)]
     fn anthropic_api_base_default_unchanged_when_unset() {

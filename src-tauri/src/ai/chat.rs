@@ -15668,14 +15668,21 @@ You are running on {}.",
         // be sent on the wire) replaces the old `&dispatch_cfg.runtime_type` parameter
         // — the prompt now renders literally what's being sent, not a second
         // same-runtime re-derivation of what tools "should" exist.
-        build_messages_with_context_for_runtime(
+        let mut built = build_messages_with_context_for_runtime(
             &effective_system,
             &messages,
             &db_context,
             is_workshop_session,
             &tools,
             &dispatch_cfg.runtime_type,
-        )
+        );
+        // #1302: in the Pane Help session, the AI is told the lessons and which
+        // one the user is on. A failure never stops the chat.
+        match db.0.lock() {
+            Ok(conn) => crate::help_tour::add_lesson_block(&conn, &session_id_str, &mut built),
+            Err(e) => eprintln!("[HELP-TOUR] The lesson doc was left out of the prompt: {e}"),
+        }
+        built
     };
 
     // Debug: log which messages have attachment_ids
@@ -24790,6 +24797,29 @@ mod consent_card_model_context_tests_553_4c2 {
         let kept = drop_consent_card_rows(&conn, sent).expect("filter");
         let contents: Vec<&str> = kept.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(contents, vec!["hi", "new message"]);
+    }
+
+    /// #1302: no test drives `ai_chat_stream`, so its wiring is read from the
+    /// source. The lesson block goes into the finished system message, in the
+    /// branch that builds one, and before the size log and the budget count it.
+    #[test]
+    fn ai_chat_stream_adds_the_lesson_block_after_the_builder_and_before_the_budget() {
+        let src = include_str!("chat.rs");
+        let start = src.find(&["pub async fn ", "ai_chat_stream("].concat()).expect("ai_chat_stream exists");
+        let end = src.find(&["\npub(crate) fn ", "is_compaction_summary"].concat()).expect("the next function");
+        let body = &src[start..end];
+        let at = |needle: &[&str]| {
+            let needle = needle.concat();
+            body.find(&needle).unwrap_or_else(|| panic!("ai_chat_stream must contain {needle}"))
+        };
+
+        let lightweight = at(&["let full_messages = if ", "is_lightweight || is_compaction {"]);
+        let build = at(&["build_messages_with_context_", "for_runtime("]);
+        let add = at(&["help_tour::add_lesson_", "block(&conn, &session_id_str, &mut built)"]);
+        let size_log = at(&["format_prompt_", "size_line("]);
+        let budget = at(&["context_budget::apply_", "budget("]);
+        assert!(lightweight < build && build < add, "after the builder, in its branch");
+        assert!(add < size_log && add < budget, "counted by the size log and the budget");
     }
 
     /// `ai_chat_stream` runs that filter on the history it is given, before

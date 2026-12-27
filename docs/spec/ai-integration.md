@@ -4071,6 +4071,7 @@ what would let someone actually check that on a live account).
 **Cached:**
 - The system message up to rule 24 (~11K tokens) - stable across the conversation while the daily log, open note, memory, and summary do not change
 - Chat history up to the last message (~0-53K tokens) - stable between consecutive requests within the same minute and inside a tool loop
+- In the Pane Help session only (#1302), the lesson block (about 3,500 tokens), at the end of the system message's head: after the workspace context and before rule 24. It changes when the current lesson or the tour status changes. §6.8 in `onboarding.md` has its rules
 
 **Not cached:**
 - Rule 24, the date and local time - changes every minute, and is the last text of the system message
