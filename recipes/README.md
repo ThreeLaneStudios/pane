@@ -49,3 +49,5 @@ public so you can run it on yourself first.
 Recipes are community-submitted and reviewed before merge, but review
 reduces risk, it doesn't eliminate it. Read any recipe fully before running
 it. You run recipes at your own risk.
+
+This line is a proof change for the recipe-only CI path filter and will not be merged.
