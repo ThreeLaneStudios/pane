@@ -196,13 +196,13 @@ describe('A — the provider dropdown offers connected runtimes only', () => {
     expect(await providerOptions(container)).toEqual(['anthropic']);
   });
 
-  it('shows the three fields in order: Name, Provider, Model, with no step dots', async () => {
+  it('shows the fields in order: template, Name, Provider, Model, with no step dots', async () => {
     mockModels();
     const { container } = await renderOverlay([makeConn()]);
 
     expect(container.querySelector('h1')?.textContent).toBe('New agent');
     expect(Array.from(container.querySelectorAll('.agent-field-label')).map((l) => l.textContent)).toEqual([
-      'Name', 'Provider', 'Model',
+      'Start from a template', 'Name', 'Provider', 'Model',
     ]);
     expect(container.textContent).toContain("This can't be changed later.");
     expect(container.querySelector('.agent-create-step-dot')).toBeNull();

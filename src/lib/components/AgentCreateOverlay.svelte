@@ -4,8 +4,9 @@
   Pattern: Reuses onboarding-overlay / onboarding-center structure (Onboarding.svelte)
 
   Steps (#1288):
-    setup   — one screen: Name, Provider, Model, then Create
-    seeding — seeding chooser (after name-commit)
+    setup    — one screen: template, Name, Provider, Model, then Create
+    seeding  — seeding chooser (after name-commit, from scratch)
+    template — Soul write, then the ready screen (after name-commit, from a template)
 
   Entry point: Settings → "+ New agent".
 
@@ -32,6 +33,7 @@
   import WorkshopReview from './WorkshopReview.svelte';
   import SearchableModelSelect from './SearchableModelSelect.svelte';
   import SearchableSelect from './SearchableSelect.svelte';
+  import { agentTemplates, type AgentTemplate } from '$lib/agentTemplates';
   import { sessionStore } from '$lib/stores/sessionStore';
   import { openSessionInChat } from '$lib/services/openInChat';
 
@@ -45,7 +47,7 @@
   } = $props();
 
   // ── Step state ───────────────────────────────────────────────────────────
-  let step = $state<'setup' | 'seeding'>('setup');
+  let step = $state<'setup' | 'seeding' | 'template'>('setup');
 
   // ── Setup: Provider and Model (#1288, agents.md §24.10.1) ────────────────
   // Design ruling (README-group-b.md "The model these surfaces express" #2):
@@ -89,7 +91,13 @@
   /** An error message fit for this screen, which never shows an endpoint. */
   function screenError(e: any): string {
     const message: string = e?.message || String(e);
-    return message.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s)"']+/gi, '(address hidden)');
+    return message
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s)"']+/gi, '(address hidden)')
+      // A bare host:port. The port needs two digits, so a model tag like "gemma:27b" stays.
+      .replace(
+        /(\[[0-9a-f:]+\]|\b(?:(?:\d{1,3}\.){3}\d{1,3}|(?=[\w.-]*[a-z])[\w-]+(?:\.[\w-]+)*)):\d{2,5}(?!\w)/gi,
+        '(address hidden)'
+      );
   }
 
   /** The default agent's model, if it belongs to `runtimeType` and was fetched. */
@@ -153,6 +161,21 @@
   // use instead of onMount for a single fire-once async load (Svelte 5 <script> body
   // runs once).
   loadRuntimeOptions();
+
+  // ── Setup: Template (#1288) ──────────────────────────────────────────────
+  const SCRATCH_LABEL = 'Start from scratch';
+  const templateItems = [{ id: '' }, ...agentTemplates.map((t) => ({ id: t.name }))];
+  let selectedTemplate = $state<AgentTemplate | null>(null);
+  // The name a template put in the field; '' once the user has typed there.
+  let prefill = '';
+
+  function handlePickTemplate(id: string) {
+    selectedTemplate = agentTemplates.find((t) => t.name === id) ?? null;
+    if (agentName.trim() && agentName !== prefill) return;
+    prefill = selectedTemplate?.name ?? '';
+    agentName = prefill;
+    checkName();
+  }
 
   // ── Setup: Name ──────────────────────────────────────────────────────────
   let agentName = $state('');
@@ -223,6 +246,12 @@
 
   // ── Setup: Name collision ────────────────────────────────────────────────
   function handleNameInput() {
+    prefill = '';
+    checkName();
+  }
+
+  /** Debounced collision check of whatever the Name field now holds. */
+  function checkName() {
     nameError = '';
     if (collisionDebounceTimer) clearTimeout(collisionDebounceTimer);
     if (!agentName.trim()) return;
@@ -246,6 +275,7 @@
 
     creating = true;
     createError = '';
+    const template = selectedTemplate;
     try {
       const agent = await createLocalAgent({
         name: agentName.trim(),
@@ -260,7 +290,13 @@
       // §24.7B: dispatch agent-switched so chat panel refreshes
       window.dispatchEvent(new CustomEvent('pane-agent-switched'));
       window.dispatchEvent(new CustomEvent('pane-agent-created', { detail: { agent } }));
-      step = 'seeding';
+      if (template) {
+        step = 'template';
+        templateSoul = template.soul;
+        void saveTemplateSoul();
+      } else {
+        step = 'seeding';
+      }
     } catch (e: any) {
       const msg = e?.message || String(e);
       if (msg.includes('already exists')) {
@@ -271,6 +307,24 @@
       }
     } finally {
       creating = false;
+    }
+  }
+
+  // ── Template: write the Soul, then the ready screen ──────────────────────
+  // The agent already exists here, so a retry writes the Soul and nothing else.
+  let templateSoul = '';
+  let soulStatus = $state<'saving' | 'saved' | 'failed'>('saving');
+  let soulError = $state('');
+
+  async function saveTemplateSoul() {
+    soulStatus = 'saving';
+    try {
+      await writeAgentFile('SOUL.md', templateSoul);
+      soulStatus = 'saved';
+    } catch (e: any) {
+      console.error('[AGENT-CREATE] Failed to write the template Soul:', e);
+      soulError = screenError(e);
+      soulStatus = 'failed';
     }
   }
 
@@ -588,6 +642,7 @@
     <!-- ── Setup: Name, Provider, Model (#1288) ── -->
     {#if step === 'setup'}
       <h1 class="agent-setup-heading">New agent</h1>
+      <p class="agent-create-subtitle">Start from a template, or from scratch.</p>
 
       {#if loadingRuntimes}
         <p class="agent-create-subtitle agent-create-subtitle--faint">Loading connected providers…</p>
@@ -600,6 +655,29 @@
           No connected providers found. Connect a provider in Settings › AI before creating an agent.
         </div>
       {:else}
+        <div class="agent-field" role="group" aria-label="Start from a template">
+          <div class="agent-field-label">Start from a template</div>
+          <SearchableSelect
+            items={templateItems}
+            selectedId={selectedTemplate?.name ?? ''}
+            onSelect={handlePickTemplate}
+            getDisplayText={(id) => id || SCRATCH_LABEL}
+            filterItem={(item, search) => (item.id || SCRATCH_LABEL).toLowerCase().includes(search)}
+            sortItems={(items) => items}
+            testId="agent-create-template-input"
+            testIdForItem={(item) => `template-option-${item.id || 'scratch'}`}
+          >
+            {#snippet renderItem(item)}
+              {item.id || SCRATCH_LABEL}
+            {/snippet}
+          </SearchableSelect>
+          <div class="agent-template-help">
+            {selectedTemplate
+              ? selectedTemplate.description
+              : 'Next you add context: upload documents, answer questions, or just start chatting. Then you review its Memory and its Soul.'}
+          </div>
+        </div>
+
         <div class="agent-field">
           <div class="agent-field-label">Name</div>
           <input
@@ -688,6 +766,31 @@
           </button>
         {/if}
       </div>
+    {/if}
+
+    <!-- ── Template: the ready screen, or the failed Soul write (#1288) ── -->
+    {#if step === 'template' && createdAgent}
+      {#if soulStatus === 'saved'}
+        <h1>{createdAgent.name} is ready</h1>
+        <p class="agent-create-subtitle">Your new agent has its Soul. Its Memory starts empty.</p>
+        <div class="agent-ready-box">
+          <strong>To use it, start a new session.</strong>
+          Press + at the top of the chat and pick {createdAgent.name} as the captain.
+        </div>
+        <div class="agent-create-actions">
+          <button class="ag-btn ag-btn--primary" data-testid="agent-create-done" onclick={onClose}>Done</button>
+        </div>
+      {:else if soulStatus === 'failed'}
+        <h1>{createdAgent.name}'s Soul was not saved</h1>
+        <p class="agent-create-subtitle">{createdAgent.name} was created, but its Soul was not saved.</p>
+        <div class="agent-error">{soulError}</div>
+        <div class="agent-create-actions">
+          <button class="ag-btn ag-btn--ghost" onclick={onClose}>Close</button>
+          <button class="ag-btn ag-btn--primary" onclick={saveTemplateSoul}>Try again</button>
+        </div>
+      {:else}
+        <p class="agent-create-subtitle agent-create-subtitle--faint">Saving its Soul…</p>
+      {/if}
     {/if}
 
     <!-- ── STEP 2: Seeding chooser ── -->
@@ -856,6 +959,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    overflow-y: auto;
   }
 
   /* WorkshopReview renders its own full-frame layout (.workshop-frame is
@@ -870,6 +974,9 @@
     max-width: 540px;
     width: 100%;
     padding: 40px 24px;
+    /* Centred while it fits. In a short window the auto margins drop to 0 and
+       the overlay scrolls, so neither the heading nor Create is cut off. */
+    margin: auto 0;
   }
 
   /* ── Setup screen: a 514px column (562 less the 24px side padding) ── */
@@ -878,7 +985,29 @@
   }
 
   .agent-setup-heading {
-    margin-bottom: 28px;
+    margin-bottom: 8px;
+  }
+
+  .agent-template-help {
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--fg-2);
+  }
+
+  .agent-ready-box {
+    margin-bottom: 20px;
+    padding: 18px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-md);
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--fg-1);
+  }
+
+  .agent-ready-box strong {
+    color: var(--accent);
   }
 
   .agent-field {
