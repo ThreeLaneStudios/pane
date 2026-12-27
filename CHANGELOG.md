@@ -19,6 +19,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - New agent is now one screen: Name, Provider, and Model. Provider and Model start on what your default agent uses, and a model is now required. (#1288)
 - Create in New agent no longer ignores a click made while the name is still being checked. (#1288)
 - internal: removed the unreachable forced-create path and agent picker from the New agent flow. (#1288)
+- internal: in the Pane Help session, the AI is now told the lessons and which one you are on. Nothing starts that session yet. (#1302)
 - internal: added the Pane Help "Getting started" page, which lists the lessons and how far you are. Nothing opens it yet. (#1303)
 
 ## [1.0.110] - 2026-12-26

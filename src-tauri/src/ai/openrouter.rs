@@ -3072,3 +3072,89 @@ mod cache_control_tests_1030 {
         assert!(line.contains("tools_hash=none") && line.contains("tail_bytes=0"), "line: {}", line);
     }
 }
+
+/// Pin (#1302), passes before the change: two assistant messages in a row
+/// (Next pressed twice) are sent as two on each origin of this path.
+#[cfg(test)]
+mod pin_back_to_back_assistant_messages_1302 {
+    use super::*;
+
+    async fn sent_for(origin: RequestOrigin) -> Vec<Value> {
+        let body = Arc::new(Mutex::new(String::new()));
+        let seen = body.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .match_request(move |request| {
+                *seen.lock().unwrap() = request.utf8_lossy_body().unwrap_or_default().into_owned();
+                true
+            })
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body("data: [DONE]\n\n")
+            .create_async()
+            .await;
+        let message = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        };
+        let app = tauri::test::mock_app();
+
+        stream_openrouter(
+            app.handle(),
+            "pin-1302",
+            "dummy-key",
+            "test-model",
+            vec![
+                message("system", "sys"),
+                message("assistant", "lesson one"),
+                message("assistant", "lesson two"),
+                message("user", "a question"),
+            ],
+            &[],
+            Some(&server.url()),
+            origin,
+            None,
+            None,
+            0.7, // CI-ALLOW: hardcoded-sampling
+            64,
+            false,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("mocked stream");
+
+        mock.assert_async().await;
+        let body: Value = serde_json::from_str(&body.lock().unwrap()).unwrap();
+        body["messages"].as_array().unwrap().clone()
+    }
+
+    fn assert_sent_as_two(sent: &[Value]) {
+        let roles: Vec<&str> = sent.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["system", "assistant", "assistant", "user"]);
+        assert!(sent[1].to_string().contains("lesson one"), "{}", sent[1]);
+        assert!(!sent[1].to_string().contains("lesson two"), "{}", sent[1]);
+        assert!(sent[2].to_string().contains("lesson two"), "{}", sent[2]);
+    }
+
+    #[tokio::test]
+    async fn pin_openrouter_sends_two_assistant_messages_as_two() {
+        assert_sent_as_two(&sent_for(RequestOrigin::Other).await);
+    }
+
+    #[tokio::test]
+    async fn pin_venice_sends_two_assistant_messages_as_two() {
+        assert_sent_as_two(&sent_for(RequestOrigin::Venice).await);
+    }
+
+    #[tokio::test]
+    async fn pin_openclaw_sends_two_assistant_messages_as_two() {
+        assert_sent_as_two(&sent_for(RequestOrigin::OpenClaw).await);
+    }
+}
