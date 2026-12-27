@@ -4,13 +4,14 @@
    *
    * The Desk page that lists the Pane Help lessons and how far the tour is. The title and every
    * word of a lesson come from the state (`stores/helpTour.ts`); the title and "Lesson N of M"
-   * are in the Desk's header band, which the page hands them through `deskActions`. The rows are
-   * not controls. One `DeskPage` column, so its sizes are the `--page-*` tokens, and no ground of
+   * are in the Desk's header band, which the page hands them through `deskActions`. A done row and
+   * the current one are buttons that scroll the chat to the lesson (#1330). One `DeskPage` column, so its sizes are the `--page-*` tokens, and no ground of
    * its own.
    */
   import { onDestroy, onMount } from 'svelte';
   import { helpTour, refreshHelpTour } from '$lib/stores/helpTour';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
+  import { showLesson } from '$lib/services/showLesson';
   import DeskPage from './DeskPage.svelte';
 
   let tour = $derived($helpTour.tour);
@@ -24,6 +25,18 @@
     // An agent that cannot follow every lesson has a shorter list: then no count is named.
     return lessons.length < tour.lesson_count ? 'All lessons done' : `All ${tour.lesson_count} lessons done`;
   });
+
+  let openError = $state<string | null>(null);
+  async function show(lessonId: string) {
+    if (!tour) return;
+    openError = null;
+    try {
+      await showLesson(tour, lessonId);
+    } catch (e) {
+      console.error('[HELP-TOUR] Could not show the lesson:', e);
+      openError = e instanceof Error ? e.message : String(e);
+    }
+  }
 
   const deskOwner = {};
   registerDeskActions(deskOwner, {
@@ -57,6 +70,9 @@
       >
         <div class="gs__progress-fill" style:width="{lessons.length ? (doneCount / lessons.length) * 100 : 0}%"></div>
       </div>
+      {#if openError}
+        <p class="gs__state gs__state--open" data-testid="help-open-error" role="alert">{openError}</p>
+      {/if}
       <ol class="gs__list" data-testid="help-lessons">
         {#each lessons as lesson (lesson.id)}
           <li
@@ -67,6 +83,14 @@
             value={lesson.number}
             aria-current={lesson.current ? 'step' : undefined}
           >
+            {#if tour.session_id && (lesson.done || lesson.current)}
+              <button
+                type="button"
+                class="gs__open"
+                aria-label="Show lesson {lesson.number}, {lesson.title}, {lesson.done ? 'Done' : 'You are here'}"
+                onclick={() => show(lesson.id)}
+              ></button>
+            {/if}
             <span class="gs__mark" data-testid="help-lesson-mark" aria-hidden="true">
               {#if lesson.done}
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -126,6 +150,30 @@
     padding: var(--page-row-pad-y);
     border: 1px solid var(--border-faint);
     border-radius: var(--radius-md);
+  }
+
+  /* The button lies over its whole row. */
+  .gs__row {
+    position: relative;
+  }
+
+  .gs__open {
+    position: absolute;
+    inset: 0;
+    padding: 0;
+    border: none;
+    border-radius: inherit;
+    background: none;
+    cursor: pointer;
+  }
+
+  .gs__open:hover {
+    background: var(--overlay-hover);
+  }
+
+  .gs__open:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .gs__row--current {
@@ -189,6 +237,10 @@
   .gs__status--current {
     color: var(--accent);
     font-weight: 650;
+  }
+
+  .gs__state--open {
+    margin-bottom: var(--page-gap);
   }
 
   .gs__state {

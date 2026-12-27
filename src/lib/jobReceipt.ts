@@ -12,8 +12,10 @@ export const DELETED_JOB_NAME = 'A deleted job';
 const MAX_LINE = 120;
 
 /** Where Open session wants the job's own session to land: at the stored
- *  message, or (`messageId: null`) at its end. `ChatPanel` consumes it. */
-export const receiptAnchor = writable<{ sessionId: string; messageId: string | null } | null>(null);
+ *  message, or (`messageId: null`) at its end. `ChatPanel` consumes it.
+ *  `lesson` is a Pane Help lesson (#1330, `showLesson.ts`): the message goes to
+ *  the top, and older pages are loaded until it is there. */
+export const receiptAnchor = writable<{ sessionId: string; messageId: string | null; lesson?: boolean } | null>(null);
 
 /** The first sentence of a report row's content, as plain text: the
  *  `reported:` attribution line and markdown removed, cut to about 120. */

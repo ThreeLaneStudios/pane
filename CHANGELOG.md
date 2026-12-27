@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- In Pane Help, earlier lessons no longer fold into one line. Every lesson stays open in the chat, in order. (#1330)
+- In "Getting started", click a finished lesson or the one you are on to scroll the chat to it. (#1330)
+
 ## [1.0.111] - 2026-12-27
 
 - First-run setup is now two screens. Welcome lets you start fresh or restore a backup. Connect takes your provider, its key once, and a model from that provider's list. (#1305)
