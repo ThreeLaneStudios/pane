@@ -24,6 +24,7 @@ mod filesystem_policy;
 // PR 6-era `#[allow(dead_code)]` is removed.
 mod formula;
 mod help;
+mod help_tour;
 mod gateway_client;
 mod import;
 mod install_uuid;
@@ -1414,6 +1415,10 @@ pub fn run() {
             notes::get_ai_setting,
             notes::set_ai_setting,
             notes::should_show_onboarding,
+            help_tour::help_tour_start,
+            help_tour::help_tour_state,
+            help_tour::help_tour_next,
+            help_tour::help_tour_skip,
             // #3106 M1 (Reed's security review): notes::ai_save_config
             // registration removed -- the command was dead (only caller was
             // the unimported AiSection.svelte.new draft file); the function
