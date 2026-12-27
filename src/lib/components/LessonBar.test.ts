@@ -9,7 +9,7 @@ import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/sv
 import { get } from 'svelte/store';
 import { HOME, forwardWindowEvents, makePlaceBackend, mkSession, settle, type PlaceBackend } from '$lib/test-helpers/placeBackend';
 
-const h = vi.hoisted(() => ({ invoke: vi.fn(), stream: [] as Array<(e: any) => void> }));
+const h = vi.hoisted(() => ({ invoke: vi.fn(), stream: [] as Array<(e: any) => void>, navError: null as string | null }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke, convertFileSrc: (p: string) => p }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (name: string, cb: (e: any) => void) => {
@@ -19,6 +19,17 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn() }));
 vi.mock('$lib/utils/markdown', () => ({ renderMarkdown: (html: string) => html }));
+// The real navigation, except where a test makes it fail.
+vi.mock('$lib/services/navigation', async (original) => {
+  const real = await original<typeof import('$lib/services/navigation')>();
+  return {
+    ...real,
+    navigateTo: async (...args: Parameters<typeof real.navigateTo>) => {
+      if (h.navError) throw h.navError;
+      return real.navigateTo(...args);
+    },
+  };
+});
 
 import { activeChatThreadId, projects } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
@@ -97,6 +108,7 @@ beforeEach(() => {
   tour = { status: 'active', number: 3, skipped: [] };
   next = null;
   skipError = null;
+  h.navError = null;
   h.invoke.mockImplementation(backend);
   helpTour.set({ tour: null, loaded: false, error: null });
   projects.set([]);
@@ -191,6 +203,14 @@ describe('All lessons', () => {
     expect(bar()!.textContent).toContain('Lesson 3 of 6');
     expect(calls('load_chat_messages').length).toBe(loads);
     expect([...calls('help_tour_next'), ...calls('help_tour_skip'), ...calls('ai_chat_stream')]).toEqual([]);
+  });
+
+  it('shows its error in the bar when the page cannot be opened', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await show();
+    h.navError = 'no page';
+    await fireEvent.click(allLessons()!);
+    await waitFor(() => expect(bar()!.querySelector('[role="alert"]')!.textContent).toBe('no page'));
   });
 
   it('is there on the last lesson, where Skip is not', async () => {
