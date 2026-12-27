@@ -2,6 +2,9 @@
 name: ""
 type: ""            # "agent" or "job" — must match the subfolder this file lives in
 description: ""      # one or two sentences: what it does
+# app_template: true  # agent recipes only: uncomment to list this recipe as a
+#                     # template in Pane's New agent screen. Without it, the
+#                     # recipe stays in the repo and out of the app.
 touches:
   files: []          # paths it reads or writes, or [] if none
   network: []        # domains/services it calls, or [] if none

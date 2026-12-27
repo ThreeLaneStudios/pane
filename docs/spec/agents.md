@@ -441,15 +441,23 @@ ALTER TABLE chat_messages_local ADD COLUMN agent_id TEXT REFERENCES ai_agents(id
 
 Local agents are created from Settings → Agents (§24.6). The flow carries the atomicity guarantee above. The forced create flow on a provider switch (§24.5.5) and its picker retired with ADR-0063, and their code was removed (#1288).
 
-**The create screen (#1288).** One screen, headed "New agent", with three fields in this order, then "Never mind" and "Create {name}":
+**The create screen (#1288).** One screen, headed "New agent", with the line "Start from a template, or from scratch." Then four fields in this order, then "Never mind" and "Create {name}":
 
-1. **Name.** A slug preview sits below. A name found to be in use disables Create and says so. Create stays enabled while that check is in flight; a taken name is then rejected by `create_local_agent` and reported the same way. An answer for a name the user has since changed is ignored.
-2. **Provider.** A dropdown of the connected runtimes, never OpenClaw. It shows no key, masked key, or endpoint. Below it: "This can't be changed later."
-3. **Model.** A searchable dropdown of the chosen provider's models, from one `fetch_available_models` call. If the list cannot load, or is empty for that provider, the screen shows the error and "Try again". There is no skipping the model.
+1. **Start from a template.** See "Templates" below. It opens on "Start from scratch".
+2. **Name.** A slug preview sits below. A name found to be in use disables Create and says so. Create stays enabled while that check is in flight; a taken name is then rejected by `create_local_agent` and reported the same way. An answer for a name the user has since changed is ignored.
+3. **Provider.** A dropdown of the connected runtimes, never OpenClaw. It shows no key, masked key, or endpoint. Below it: "This can't be changed later."
+4. **Model.** A searchable dropdown of the chosen provider's models, from one `fetch_available_models` call. If the list cannot load, or is empty for that provider, the screen shows the error and "Try again". There is no skipping the model.
 
 Below Model is a checkbox, "Make this my default agent" (#1295), off when the screen opens. Its value is the `make_default` field of the `create_local_agent` request.
 
-Create is enabled only when Name, Provider, and Model are all set. Create is the name-commit; the seeding chooser follows.
+Create is enabled only when Name, Provider, and Model are all set. Create is the name-commit. From scratch, the seeding chooser follows.
+
+**Templates (#1288).** The list is "Start from scratch", then the bundled recipes in `recipes/agents/` whose frontmatter has `app_template: true`, by name. The line under the field is the picked recipe's `description`; for scratch it says what follows Create. No template name, description, or Soul is written in code.
+
+- Picking a template fills Name with its name if Name is empty or still holds an earlier prefill. A typed name is kept. Returning to scratch clears an untouched prefill. A prefilled name gets the same in-use check as a typed one.
+- Create sends the same `create_local_agent` request (including `make_default`), then writes the recipe's prompt block to `SOUL.md` with `write_system_file`, then shows "{name} is ready": "Your new agent has its Soul. Its Memory starts empty.", how to start a session with it as captain, and "Done", which returns to Settings, Agents. There is no model call, seeding, review, or session.
+- If the Soul write fails, the screen says the agent was created but its Soul was not saved. "Try again" writes the Soul only; "Close" leaves the agent as it is.
+- OpenClaw agents have no templates: OpenClaw is never a provider here.
 
 **Starting values** come from the default agent (the `is_default` entry in `ai_list_runtime_connections`):
 
@@ -460,7 +468,7 @@ Create is enabled only when Name, Provider, and Model are all set. Create is the
 
 Changing the provider clears the model, or restores the default agent's model if the new provider is the default agent's. With no connected runtime other than OpenClaw there is no form and no Create (§24.6).
 
-**Shape — onboarding parity (enumerated).** The customer creates the agent on the screen above, then chooses one of the three seeding paths: **upload documents**, **answer questions**, or **just start chatting**. "Parity" is the enumerated behavior of §24.10.1a–e, shared with onboarding via one component (§24.10.1d) — not merely the same three buttons. This subsection is the canonical contract for both flows; onboarding references it.
+**Shape — onboarding parity (enumerated).** Starting from scratch, the customer creates the agent on the screen above, then chooses one of the three seeding paths: **upload documents**, **answer questions**, or **just start chatting**. "Parity" is the enumerated behavior of §24.10.1a–e, shared with onboarding via one component (§24.10.1d) — not merely the same three buttons. This subsection is the canonical contract for both flows; onboarding references it.
 
 **§24.10.1a — Required file set (ADR-0060 D1).** At creation a local agent has exactly three system files: **IDENTITY.md, SOUL.md, MEMORY.md**, all required, all written at creation. IDENTITY.md carries the name (ADR-0039). USER.md, TOOLS.md, AGENTS.md, HEARTBEAT.md, RULES.md, INVARIANTS.md are OC-only (§6.6.4 whitelist) — never generated locally, absent-and-correct for a local agent. The read block includes USER/TOOLS/AGENTS if present (§27.3); HEARTBEAT/RULES/INVARIANTS are synced but outside the read set. Flat file canonical, DB note derived (ADR-0060 D2). An agent whose *seeding* is thin is still valid — the three files exist; content deepens with use.
 
@@ -501,7 +509,7 @@ The backend decides who holds `is_default` after create. An eligible agent is ac
 | State at create | Box ticked | Box not ticked |
 |---|---|---|
 | An active default exists | New agent | Unchanged |
-| Eligible agents exist, none is default | New agent | The newest existing eligible agent (`created_at`) |
+| Eligible agents exist, and no active agent is default (an imported subagent counts if it holds the flag) | New agent | The newest existing eligible agent (`created_at`) |
 | No eligible agent (fresh install, or all deactivated) | New agent | New agent |
 
 Create never leaves an eligible agent without a default. The previous holder keeps the flag until the transaction commits, and keeps it if the transaction fails.

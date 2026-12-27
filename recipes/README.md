@@ -13,6 +13,23 @@ job, in `recipes/jobs/`.
 3. Read the prompt itself, in full, not just the description.
 4. Run it.
 
+## Templates in the app
+
+Pane's New agent screen offers some agent recipes as templates. A recipe in
+`recipes/agents/` is listed there only when its frontmatter has
+`app_template: true`. Without that line it stays in the repo and out of the app.
+
+A listed recipe needs:
+
+- `name`: shown in the list, and filled in as the new agent's name.
+- `description`: shown under the list when the recipe is picked.
+- A fenced block under `## The prompt`: saved as the new agent's Soul,
+  exactly as written. The block cannot contain a fence of its own.
+
+These files are bundled into the app at build time, so a change reaches users
+with the next release. Adding or removing a listed recipe also means updating
+the expected list in `src/lib/agentTemplates.test.ts`.
+
 ## Submitting a recipe
 
 There are two ways:
