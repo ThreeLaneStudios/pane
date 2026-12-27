@@ -551,6 +551,8 @@
   function scrollToMessage(messageId: string, block: ScrollLogicalPosition) {
     const el = messagesContainer?.querySelector(`[data-message-id="${messageId}"]`);
     if (el) {
+      // Top aligned means under the band's fade, not behind it.
+      if (block === 'start') (el as HTMLElement).style.scrollMarginTop = 'var(--chat-fade-h)';
       el.scrollIntoView({ behavior: 'smooth', block });
       el.classList.add('highlight-flash');
       setTimeout(() => el.classList.remove('highlight-flash'), 2000);
