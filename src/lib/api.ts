@@ -2911,3 +2911,37 @@ export async function updateScheduledJob(
     cron: params.cron ?? null,
   }) as Promise<{ job_id: string; next_run_at: string }>;
 }
+
+// ============================================================
+// Pane Help tour — onboarding.md §6.8 (#1303)
+// ============================================================
+
+/** What `help_tour_state` returns (`src-tauri/src/help_tour.rs`, snake case as sent). */
+export interface HelpTourState {
+  status: 'starting' | 'active' | 'done' | 'skipped';
+  agent_id: string;
+  session_id: string | null;
+  lesson_id: string;
+  lesson_number: number;
+  agent_name: string;
+  agent_description: string;
+  session_name: string;
+  list_title: string;
+  /** Every lesson of the file, also those that do not apply to this agent. */
+  lesson_count: number;
+  lessons: HelpTourLesson[];
+}
+
+export interface HelpTourLesson {
+  id: string;
+  number: number;
+  title: string;
+  subtitle: string;
+  done: boolean;
+  current: boolean;
+}
+
+/** The tour and its lessons, or null when there is no tour. */
+export async function helpTourState(): Promise<HelpTourState | null> {
+  return invoke<HelpTourState | null>('help_tour_state');
+}

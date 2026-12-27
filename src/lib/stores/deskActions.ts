@@ -48,6 +48,11 @@ export interface DeskActions {
    * object, so the band reads the page's live value.
    */
   readonly pageTitle?: string;
+  /**
+   * A few words the band draws at the right of a page with no project (#1303: "Lesson 3 of 12").
+   * A getter on the registered object, so the band reads the page's live value.
+   */
+  readonly pageNote?: string;
 }
 
 export interface PageAction {

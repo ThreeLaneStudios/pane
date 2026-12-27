@@ -17,7 +17,7 @@ import { canvasState } from '$lib/stores/canvas';
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock, convertFileSrc: (p: string) => p }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 
 /** The state `help_tour_state` returns, with `current` the lesson the tour is on. */
 function state(status: string, current: number, numbers = [1, 2, 3, 4]) {
