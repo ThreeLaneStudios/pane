@@ -139,7 +139,7 @@ describe('Editor echo suppression (#2972 stage 3, §34.4)', () => {
     expect(readNoteMock).not.toHaveBeenCalled();
 
     // ── Half 1: save FROM this editor instance (the status pill) ──────
-    // Open the status pill dropdown, then pick "Todo" — this is a real
+    // Open the status pill dropdown, then pick "To Do" — this is a real
     // save (updateEditorMeta -> invoke('update_note') -> the shared
     // dispatchDataChanged sender), mints+registers its OWN origin tag
     // before the save starts (§34.4), and its resulting event echoes
@@ -147,7 +147,7 @@ describe('Editor echo suppression (#2972 stage 3, §34.4)', () => {
     // subscription (same-process, synchronous DOM dispatch).
     getByText('Cabinet').click();
     await flushAsync();
-    getByText('Todo').click();
+    getByText('To Do').click();
     await flushAsync();
 
     // BEFORE the fix (no echo suppression — Stage 2's bare entity_id gate

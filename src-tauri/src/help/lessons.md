@@ -70,9 +70,9 @@ Pane has no separate task list. A note or a sheet becomes a task when you give i
 
 To set these yourself, open the note. Status, priority, and due date are the pills at its top right. You can also ask me.
 
-**Try it:** open First note from the board. At its top right, click Cabinet and choose Todo, click Medium to set a priority, and click No due date to pick a date. Then press Board and see where the card landed.
+**Try it:** open First note from the board. At its top right, click Cabinet and choose To Do, click Medium to set a priority, and click No due date to pick a date. Then press Board and see where the card landed.
 
-**Menu labels named:** Cabinet, To Do, In Progress, Review, Done, Todo, Medium, No due date, Board, All Tasks.
+**Menu labels named:** Cabinet, To Do, In Progress, Review, Done, Medium, No due date, Board, All Tasks.
 
 ## Lesson 4
 
