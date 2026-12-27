@@ -3554,15 +3554,19 @@ this PR:
 - **`show_view`** (`tools.rs`) — switches to a NAMED SCREEN with no entity
   id required. Its `view` param enum is the `SHOW_VIEW_SCREENS` Rust
   constant: `kanban` (default; a project's board, #909 replaced
-  `notes_browser` and removed `tab`), `settings`, `project_config`. The
-  project is the one named, else the session's own project, else, in a
-  Home session, the project open on the Desk; with none, the tool answers
-  that a project must be named and nothing navigates (#909).
+  `notes_browser` and removed `tab`), `settings`, `project_config`,
+  `getting_started` (the Pane Help lesson list, #1304). The board and
+  `project_config` need a project: the one named, else the session's own
+  project, else, in a Home session, the project open on the Desk; with none,
+  the tool answers that a project must be named and nothing navigates (#909).
+  `settings` and `getting_started` need none. `getting_started` is refused,
+  and nothing opens, when there is no Pane Help tour or the tour cannot be
+  read.
   An optional `folder_id` (a folder's ID or name) opens the board on that
   folder's tab (#1104): only a direct, non-system child of the resolved
   project is a tab (the board's own rule); anything else, a `folder_id`
-  with `settings` or `project_config`, or a non-text value is refused and
-  nothing navigates. `navigate` takes no `folder_id` and refuses a stray one,
+  with `settings`, `project_config`, or `getting_started`, or a non-text
+  value is refused and nothing navigates. `navigate` takes no `folder_id` and refuses a stray one,
   pointing to `show_view`. Every `show_view` call, a success, a refusal, or an
   unrecognized view, leaves one result for the model and one line in "Tools
   used" (BUILT, #1137), and the call list is cut by the results the model is
@@ -3623,7 +3627,7 @@ a payload with no target at all (`navigate({})`).
 **#3043 round 2 — rejection must never mean "silently show something
 else" either.** `build_show_view_navigate_action` (`commands.rs`) keeps
 rejecting any `view` string other than `settings`/`project_config`/
-`kanban` (`notes_browser` until #909) — defense in depth is unchanged, and a model can still
+`getting_started`/`kanban` (`notes_browser` until #909) — defense in depth is unchanged, and a model can still
 type `task_list`/`dashboard`/an invented name even though the schema
 enum no longer offers them. What changed: rejection used to silently
 substitute `"notes_browser"` — Reed's delta-2 audit ruled that
