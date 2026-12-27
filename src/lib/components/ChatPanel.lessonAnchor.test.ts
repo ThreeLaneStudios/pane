@@ -56,6 +56,15 @@ describe('ChatPanel: a lesson anchor', () => {
     await waitFor(() => expect(onLoadOlder).toHaveBeenCalledTimes(1));
   });
 
+  it('the lesson lands below the fade at the top of the chat', async () => {
+    const { container } = render(ChatPanel, props());
+    await pause();
+    receiptAnchor.set({ sessionId: SESS, messageId: 'b', lesson: true });
+    await pause();
+    const target = container.querySelector<HTMLElement>('[data-message-id="b"]')!;
+    expect(target.style.scrollMarginTop).toBe('var(--chat-fade-h)');
+  });
+
   it('a job receipt anchor whose message is not loaded loads nothing', async () => {
     render(ChatPanel, props());
     await pause();
