@@ -2945,3 +2945,24 @@ export interface HelpTourLesson {
 export async function helpTourState(): Promise<HelpTourState | null> {
   return invoke<HelpTourState | null>('help_tour_state');
 }
+
+/** A lesson saved as a chat message by `help_tour_next`. */
+export interface HelpTourMessage {
+  id: string;
+  session_id: string;
+  lesson_id: string;
+  content: string;
+}
+
+/**
+ * Moves an active tour on from `expectedLessonId` and returns the next lesson's message. Null after
+ * the last lesson (the tour is then `done`), or when the tour has moved on and nothing changed.
+ */
+export async function helpTourNext(expectedLessonId: string): Promise<HelpTourMessage | null> {
+  return invoke<HelpTourMessage | null>('help_tour_next', { expectedLessonId });
+}
+
+/** Sets an active tour to `skipped`. */
+export async function helpTourSkip(): Promise<HelpTourState | null> {
+  return invoke<HelpTourState | null>('help_tour_skip');
+}

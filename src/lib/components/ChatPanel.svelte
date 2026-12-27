@@ -11,7 +11,7 @@
 <script lang="ts">
   import { marked } from 'marked';
   import { invoke } from '@tauri-apps/api/core';
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { open } from '@tauri-apps/plugin-shell';
   import * as api from '$lib/api';
@@ -240,6 +240,10 @@
      * onboarding workshop chat) no chip is drawn.
      */
     onOpenChip?: (nav: OpenedPayload) => void;
+    /** #1304: the Pane Help lesson bar, drawn directly above the composer. */
+    lessonBar?: Snippet;
+    /** #1304: message id to title line, for the earlier lessons drawn as one line each. */
+    lessonLines?: Map<string, string>;
   }
 
   let {
@@ -285,7 +289,17 @@
     showBackButton = false,
     onBackClick,
     onOpenChip,
+    lessonBar,
+    lessonLines,
   }: Props = $props();
+
+  // #1304: the earlier lessons the user has opened again.
+  let openLessons: Set<string> = $state(new Set());
+  function toggleLesson(id: string) {
+    const s = new Set(openLessons);
+    if (!s.delete(id)) s.add(id);
+    openLessons = s;
+  }
 
   let messageInput = $state('');
   let messagesContainer: HTMLElement;
@@ -1230,7 +1244,16 @@
       </div>
     {:else}
       {#each visibleMessages as message (message.id)}
-        {#if message.consent_request_id}
+        {@const lessonLine = lessonLines?.get(message.id)}
+        {#if lessonLine}
+          <button type="button" class="lesson-line" aria-expanded={openLessons.has(message.id)} onclick={() => toggleLesson(message.id)}>
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8" /></svg>
+            <span>{lessonLine}</span>
+          </button>
+        {/if}
+        {#if lessonLine && !openLessons.has(message.id)}
+          <!-- #1304: a collapsed earlier lesson is its title line only. -->
+        {:else if message.consent_request_id}
           <!-- §41.9 (build PR 4c-2, #553): the consent card. Pane draws it
                from the request row named by `consent_request_id`, never from
                `message.content`, and only for a row that column marks. Agent
@@ -1519,6 +1542,8 @@
       onOpenCause={handleOpenReadOnlyCause}
     />
   {/if}
+
+  {@render lessonBar?.()}
 
   <!-- #905b, #1215: ONE composer box. The message box is on top and grows with
        its text. Under it is ONE row: attach, and Send at the right end. A
@@ -2042,6 +2067,27 @@
     background: linear-gradient(to bottom, transparent, rgba(255,255,255,0.08));
     border-radius: 0 0 12px 12px;
     pointer-events: none;
+  }
+
+  /* #1304: an earlier lesson, one line. */
+  .lesson-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--fg-3);
+    font-family: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .lesson-line:hover {
+    color: var(--fg-1);
   }
 
   .show-more-btn {

@@ -334,6 +334,9 @@ export function getTauriMockScript(): string {
           case 'reorder_projects':
             return null;
 
+          case 'help_tour_state':
+            return null;
+
           default:
             console.warn('[TAURI MOCK] Unhandled command:', cmd, args);
             return null;

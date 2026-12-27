@@ -6,7 +6,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname, join } from 'node:path';
 import { agentTemplates } from './agentTemplates';
-import { ANCHORS, FROM_HEADER, PENDING } from './helpLessonLabels.table';
+import { ANCHORS, FROM_HEADER } from './helpLessonLabels.table';
 
 const SRC = resolve(__dirname, '..');
 const read = (path: string) => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
@@ -39,20 +39,20 @@ function renderedFiles(): Set<string> {
 describe('Pane Help lesson labels', () => {
   const labels = named('Menu labels named');
 
-  it('gives every named label an anchor, a header value, or the pending Next', () => {
+  it('gives every named label an anchor or a header value', () => {
     expect(labels.length).toBeGreaterThan(0);
-    const known = { ...ANCHORS, ...FROM_HEADER, ...PENDING };
+    const known = { ...ANCHORS, ...FROM_HEADER };
     expect(labels.filter((label) => !(label in known))).toEqual([]);
   });
 
   it('holds no entry that no lesson names', () => {
-    const entries = [ANCHORS, FROM_HEADER, PENDING].flatMap((table) => Object.keys(table));
+    const entries = [ANCHORS, FROM_HEADER].flatMap((table) => Object.keys(table));
     expect(entries.filter((label) => !labels.includes(label))).toEqual([]);
   });
 
-  it('leaves only Next pending', () => {
-    expect(Object.keys(PENDING)).toEqual(['Next']);
+  it('anchors Next in the lesson bar (#1304)', () => {
     expect(labels).toContain('Next');
+    expect(ANCHORS.Next?.map((a) => a.file)).toEqual(['lib/components/LessonBar.svelte']);
   });
 
   it('finds each snippet in its file', () => {

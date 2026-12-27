@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: added the lesson bar to the Pane Help session, with Next, Skip, and Finish, and earlier lessons collapsed to one line. No tour can be started yet. (#1304)
 - internal: a Pane Help start that is cut off before Guide is saved no longer leaves a `recovered` agent at the next launch, so the start can be finished. (#1316)
 - internal: added the commands that create Guide and the Pane Help session, record tour progress, and finish an interrupted start at launch. Nothing calls the start, state, next, or skip commands yet. (#1301)
 - internal: added the bundled Pane Help lesson file, Guide's Soul, their parser, and a test that keeps the app labels the lessons name. Nothing shows them yet. (#1301)
