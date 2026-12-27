@@ -1,6 +1,6 @@
 # AI Onboarding
 
-**Last Updated:** 2026-12-27 (#1305: Welcome and Connect replace the old setup screens)  
+**Last Updated:** 2026-12-27 (#1330: the Connect key field shows dots once a key is accepted)  
 **Source:** Extracted from pane-architecture-spec.md  
 **Sections:** §6
 
@@ -330,7 +330,7 @@ One screen, top to bottom: Provider, API key or Endpoint, Model, and "Open Pane"
 **API key** shows for a provider with `hasApiKey`. The key is entered once.
 
 - It is checked when it is pasted, on Enter, and on leaving the field, with `validate_<provider>_key`. Leaving the field does not repeat a check of the same text.
-- **Accepted:** it is saved once, with one `ai_configure_and_save` call, to the same keychain slot Settings uses. The field is then cleared and only "Connected" shows. A saved key is never prefilled, shown, or masked on screen.
+- **Accepted:** it is saved once, with one `ai_configure_and_save` call, to the same keychain slot Settings uses. The field's value is then cleared and "Connected" shows. The empty field's placeholder is a fixed row of 16 dots (#1330), and the hint under it reads "To replace the key, paste another." The dots are a constant in the screen, the same for every key and provider. They are not the field's value, so they are never submitted and a pasted key takes their place. They are not the key or a masked form of it, and carry nothing about it, not even its length. A saved key is never prefilled, shown, or masked on screen.
 - **Rejected:** the error shows under the field, nothing is saved, and Model stays off. An error that names `openrouter.ai/settings/credits` also gets an "Add credits" link.
 - A link to where the provider's key comes from (`apiKeyUrl`) is under the field.
 

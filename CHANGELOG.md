@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- During setup, the API key field now shows a row of dots beside "Connected" instead of looking empty. The dots are the same for every key, and pasting another key replaces it. (#1330)
+
 ## [1.0.111] - 2026-12-27
 
 - First-run setup is now two screens. Welcome lets you start fresh or restore a backup. Connect takes your provider, its key once, and a model from that provider's list. (#1305)

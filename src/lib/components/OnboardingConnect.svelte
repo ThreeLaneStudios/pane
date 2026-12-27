@@ -20,6 +20,9 @@
   }
   let { onBack, onStart, starting, startError = $bindable() }: Props = $props();
 
+  /** #1330: shown in the empty key field once a key is accepted. A fixed row that says nothing about the key. */
+  const KEY_DOTS = '\u2022'.repeat(16);
+
   interface ProbeResult { error_class?: string | null; error_message?: string; looks_openai_compatible?: boolean }
   interface Model { id: string; name: string; provider: string }
 
@@ -208,7 +211,7 @@
         type="password"
         autocomplete="off"
         data-testid="connect-key"
-        placeholder={connected ? 'To replace the key, paste another' : 'Paste your API key'}
+        placeholder={connected ? KEY_DOTS : 'Paste your API key'}
         bind:value={key}
         readonly={checking}
         disabled={starting}
@@ -223,7 +226,7 @@
         {/if}
       {/if}
       <p class="ob-hint">
-        Pane checks the key as soon as you paste it.
+        {connected ? 'To replace the key, paste another.' : 'Pane checks the key as soon as you paste it.'}
         {#if meta.apiKeyUrl}{@render link(meta.apiKeyUrl, meta.apiKeyHint)}{/if}
       </p>
     </div>
