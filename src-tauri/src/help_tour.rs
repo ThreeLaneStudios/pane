@@ -937,6 +937,32 @@ mod tests {
         f.assert_nothing_created();
     }
 
+    fn check_integrity(f: &Fixture) {
+        crate::ai::ingest::verify_agents_integrity_with_path(
+            &f.db().0.lock().unwrap(),
+            f.root.path().to_path_buf(),
+        );
+    }
+
+    /// A start cut off between Guide's folder and its row (#1316): the next
+    /// launch leaves the folder alone, shows setup, and a later start finishes.
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn help_tour_interrupted_before_the_agent_row_can_still_be_finished() {
+        let f = Fixture::new();
+        let _kc = KeychainGuard::set();
+        f.break_write("INSERT ON ai_agents");
+        f.start().expect_err("interrupted");
+        f.repair();
+
+        check_integrity(&f);
+
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0, "no recovered row");
+        assert!(f.launch().unwrap(), "setup is shown again");
+        f.start().unwrap().expect("tour");
+        f.assert_started_once();
+    }
+
     /// A start cut off between Guide's folder and its row: the launch integrity
     /// check registers the folder under another id.
     #[test]
