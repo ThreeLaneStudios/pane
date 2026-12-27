@@ -3029,7 +3029,7 @@ pub(crate) fn build_show_view_navigate_action(
     folder_id: Option<&str>,
 ) -> serde_json::Value {
     match view_param {
-        "settings" => {
+        "settings" | "getting_started" => {
             serde_json::json!({ "view": view_param })
         }
         "project_config" => {
@@ -3080,7 +3080,8 @@ pub(crate) struct ShowViewDecision {
 /// as absent. A folder goes only with the board, and only a real folder tab of
 /// `resolved_project_id` is accepted (`resolve_board_folder_tab`). Every refusal
 /// returns no action, so nothing navigates and a corrected call in the same reply
-/// still can. An unrecognized view is rejected visibly, as before.
+/// still can. An unrecognized view is rejected visibly, as before. The Pane Help
+/// lesson list is refused when there is no tour or it cannot be read (#1304).
 pub(crate) fn decide_show_view(
     conn: &rusqlite::Connection,
     view_param: &str,
@@ -3088,6 +3089,17 @@ pub(crate) fn decide_show_view(
     resolved_project_id: &str,
 ) -> ShowViewDecision {
     let refuse = |reply: String| ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply };
+    if view_param == "getting_started" {
+        match crate::help_tour::has_tour(conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                return refuse("show_view: there is no Pane Help tour, so there is no lesson list. Nothing was opened.".to_string());
+            }
+            Err(e) => {
+                return refuse(format!("show_view: the Pane Help tour could not be read: {}. Nothing was opened.", e));
+            }
+        }
+    }
     let folder_text: Option<String> = match folder_param {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -3120,7 +3132,7 @@ pub(crate) fn decide_show_view(
             }
             Err(reason) => refuse(reason),
         },
-        "settings" | "project_config" => refuse("folder_id only goes with the board.".to_string()),
+        "settings" | "project_config" | "getting_started" => refuse("folder_id only goes with the board.".to_string()),
         other => {
             let action = build_show_view_navigate_action(other, resolved_project_id, None);
             let reply = format!("show_view failed: \"{}\" is not a view I can show.", other);
@@ -26602,7 +26614,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "dbf8070cd9318f8026272a053440c6c90c2e7ff6b376ff999919f31b645ec331",
+            "17f83e94464c1f6727064872b6594fa567e2a7c145269581fd265af2e38e7fcb",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
@@ -28032,6 +28044,69 @@ mod tests_909_agent_navigation {
             out.navigates
         );
         assert!(out.navigates.iter().all(|n| n.get("error").is_some()), "{:?}", out.navigates);
+    }
+
+    // ---- #1304: show_view opens the Pane Help lesson list ----
+
+    fn seed_tour(db: &DbState, value: &str) {
+        db.0.lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO ai_settings (key, value) VALUES ('help_tour', ?1)", [value])
+            .unwrap();
+    }
+
+    fn tour_row(status: &str) -> String {
+        format!(r#"{{"version":1,"status":"{status}","agent_id":"a","session_id":"s","lesson_id":"x","lesson_number":1}}"#)
+    }
+
+    const LESSONS: &str = r#"{"view":"getting_started"}"#;
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_getting_started_opens_the_lesson_list_in_any_session_with_a_tour() {
+        for status in ["starting", "active", "done", "skipped"] {
+            for context in [None, Some(serde_json::json!({ "projectId": "p-1" }))] {
+                let f = fixture();
+                seed_project(&f.db, "p-1", "Alpha");
+                seed_tour(&f.db, &tour_row(status));
+                let out = run(vec![calls_body(&[("show_view", LESSONS)])], context.clone(), &f.db).await;
+                assert_eq!(out.navigates.len(), 1, "{status} {context:?}: {}", out.last_request);
+                assert_eq!(out.navigates[0]["view"], "getting_started", "{:?}", out.navigates);
+                assert!(out.navigates[0].get("project_id").is_none(), "{:?}", out.navigates);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_getting_started_is_refused_without_a_tour_that_can_be_read() {
+        for (row, said) in [
+            (None, "there is no Pane Help tour"),
+            (Some("not json"), "the Pane Help tour could not be read"),
+        ] {
+            let f = fixture();
+            if let Some(row) = row {
+                seed_tour(&f.db, row);
+            }
+            let out = run(vec![calls_body(&[("show_view", LESSONS)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 0, "{row:?}: {:?}", out.navigates);
+            assert!(out.last_request.contains(said), "{row:?}: {}", out.last_request);
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root)]
+    async fn show_view_getting_started_refuses_a_folder_and_columns() {
+        for (args, said) in [
+            (r#"{"view":"getting_started","folder_id":"Design"}"#, "folder_id only goes with the board."),
+            (r#"{"view":"getting_started","columns":["todo"]}"#, "columns only goes with the board."),
+        ] {
+            let f = fixture();
+            seed_tour(&f.db, &tour_row("active"));
+            let out = run(vec![calls_body(&[("show_view", args)])], None, &f.db).await;
+            assert_eq!(out.navigates.len(), 0, "{args}: {:?}", out.navigates);
+            assert!(out.last_request.contains(said), "{args}: {}", out.last_request);
+        }
     }
 
     // ---- #1104: show_view opens the board on a folder tab ----

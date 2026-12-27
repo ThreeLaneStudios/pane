@@ -1,6 +1,6 @@
 /**
  * gettingStartedPage.wiring.test.ts: #1303 (Part of #1182). "Getting started" is a view the Desk
- * draws. Nothing opens it yet: the "All lessons" button and `show_view` are #1304.
+ * draws. The lesson bar's "All lessons" button and `show_view` open it (#1304).
  */
 import './../components/_window-event-shim';
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -29,10 +29,10 @@ afterEach(() => {
 });
 
 describe('#1303 Getting started is a page on the Desk', () => {
-  it('is drawn, has no user control or `show_view` screen, and is not a Desk view', () => {
+  it('is drawn, has a user control and a `show_view` screen, and is not a Desk view', () => {
     expect(RENDERED_CANVAS_VIEWS).toContain(VIEW);
-    expect(USER_REACHABLE_VIEWS).not.toContain(VIEW);
-    expect(SHOW_VIEW_SCREENS).not.toContain(VIEW);
+    expect(USER_REACHABLE_VIEWS).toContain(VIEW);
+    expect(SHOW_VIEW_SCREENS).toContain(VIEW);
     expect(DESK_VIEWS).not.toContain(VIEW);
     expect(PAGE_TITLES).not.toHaveProperty(VIEW);
   });

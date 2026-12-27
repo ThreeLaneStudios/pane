@@ -1,12 +1,14 @@
 <script lang="ts">
   /**
    * #1304 (Part of #1182), spec `docs/spec/onboarding.md` §6.8: the lesson bar above the message
-   * box in the tour's session. Next and Skip are tour commands, never an AI call. ChatSidebar keeps
+   * box in the tour's session. Next and Skip are tour commands, never an AI call, and All lessons
+   * opens the lesson list on the Desk and leaves the session as it is. ChatSidebar keeps
    * this mounted and it decides when to draw, so a call in flight and its error outlive a move to
    * another session.
    */
   import * as api from '$lib/api';
   import { helpTour, refreshHelpTour } from '$lib/stores/helpTour';
+  import { navigateTo } from '$lib/services/navigation';
 
   interface Props {
     /** The open chat session. */
@@ -44,6 +46,16 @@
     }
   }
 
+  async function openLessons() {
+    actionError = null;
+    try {
+      await navigateTo({ view: 'getting_started' });
+    } catch (e) {
+      console.error('[HELP-TOUR] All lessons failed:', e);
+      actionError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
   function next(lessonId: string) {
     void run('help_tour_next', async () => {
       const lesson = await api.helpTourNext(lessonId);
@@ -62,8 +74,9 @@
   <div class="lesson-bar" data-testid="lesson-bar">
     <div class="lesson-bar__row">
       <span class="lesson-bar__count">Lesson {tour.lesson_number} of {tour.lesson_count}</span>
+      <button type="button" class="desk-btn lesson-bar__quiet" onclick={openLessons}>All lessons</button>
       {#if !isLast}
-        <button type="button" class="desk-btn lesson-bar__skip" disabled={inFlight} onclick={skip}>Skip</button>
+        <button type="button" class="desk-btn lesson-bar__quiet" disabled={inFlight} onclick={skip}>Skip</button>
       {/if}
       <button type="button" class="desk-btn btn--primary lesson-bar__next" disabled={inFlight || replying} onclick={() => next(tour!.lesson_id)}>
         {isLast ? 'Finish' : 'Next'}
@@ -100,11 +113,11 @@
     font-weight: 600;
     color: var(--fg-1);
   }
-  .lesson-bar__skip {
+  .lesson-bar__quiet {
     background: transparent;
     color: var(--fg-2);
   }
-  .lesson-bar__skip:hover:not(:disabled) {
+  .lesson-bar__quiet:hover:not(:disabled) {
     color: var(--fg-1);
   }
   .lesson-bar__error {

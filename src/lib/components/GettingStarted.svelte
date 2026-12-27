@@ -77,14 +77,16 @@
               {/if}
             </span>
             <span class="gs__text">
-              <span class="gs__title">{lesson.title}</span>
+              <span class="gs__head">
+                <span class="gs__title">{lesson.title}</span>
+                {#if lesson.done}
+                  <span class="gs__status">Done</span>
+                {:else if lesson.current}
+                  <span class="gs__status gs__status--current">You are here</span>
+                {/if}
+              </span>
               <span class="gs__subtitle">{lesson.subtitle}</span>
             </span>
-            {#if lesson.done}
-              <span class="gs__status">Done</span>
-            {:else if lesson.current}
-              <span class="gs__status gs__status--current">You are here</span>
-            {/if}
           </li>
         {/each}
       </ol>
@@ -159,7 +161,15 @@
     overflow-wrap: anywhere;
   }
 
+  .gs__head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5em;
+  }
+
   .gs__title {
+    flex: 1;
+    min-width: 0;
     color: var(--fg-1);
     font-size: var(--page-text-title);
     font-weight: 600;

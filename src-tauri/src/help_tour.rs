@@ -196,6 +196,13 @@ fn view(conn: &Connection, tour: Tour) -> Result<HelpTourState, String> {
     })
 }
 
+/// Whether there is a lesson list to open (`show_view`). It reads what
+/// `help_tour_state` reads, so a tour the page cannot draw is an error here too.
+pub(crate) fn has_tour(conn: &Connection) -> Result<bool, String> {
+    let state = load_tour(conn)?.map(|tour| view(conn, tour)).transpose()?;
+    Ok(state.is_some())
+}
+
 /// Saves a lesson as an assistant message in the tour's session, attributed to
 /// the session's agent. A message already saved under `id` is left as it is.
 fn insert_lesson_message(
@@ -1316,6 +1323,22 @@ mod tests {
         assert!(help_tour_skip(f.db()).unwrap().is_none());
         assert!(f.next(&doc().lessons[0].id).is_none());
         assert_eq!(f.setting(TOUR_KEY), None);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_has_tour_says_whether_there_is_a_lesson_list_to_show() {
+        let f = Fixture::new();
+        let has = |f: &Fixture| has_tour(&f.db().0.lock().unwrap());
+        assert_eq!(has(&f), Ok(false));
+
+        f.start().expect("start");
+        assert_eq!(has(&f), Ok(true));
+        help_tour_skip(f.db()).expect("skip");
+        assert_eq!(has(&f), Ok(true), "a skipped tour still has its list");
+
+        f.sql("UPDATE ai_settings SET value = 'not json' WHERE key = 'help_tour'");
+        assert!(has(&f).unwrap_err().contains("cannot be read"));
     }
 
     #[test]

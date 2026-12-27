@@ -33,7 +33,7 @@ export type CanvasViewType =
   | 'home'          // Home dashboard
   | 'jobs'         // The Jobs page (#927)
   | 'due_today'    // Due today (agent only; #922 declares it, #923 draws it, no control opens it)
-  | 'getting_started'; // The Pane Help lessons (#1303; nothing opens it until #1304)
+  | 'getting_started'; // The Pane Help lessons (#1303)
 
 /**
  * Views `CanvasRenderer.svelte` actually has a render branch for — NOT the
@@ -107,6 +107,7 @@ export const USER_REACHABLE_VIEWS = [
   'settings',
   'project_config',
   'jobs',
+  'getting_started',
 ] as const satisfies readonly (typeof RENDERED_CANVAS_VIEWS)[number][];
 
 /**
@@ -152,6 +153,7 @@ export const SHOW_VIEW_SCREENS = [
   'kanban',
   'settings',
   'project_config',
+  'getting_started',
 ] as const satisfies readonly (typeof USER_REACHABLE_VIEWS)[number][];
 
 /**

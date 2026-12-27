@@ -159,8 +159,8 @@ const tsUserReachableViews = extractTsUserReachableViews(tsSource);
 
 describe('show_view (tools.rs) <-> canvas.ts SHOW_VIEW_SCREENS parity (#3036 PR2, narrowed by #3043)', () => {
   it('all three files were actually readable and non-trivially parsed to the EXACT expected length (sanity — a regex that silently matches nothing, or matches the wrong array, must fail loudly here, not pass vacuously by comparing two empty/wrong sets)', () => {
-    expect(rsScreens.length).toBe(3);
-    expect(tsScreens.length).toBe(3);
+    expect(rsScreens.length).toBe(4);
+    expect(tsScreens.length).toBe(4);
     expect(tsRenderedViews.length).toBeGreaterThan(rsScreens.length);
     expect(tsUserReachableViews.length).toBeGreaterThan(rsScreens.length);
   });
@@ -216,9 +216,9 @@ describe('show_view (tools.rs) <-> canvas.ts SHOW_VIEW_SCREENS parity (#3036 PR2
     }
   });
 
-  it("#909: both sides are exactly ['kanban','settings','project_config'] and notes_browser is gone from both", () => {
-    expect(tsScreens).toEqual(['kanban', 'settings', 'project_config']);
-    expect(rsScreens).toEqual(['kanban', 'settings', 'project_config']);
+  it("#909, #1304: both sides are exactly ['kanban','settings','project_config','getting_started'] and notes_browser is gone from both", () => {
+    expect(tsScreens).toEqual(['kanban', 'settings', 'project_config', 'getting_started']);
+    expect(rsScreens).toEqual(['kanban', 'settings', 'project_config', 'getting_started']);
     expect(tsScreens).not.toContain('notes_browser');
     expect(rsScreens).not.toContain('notes_browser');
   });
