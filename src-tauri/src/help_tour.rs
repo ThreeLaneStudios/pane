@@ -1009,6 +1009,8 @@ mod tests {
         ))
     }
 
+    /// Pin: passes before #1316 too. A folder another agent holds is never given
+    /// a second one.
     #[test]
     #[serial(pane_test_root)]
     fn help_tour_never_makes_a_second_agent_for_guides_folder() {
