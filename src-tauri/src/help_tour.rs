@@ -420,7 +420,8 @@ fn remove_empty_guide_folder(conn: &Connection, folder: &str) -> Result<(), Stri
     };
     let read_error = |e: std::io::Error| format!("Failed to read the help agent's folder: {e}");
     let mut files = Vec::new();
-    let mut logs = None;
+    // Non-recursive removals, so `logs` goes before the folder that holds it.
+    let mut dirs = Vec::new();
     for entry in std::fs::read_dir(dir.as_path()).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;
         let kind = entry.file_type().map_err(read_error)?;
@@ -444,7 +445,7 @@ fn remove_empty_guide_folder(conn: &Connection, folder: &str) -> Result<(), Stri
             return Ok(());
         }
         if kind.is_dir() {
-            logs = Some(entry.path());
+            dirs.push(relative.join(name));
         } else {
             files.push(name);
         }
@@ -454,8 +455,10 @@ fn remove_empty_guide_folder(conn: &Connection, folder: &str) -> Result<(), Stri
             .remove_file(PaneRoot::System, &relative.join(name))
             .map_err(|e| format!("Failed to remove the help agent's folder: {e}"))?;
     }
-    for path in logs.iter().map(|p| p.as_path()).chain([dir.as_path()]) {
-        std::fs::remove_dir(path)
+    dirs.push(relative);
+    for path in &dirs {
+        pane_fs
+            .remove_dir(PaneRoot::System, path)
             .map_err(|e| format!("Failed to remove the help agent's folder: {e}"))?;
     }
     eprintln!("[HELP-TOUR] Removed the empty folder {folder}");

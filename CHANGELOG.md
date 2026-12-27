@@ -8,6 +8,11 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- First-run setup is now two screens. Welcome lets you start fresh or restore a backup. Connect takes your provider, its key once, and a model from that provider's list. (#1305)
+- After setup, Pane opens in the new Pane Help session, where Guide teaches you the app in 12 short lessons, with "Getting started" beside the chat. If you already use Pane, nothing changes and you see no setup. (#1305)
+- Setup clears your key from the screen as soon as it is accepted. (#1305)
+- Setup no longer asks you to name an agent, upload documents, answer questions, or set up Smart Features. The first three are in New agent, and Smart Features are in Settings, AI. (#1305)
+- If Pane could not finish an interrupted setup at launch, it now shows the error with "Try again" and "Continue". (#1305)
 - internal: a cut-off Pane Help start with no saved Guide is now dropped once setup is complete, or when the next start is for OpenClaw, which used to fail every time. The provider list is now shared so the new setup screens can use it. (#1305)
 - internal: the Pane Help lesson bar has "All lessons", and the agent's `show_view` can open the "Getting started" page. On that page, a row's status sits on its title line, and a narrow header drops "Lesson N of M" before it cuts the title (#1304)
 - internal: added the lesson bar to the Pane Help session, with Next, Skip, and Finish, and earlier lessons collapsed to one line. No tour can be started yet. (#1304)

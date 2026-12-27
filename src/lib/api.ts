@@ -2941,6 +2941,14 @@ export interface HelpTourLesson {
   current: boolean;
 }
 
+/**
+ * Starts the tour, or finishes one that was cut off. Null on an existing install, and then nothing
+ * is saved, not even `onboarding_completed`. An OpenClaw start takes no model.
+ */
+export async function helpTourStart(runtimeType: string, model: string): Promise<HelpTourState | null> {
+  return invoke<HelpTourState | null>('help_tour_start', { runtimeType, model });
+}
+
 /** The tour and its lessons, or null when there is no tour. */
 export async function helpTourState(): Promise<HelpTourState | null> {
   return invoke<HelpTourState | null>('help_tour_state');
