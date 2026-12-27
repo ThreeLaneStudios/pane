@@ -101,7 +101,7 @@ describe('one scroll rule, not a list of pages', () => {
     const drawn = new Set(views.filter((v) => inside.includes(`currentCanvasState.view === '${v}'`)));
     expect(drawn.size).toBe(new Set(views).size);
     expect([...drawn].sort()).toEqual(
-      ['all_tasks', 'due_today', 'home', 'jobs', 'kanban', 'note_editor', 'project_config', 'project_list', 'search_results', 'settings', 'trash'].sort(),
+      ['all_tasks', 'due_today', 'getting_started', 'home', 'jobs', 'kanban', 'note_editor', 'project_config', 'project_list', 'search_results', 'settings', 'trash'].sort(),
     );
   });
 

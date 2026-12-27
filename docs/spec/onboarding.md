@@ -1044,7 +1044,7 @@ Multi-machine sync is not a shipping feature. The account/sync engine that would
 
 ### 6.8 Pane Help lesson file (#1301)
 
-The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. The tour commands below read them. No screen calls those commands yet.
+The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. The tour commands below read them. The lesson list page calls `help_tour_state` (below); no screen calls the other commands yet.
 
 **File format.** Four header values come first, one list item each: `Session name`, `Agent name`, `Agent description`, and `Lesson list page title`. Each lesson follows under `## Lesson N`, numbered from 1 in order:
 
@@ -1097,6 +1097,8 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 - When the tour is `done` or `skipped`, the lesson doc stays and the current lesson section is left out.
 - A `starting` tour, no tour, or any other session: the request is unchanged. Background jobs get no block.
 - A tour that cannot be read is logged under `[HELP-TOUR]`, and the message is sent without the block. Chat does not fail.
+
+**Lesson list page (#1303).** `GettingStarted.svelte` draws the state on the Desk, read through `stores/helpTour.ts` when the app starts and when the page is shown. The tour commands emit no event, so what changes the tour reads it again. The title and every lesson's number, title, and subtitle come from the state. The band shows the title and, at the right, "Lesson N of M" (M is the file's lesson count), or when the tour is `done`, "All M lessons done", or "All lessons done" when fewer lessons apply. Below are a progress line (done lessons over listed lessons) and one row for each listed lesson. A done lesson has a tick in place of its number and "Done"; the current one reads "You are here", also after Skip. The rows are not controls. With no tour the page says "No lessons to show." and has no title; a read that fails shows its error. Nothing opens the page yet (#1304).
 
 ---
 

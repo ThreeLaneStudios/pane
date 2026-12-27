@@ -35,6 +35,7 @@
   import { nextDeskPhase, initialDeskPhase, type DeskPhase } from '$lib/utils/deskMotion';
   import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, type ChatTokens } from '$lib/utils/chatLayout';
   import * as api from '$lib/api';
+  import { refreshHelpTour } from '$lib/stores/helpTour';
   import type { NoteMeta } from '$lib/types';
   import { get } from 'svelte/store';
   import { invoke } from '@tauri-apps/api/core';
@@ -453,6 +454,8 @@
     const stopPlaceRule = startPlaceRule();
     // #1222 (§42.4): what the Desk showed before, for Back.
     const stopDeskHistory = startDeskHistory();
+    // #1303: the lesson list's title, for its history chips and Back.
+    void refreshHelpTour();
 
     // Listen for template shortcut from Editor (TipTap intercepts Cmd+Shift+T)
     const templateHandler = () => { showTemplates = true; };

@@ -16,6 +16,7 @@
   import DeskNote from './DeskNote.svelte';
   import DeskFrame from './DeskFrame.svelte';
   import DeskPage from './DeskPage.svelte';
+  import GettingStarted from './GettingStarted.svelte';
   import { deskNotice, clearDeskNotice, keepDeskNoticeOnlyOn, showDeskNotice } from '$lib/stores/deskNotice';
   import ProjectSettings from './ProjectSettings.svelte';
   
@@ -64,7 +65,7 @@
   let bodyScroll: 'self' | 'frame' = $derived(SELF_SCROLLING_VIEWS.includes(currentCanvasState.view) ? 'self' : 'frame');
   // #1139, #1203: one header band for every Desk screen. Home (the Desk is hidden there) and an
   // unknown view draw none.
-  const BAND_VIEWS = ['note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'jobs', 'due_today', 'settings'];
+  const BAND_VIEWS = ['note_editor', 'project_list', 'all_tasks', 'trash', 'search_results', 'project_config', 'jobs', 'due_today', 'settings', 'getting_started'];
   let bandShown = $derived(
     BAND_VIEWS.includes(currentCanvasState.view) ||
       (currentCanvasState.view === 'kanban' && !!currentCanvasState.context.projectId),
@@ -431,6 +432,9 @@
 
     {:else if currentCanvasState.view === 'jobs'}
       <ScheduledPanel />
+
+    {:else if currentCanvasState.view === 'getting_started'}
+      <GettingStarted />
     
     {:else if currentCanvasState.view === 'search_results' && isLoading}
       <!-- A loading line of its own, so "No results" never flashes while the search runs. -->

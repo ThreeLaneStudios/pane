@@ -1,6 +1,6 @@
 /**
  * #1221 (part of #799), spec `docs/spec/home-views.md` §42.3: one page size. A centred Desk page
- * (the due list, Jobs, Trash, the search results) is sized by `DeskPage.svelte` and the `--page-*`
+ * (the due list, Jobs, Trash, the search results, Getting started) is sized by `DeskPage.svelte` and the `--page-*`
  * tokens in `app.css`, and by nothing else. jsdom has no layout, so what the column measures is
  * proven in `tests/e2e/c65-sidebar-overlay-visual.spec.ts`; here are the source rules.
  */
@@ -21,8 +21,9 @@ const sources: Record<string, string> = {
   ScheduledPanel: read('ScheduledPanel.svelte'),
   Trash: read('Trash.svelte'),
   CanvasRenderer: read('CanvasRenderer.svelte'),
+  GettingStarted: read('GettingStarted.svelte'),
 };
-const PAGES = ['DueTodayView', 'ScheduledPanel', 'Trash', 'CanvasRenderer'];
+const PAGES = ['DueTodayView', 'ScheduledPanel', 'Trash', 'CanvasRenderer', 'GettingStarted'];
 
 /** The rules of a component's style block, one per selector of each list. */
 function rules(source: string): Array<{ selector: string; body: string }> {
@@ -38,12 +39,14 @@ const BOXES: Record<string, string[]> = {
   ScheduledPanel: ['.jobs-block'],
   Trash: ['.subtitle', '.trash-content', '.trash-item'],
   CanvasRenderer: ['.search-results-view'],
+  GettingStarted: ['.gs__progress', '.gs__list', '.gs__row'],
 };
 const TEXT: Record<string, string[]> = {
   DueTodayView: ['.due__heading', '.due__date', '.due__summary', '.due__state', '.due__title', '.due__note', '.due__project', '.due__pill'],
   ScheduledPanel: ['.sp-tabs span', '.sc-t', '.sc-m', '.sc-r', '.lnk', '.review', '.jobs-page .sp-status', '.jobs-page .row-err'],
   Trash: ['.item-title', '.item-meta', '.restore-btn', '.delete-btn', '.empty-state h3', '.empty-state p'],
   CanvasRenderer: ['.search-results-view .section h3', '.search-results-view .note-title', '.search-results-view .note-meta'],
+  GettingStarted: ['.gs__title', '.gs__subtitle', '.gs__status', '.gs__state'],
 };
 const BOX_PROPS = /^(font-size|width|max-width|padding|padding-block|padding-inline|padding-left|padding-right|padding-top|padding-bottom)$/;
 const TEXT_PROPS = /^font-size$/;

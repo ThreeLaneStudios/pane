@@ -111,6 +111,7 @@
 
   let boardLabel = $derived(actions?.boardLabel ?? 'Board');
   let pageAction = $derived(actions?.pageAction);
+  let pageNote = $derived(actions?.pageNote);
 
   function run(name: 'board' | 'newNote' | 'newSheet' | 'openSettings' | 'pageAction') {
     const handler = name === 'pageAction' ? pageAction?.run : actions?.[name];
@@ -160,7 +161,8 @@
       left: widthOf('left') ?? 0,
       gap: parseFloat(cs.columnGap) || 0,
       board: pair('board'),
-      pageAction: widthOf('page-action'),
+      // A page with no project brings an action or a note; both never step down.
+      pageAction: widthOf('page-action') ?? widthOf('page-note'),
       newSheet: pair('new-sheet'),
       newNote: pair('new-note'),
       settings: pair('settings', 'short'),
@@ -172,7 +174,7 @@
 
   // What the band names or draws changed: measure again, after the DOM is updated.
   $effect(() => {
-    void [backTo, projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label, pageAction?.kind];
+    void [backTo, projectName, folderName, showBoard, !!namedProjectId, pageTitle, pageSub, boardLabel, pageAction?.label, pageAction?.kind, pageNote];
     measure();
   });
 
@@ -278,6 +280,9 @@
   </div>
 
   <div class="desk-band__actions">
+    {#if pageNote}
+      <span class="desk-band__note" data-testid="desk-band-note">{pageNote}</span>
+    {/if}
     {#if showBoard}
       <button
         type="button"
@@ -418,6 +423,9 @@
     {#if showBoard}
       <span class="desk-btn btn--quiet" data-measure="board-full">{@render boardGlyph()}<span class="desk-band__label" data-label={boardLabel}></span></span>
       <span class="desk-btn desk-btn--icon btn--quiet" data-measure="board-icon">{@render boardGlyph()}</span>
+    {/if}
+    {#if pageNote}
+      <span class="desk-band__note" data-measure="page-note"><span class="desk-band__label" data-label={pageNote}></span></span>
     {/if}
     {#if pageAction}
       <span class="desk-btn" data-measure="page-action">{#if pageAction.kind === 'outline'}{@render plusGlyph()}{/if}<span class="desk-band__label" data-label={pageAction.label}></span></span>
@@ -587,6 +595,12 @@
     white-space: nowrap;
     font-size: 14px;
     color: var(--fg-3);
+  }
+
+  .desk-band__note {
+    white-space: nowrap;
+    font-size: 14px;
+    color: var(--fg-2);
   }
 
   .desk-band__actions {

@@ -8,8 +8,10 @@
  * An offer (#1215) is the button for a target a project's session was not shown: the same object, saved
  * on the call as `offered`.
  */
+import { get } from 'svelte/store';
 import * as api from '$lib/api';
 import deskViews from '$lib/stores/deskViews.json';
+import { helpTour } from '$lib/stores/helpTour';
 import { ENTITY_CATEGORY, ENTITY_NOTE, ENTITY_SHEET, subscribeDataChanged } from '$lib/refreshEvent';
 import { boardTabFolders, effectiveBoardFolder } from '$lib/utils/boardFolderFilter';
 import { PAGE_TITLES } from '$lib/utils/deskPageTitles';
@@ -38,7 +40,7 @@ export interface ChipNote {
   deleted_at?: string | null;
 }
 
-export type ChipIcon = 'board' | 'note' | 'sheet' | 'due' | 'all-projects' | 'all-tasks' | 'trash' | 'jobs';
+export type ChipIcon = 'board' | 'note' | 'sheet' | 'due' | 'all-projects' | 'all-tasks' | 'trash' | 'jobs' | 'getting-started';
 
 interface LabelInput {
   target: ChipTarget;
@@ -94,6 +96,8 @@ export const CHIP_RULES: Record<string, ChipRule> = {
   all_tasks: page('all_tasks', 'all-tasks'),
   trash: page('trash', 'trash'),
   jobs: page('jobs', 'jobs'),
+  // #1303: the title is the lesson file's, so it is read from the tour, never typed here.
+  getting_started: { icon: () => 'getting-started', label: () => get(helpTour).tour?.list_title ?? '' },
   search_results: 'none',
   home: 'none',
   settings: 'none',

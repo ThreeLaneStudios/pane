@@ -32,7 +32,8 @@ export type CanvasViewType =
   | 'tags-manage'    // Tag management view
   | 'home'          // Home dashboard
   | 'jobs'         // The Jobs page (#927)
-  | 'due_today';    // Due today (agent only; #922 declares it, #923 draws it, no control opens it)
+  | 'due_today'    // Due today (agent only; #922 declares it, #923 draws it, no control opens it)
+  | 'getting_started'; // The Pane Help lessons (#1303; nothing opens it until #1304)
 
 /**
  * Views `CanvasRenderer.svelte` actually has a render branch for — NOT the
@@ -70,6 +71,7 @@ export const RENDERED_CANVAS_VIEWS = [
   'project_config',
   'due_today',
   'jobs',
+  'getting_started',
 ] as const satisfies readonly CanvasViewType[];
 
 /**

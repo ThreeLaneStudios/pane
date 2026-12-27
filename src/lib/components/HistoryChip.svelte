@@ -16,6 +16,7 @@
   import { claimDesk } from '$lib/services/deskClaim';
   import { canvasState } from '$lib/stores/canvas';
   import { today } from '$lib/stores/today';
+  import { helpTour } from '$lib/stores/helpTour';
   import { ENTITY_CATEGORY, ENTITY_NOTE, ENTITY_PROJECT, ENTITY_SHEET, subscribeDataChanged } from '$lib/refreshEvent';
   import { titleWhenCut } from '$lib/utils/titleWhenCut';
   import {
@@ -61,7 +62,11 @@
   let gone = $derived(noteGone || projectGone);
   let showing = $derived(!gone && !offered && isShowing(target, $canvasState, $projects));
   let status = $derived(gone ? 'No longer available' : offered ? '' : showing ? 'Showing' : 'Open');
-  let label = $derived(offered ? offerLabel(target, $projects, note) : chipLabel(target, $projects, note, $today));
+  // #1303: `chipLabel` reads the tour's title from its store, so the chip also follows that store.
+  let label = $derived.by(() => {
+    void $helpTour;
+    return offered ? offerLabel(target, $projects, note) : chipLabel(target, $projects, note, $today);
+  });
   let icon = $derived(offered ? null : chipIcon(target, note));
 
   let dotProject = $derived(
@@ -165,6 +170,8 @@
       <rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 12l3 3 5-6"/>
     {:else if icon === 'jobs'}
       <circle cx="12" cy="13" r="7"/><path d="M12 9.5V13l2.5 1.5M9 3h6"/>
+    {:else if icon === 'getting-started'}
+      <path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2zM22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"/>
     {:else if icon === 'all-tasks'}
       <polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>
     {:else}
