@@ -9,6 +9,7 @@ use crate::agents::{self, CreateLocalAgentRequest};
 use crate::ai::openrouter::split_system_cache_tail;
 use crate::ai::provider::ChatMessage;
 use crate::database::{self, DbState};
+use crate::filesystem_policy::{ExistingKind, PaneFs, PaneRoot};
 use crate::help::{self, HelpDoc, Lesson};
 
 /// The `ai_settings` key that holds the tour.
@@ -388,6 +389,94 @@ pub(crate) fn resume_interrupted_start(conn: &Connection) -> Result<(), String> 
     Ok(())
 }
 
+fn setup_completed(conn: &Connection) -> Result<bool, String> {
+    let completed = read_setting(conn, "onboarding_completed")?;
+    Ok(completed.is_some_and(|value| value.trim_matches('"') == "true"))
+}
+
+/// Removes the folder a cut-off start left, only if it holds nothing: an empty
+/// or missing `SOUL.md` and `MEMORY.md`, an empty `logs`, and the generated
+/// `IDENTITY.md`. A folder an agent holds, or one with anything else, is kept.
+/// Files are removed one at a time, so nothing else can be deleted with them.
+fn remove_empty_guide_folder(conn: &Connection, folder: &str) -> Result<(), String> {
+    let held: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_agents WHERE workspace_path = ?1)",
+            params![folder],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to check the help agent's folder: {e}"))?;
+    if held {
+        return Ok(());
+    }
+    let pane_fs = PaneFs::from_pane_root(database::get_pane_root())
+        .map_err(|e| format!("Filesystem policy error: {e}"))?;
+    let relative = PaneFs::relative_from_names([folder])
+        .map_err(|e| format!("Invalid help agent folder: {e}"))?;
+    let dir = match pane_fs.authorize_existing(PaneRoot::System, &relative, ExistingKind::Directory) {
+        Ok(dir) => dir,
+        Err(e) if e.is_not_found() => return Ok(()),
+        Err(e) => return Err(format!("Failed to authorize the help agent's folder: {e}")),
+    };
+    let read_error = |e: std::io::Error| format!("Failed to read the help agent's folder: {e}");
+    let mut files = Vec::new();
+    let mut logs = None;
+    for entry in std::fs::read_dir(dir.as_path()).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let kind = entry.file_type().map_err(read_error)?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let empty = match name.as_str() {
+            "IDENTITY.md" => kind.is_file(),
+            "SOUL.md" | "MEMORY.md" => {
+                kind.is_file() && entry.metadata().map_err(read_error)?.len() == 0
+            }
+            "logs" => {
+                kind.is_dir()
+                    && std::fs::read_dir(entry.path())
+                        .map_err(read_error)?
+                        .next()
+                        .is_none()
+            }
+            _ => false,
+        };
+        if !empty {
+            eprintln!("[HELP-TOUR] Keeping folder {folder}: it has content");
+            return Ok(());
+        }
+        if kind.is_dir() {
+            logs = Some(entry.path());
+        } else {
+            files.push(name);
+        }
+    }
+    for name in files {
+        pane_fs
+            .remove_file(PaneRoot::System, &relative.join(name))
+            .map_err(|e| format!("Failed to remove the help agent's folder: {e}"))?;
+    }
+    for path in logs.iter().map(|p| p.as_path()).chain([dir.as_path()]) {
+        std::fs::remove_dir(path)
+            .map_err(|e| format!("Failed to remove the help agent's folder: {e}"))?;
+    }
+    eprintln!("[HELP-TOUR] Removed the empty folder {folder}");
+    Ok(())
+}
+
+/// Forgets a `starting` tour that has no agent row. A folder that cannot be
+/// removed is reported and does not stop the start.
+fn drop_unstarted_tour(conn: &Connection, tour: &Tour) -> Result<(), String> {
+    eprintln!("[HELP-TOUR] Dropping an unfinished start: agent={}", tour.agent_id);
+    // An imported agent's id need not name a folder, and then there is none.
+    if let Ok(folder) = guide_folder(&tour.agent_id) {
+        if let Err(e) = remove_empty_guide_folder(conn, &folder) {
+            eprintln!("[HELP-TOUR] {e}");
+        }
+    }
+    conn.execute("DELETE FROM ai_settings WHERE key = ?1", params![TOUR_KEY])
+        .map_err(|e| format!("Failed to drop the unfinished help tour: {e}"))?;
+    database::flush_ai_to_config_all_keys(conn)
+}
+
 /// The seven start rules of §6.8, in order.
 fn start(conn: &Connection, runtime_type: &str, model: &str) -> Result<Option<Tour>, String> {
     let model = model.trim();
@@ -397,14 +486,20 @@ fn start(conn: &Connection, runtime_type: &str, model: &str) -> Result<Option<To
         if tour.status != TourStatus::Starting {
             return Ok(Some(tour));
         }
-        if agent_runtime(conn, &tour.agent_id)?.is_none() && model.is_empty() {
-            return Err("Choose a model for the help agent".to_string());
+        let no_agent = agent_runtime(conn, &tour.agent_id)?.is_none();
+        // With no agent row, a start cannot be finished once setup is complete,
+        // or by an OpenClaw start, which creates no agent. The rules below apply.
+        if no_agent && (setup_completed(conn)? || runtime_type == "openclaw") {
+            drop_unstarted_tour(conn, &tour)?;
+        } else {
+            if no_agent && model.is_empty() {
+                return Err("Choose a model for the help agent".to_string());
+            }
+            return finish_start(conn, tour, create_with).map(Some);
         }
-        return finish_start(conn, tour, create_with).map(Some);
     }
     // 3: an existing install.
-    let completed = read_setting(conn, "onboarding_completed")?;
-    if completed.is_some_and(|value| value.trim_matches('"') == "true") {
+    if setup_completed(conn)? {
         return Ok(None);
     }
     // 4: an OpenClaw default agent is used as it is.
@@ -1203,6 +1298,98 @@ mod tests {
             assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0);
             f.assert_nothing_created();
         }
+    }
+
+    fn guide_dir(f: &Fixture, folder: &str) -> PathBuf {
+        f.root.path().join(".pane/system").join(folder)
+    }
+
+    /// #1305: setup finished some other way, so the cut-off start is dropped.
+    /// Guide is not made later, by a start or by the launch integrity check.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_leftover_starting_tour_is_dropped_once_setup_is_complete() {
+        for model in [MODEL, ""] {
+            let (f, folder) = interrupted_before_the_row();
+            f.put_setting("onboarding_completed", "true");
+
+            let started = help_tour_start(RUNTIME.into(), model.into(), f.db()).unwrap();
+
+            assert!(started.is_none());
+            assert_eq!(f.setting(TOUR_KEY), None);
+            assert!(!guide_dir(&f, &folder).exists(), "the empty folder is removed");
+            check_integrity(&f);
+            assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0);
+            assert_eq!(f.count("SELECT COUNT(*) FROM chat_sessions"), 0);
+        }
+    }
+
+    /// #1305: a cut-off start, then OpenClaw. The unusable row is dropped and
+    /// the session is bound to the OpenClaw agent.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_interrupted_start_then_openclaw_binds_the_openclaw_agent() {
+        let (f, folder) = interrupted_before_the_row();
+        f.seed_agent("oc-main", "openclaw", Some("main"));
+
+        let state = help_tour_start("openclaw".into(), String::new(), f.db())
+            .unwrap()
+            .expect("tour");
+
+        assert_eq!(state.agent_id, "oc-main");
+        assert_eq!(state.status, TourStatus::Active);
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM chat_sessions"), 1);
+        assert_eq!(f.count("SELECT COUNT(*) FROM chat_messages_local"), 1);
+        assert!(!guide_dir(&f, &folder).exists(), "the empty folder is removed");
+    }
+
+    /// #1305: with no OpenClaw agent the start still fails, but the unusable row
+    /// is gone, so the next start with a provider works.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_interrupted_start_then_openclaw_with_no_agent_recovers() {
+        let (f, _) = interrupted_before_the_row();
+
+        let error = help_tour_start("openclaw".into(), String::new(), f.db())
+            .expect_err("there is no agent to use");
+
+        assert!(error.contains("no OpenClaw agent"), "{error}");
+        assert_eq!(f.setting(TOUR_KEY), None);
+        f.start().unwrap().expect("tour");
+        f.assert_started_once();
+    }
+
+    /// #1305: a folder that holds anything is never removed.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_dropping_a_start_keeps_a_folder_with_content() {
+        for file in ["SOUL.md", "MEMORY.md", "RULES.md", "logs/2026-01-01.md"] {
+            let (f, folder) = interrupted_before_the_row();
+            let path = guide_dir(&f, &folder).join(file);
+            std::fs::write(&path, "Mine.").unwrap();
+            f.put_setting("onboarding_completed", "true");
+
+            assert!(f.start().unwrap().is_none());
+
+            assert_eq!(f.setting(TOUR_KEY), None, "{file}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "Mine.");
+            assert!(guide_dir(&f, &folder).join("IDENTITY.md").exists(), "{file}");
+        }
+    }
+
+    /// #1305: a folder another agent holds is left as it is.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_dropping_a_start_keeps_another_agents_folder() {
+        let (f, folder) = interrupted_before_the_row();
+        f.seed_agent(&folder, RUNTIME, None);
+        f.put_setting("onboarding_completed", "true");
+
+        assert!(f.start().unwrap().is_none());
+
+        assert_eq!(f.setting(TOUR_KEY), None);
+        assert!(guide_dir(&f, &folder).join("SOUL.md").exists());
     }
 
     #[test]

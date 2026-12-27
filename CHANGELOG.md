@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: a cut-off Pane Help start with no saved Guide is now dropped once setup is complete, or when the next start is for OpenClaw, which used to fail every time. The provider list is now shared so the new setup screens can use it. (#1305)
 - internal: the Pane Help lesson bar has "All lessons", and the agent's `show_view` can open the "Getting started" page. On that page, a row's status sits on its title line, and a narrow header drops "Lesson N of M" before it cuts the title (#1304)
 - internal: added the lesson bar to the Pane Help session, with Next, Skip, and Finish, and earlier lessons collapsed to one line. No tour can be started yet. (#1304)
 - internal: a Pane Help start that is cut off before Guide is saved no longer leaves a `recovered` agent at the next launch, so the start can be finished. (#1316)
