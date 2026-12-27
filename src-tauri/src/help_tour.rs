@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::agents::{self, CreateLocalAgentRequest};
+use crate::ai::openrouter::split_system_cache_tail;
 use crate::ai::provider::ChatMessage;
 use crate::database::{self, DbState};
 use crate::help::{self, HelpDoc, Lesson};
@@ -484,13 +485,63 @@ fn next(conn: &Connection, expected_lesson_id: &str) -> Result<Option<HelpTourMe
     Ok(Some(message))
 }
 
-/// The Pane Help lesson block for this session, or `None` when it gets none.
-fn lesson_block(_conn: &Connection, _session_id: &str) -> Result<Option<String>, String> {
-    Ok(None)
+/// The Pane Help lesson block for `session_id`, or `None` when it gets none:
+/// only the tour's saved session does, once the tour has started (§6.8). All
+/// but the two framing sentences comes from the lesson file.
+fn lesson_block(conn: &Connection, session_id: &str) -> Result<Option<String>, String> {
+    let Some(tour) = load_tour(conn)? else {
+        return Ok(None);
+    };
+    if tour.status == TourStatus::Starting || tour.session_id.as_deref() != Some(session_id) {
+        return Ok(None);
+    }
+    let doc = help::bundled()?;
+    let openclaw = is_openclaw(conn, &tour.agent_id)?;
+    let mut block = String::from(
+        "\n\n## Pane Help lesson doc\n\nThis is the Pane Help session. Answer questions about Pane from this doc only.",
+    );
+    for lesson in applicable(&doc, openclaw) {
+        block.push_str(&format!(
+            "\n\n### Lesson {}: {}\n\n{}",
+            lesson.number,
+            lesson.title,
+            lesson.message()
+        ));
+    }
+    if tour.status == TourStatus::Active {
+        let lesson = current_lesson(&doc, &tour, openclaw)?;
+        block.push_str(&format!(
+            "\n\n## Current lesson\n\nThe user is on lesson {} of {}: {}. Asking a question does not move the lesson. Only the Next button does.",
+            lesson.number,
+            doc.lessons.len(),
+            lesson.title
+        ));
+    }
+    Ok(Some(block))
 }
 
-/// Tells the AI which Pane Help lesson the user is on (§6.8).
-pub(crate) fn add_lesson_block(_conn: &Connection, _session_id: &str, _messages: &mut [ChatMessage]) {}
+/// Tells the AI which Pane Help lesson the user is on: puts the lesson block
+/// into the built system message, ahead of the clock paragraph. It is added
+/// after the builder so that no lesson line is moved as workspace context is.
+/// A tour that cannot be read is logged and the messages are sent as built.
+pub(crate) fn add_lesson_block(conn: &Connection, session_id: &str, messages: &mut [ChatMessage]) {
+    let block = match lesson_block(conn, session_id) {
+        Ok(Some(block)) => block,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[HELP-TOUR] The lesson doc was left out of the prompt: {e}");
+            return;
+        }
+    };
+    let Some(system) = messages.iter_mut().find(|message| message.role == "system") else {
+        eprintln!("[HELP-TOUR] The lesson doc was left out of the prompt: no system message");
+        return;
+    };
+    let (head, tail) = split_system_cache_tail(&system.content);
+    let content = format!("{head}{block}{}", tail.unwrap_or_default());
+    eprintln!("[HELP-TOUR] Lesson doc added: chars={}", block.chars().count());
+    system.content = content;
+}
 
 fn lock<'a>(db: &'a State<DbState>) -> Result<std::sync::MutexGuard<'a, database::DbConn>, String> {
     db.0.lock()
