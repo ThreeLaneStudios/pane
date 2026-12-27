@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.111] - 2026-12-27
+
 - First-run setup is now two screens. Welcome lets you start fresh or restore a backup. Connect takes your provider, its key once, and a model from that provider's list. (#1305)
 - After setup, Pane opens in the new Pane Help session, where Guide teaches you the app in 12 short lessons, with "Getting started" beside the chat. If you already use Pane, nothing changes and you see no setup. (#1305)
 - Setup clears your key from the screen as soon as it is accepted. (#1305)
