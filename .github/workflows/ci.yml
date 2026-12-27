@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/**'
       - 'recipes/**'
+      - 'src-tauri/src/help/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'tsconfig.json'
@@ -47,6 +48,7 @@ jobs:
             frontend:
               - 'src/**'
               - 'recipes/**'
+              - 'src-tauri/src/help/**'
               - 'package.json'
               - 'pnpm-lock.yaml'
               - 'tsconfig.json'

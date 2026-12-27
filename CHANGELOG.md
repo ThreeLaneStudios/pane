@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: added the bundled Pane Help lesson file, Guide's Soul, their parser, and a test that keeps the app labels the lessons name. Nothing shows them yet. (#1301)
 - The Settings tab "Templates" is now called "Note templates", so it is not confused with agent templates. (#1300)
 - New agent can start from a template: Researcher, Strategist, or Writer. A template gives the agent its Soul right away, with no setup questions. (#1288)
 - Errors on the New agent screen no longer show a server address written as host and port. (#1288)
