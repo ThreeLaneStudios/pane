@@ -216,12 +216,16 @@ describe('Connect: provider and key', () => {
     expect(button(c, 'Open Pane')!.disabled).toBe(true);
   });
 
-  it('a key check that ends after the provider was changed saves nothing', async () => {
+  it.each([
+    ['the provider was changed', (c: HTMLElement) => chooseProvider(c, 'openrouter')],
+    ['Back was pressed', (c: HTMLElement) => press(c, 'Back')],
+  ])('a key check that ends after %s saves nothing', async (_what, leave) => {
     let accept = () => {};
-    const c = await mount({ validate_anthropic_key: () => new Promise<void>((r) => { accept = r; }) });
+    const c = await mount({ check_fresh_install: () => true, validate_anthropic_key: () => new Promise<void>((r) => { accept = r; }) });
+    await press(c, 'Start fresh');
     await chooseProvider(c, 'anthropic');
     await enterKey(c);
-    await chooseProvider(c, 'openrouter');
+    await leave(c);
     accept();
     await settle();
     expect(saves()).toHaveLength(0);

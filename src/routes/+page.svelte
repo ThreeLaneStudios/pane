@@ -36,6 +36,7 @@
   import { resolveChatLayout, dragChatWidth, dragIntent, keyIntent, readChatTokens, type ChatTokens } from '$lib/utils/chatLayout';
   import * as api from '$lib/api';
   import { refreshHelpTour } from '$lib/stores/helpTour';
+  import { openHelpTour } from '$lib/services/openHelpTour';
   import type { NoteMeta } from '$lib/types';
   import { get } from 'svelte/store';
   import { invoke } from '@tauri-apps/api/core';
@@ -57,6 +58,9 @@
   } from '$lib/refreshEvent';
 
   let showOnboarding = $state(false);
+  /** #1305: why a cut-off setup could not be finished. The user picks what happens next. */
+  let setupError: string | null = $state(null);
+  let retryingSetup = $state(false);
   let authReady = $state(false);
   let windowWidth = $state(window.innerWidth);
   import { autoSync } from '$lib/sync';
@@ -359,9 +363,27 @@
         console.log('[ONBOARD] should_show_onboarding returned false — skipping');
         showOnboarding = false;
       }
+      setupError = null;
     } catch (err) {
       console.error('[ONBOARD] Error checking onboarding:', err);
-      showOnboarding = false; // Database errors should NOT trigger onboarding
+      showOnboarding = false; // An error should NOT trigger onboarding: it is shown instead (§6.3A)
+      setupError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** The check finishes a cut-off setup, so a retry that works lands in the tour like setup does. */
+  async function retrySetup() {
+    retryingSetup = true;
+    try {
+      await checkOnboarding();
+      if (setupError !== null || showOnboarding) return;
+      const tour = await api.helpTourState();
+      if (tour?.status === 'active') await openHelpTour(tour);
+    } catch (err) {
+      console.error('[ONBOARD] Could not open Pane Help after the retry:', err);
+      setupError = err instanceof Error ? err.message : String(err);
+    } finally {
+      retryingSetup = false;
     }
   }
 
@@ -791,6 +813,17 @@
       $projects = refreshed;
     } catch {}
   }} />
+{:else if setupError !== null}
+  <div class="setup-error" role="alertdialog" aria-modal="true" aria-labelledby="setup-error-title" data-testid="setup-error">
+    <div class="setup-error-box">
+      <h2 id="setup-error-title">Pane could not finish setting up</h2>
+      <p>{setupError}</p>
+      <div class="setup-error-actions">
+        <button class="setup-error-retry" onclick={retrySetup} disabled={retryingSetup}>{retryingSetup ? 'Trying...' : 'Try again'}</button>
+        <button onclick={() => (setupError = null)} disabled={retryingSetup}>Continue</button>
+      </div>
+    </div>
+  </div>
 {/if}
 <div class="app" class:menu-pinned={$sidebarMenuOpen} data-chat-side={$chatSide} data-desk={deskPhase} data-desk-glide={deskGlide} style:--desk-glide-inset={px(deskGlide === 'out' ? lastInset : deskInset)} bind:this={appEl} data-theme={$darkMode ? 'dark' : 'light'} data-testid="app-loaded">
   <!-- Navigation sidebar: always the far left (#925, Matt's ruling of Dec 19). -->
@@ -886,6 +919,15 @@
 {/if}
 
 <style>
+  .setup-error { position: fixed; inset: 0; z-index: 9999; display: flex; padding: 24px; background: #0a0a0f; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif; }
+  .setup-error-box { width: 100%; max-width: 480px; margin: auto; }
+  .setup-error-box h2 { margin: 0 0 10px; font-size: 20px; }
+  .setup-error-box p { margin: 0 0 20px; font-size: 14px; line-height: 1.5; color: #a1a1aa; overflow-wrap: anywhere; }
+  .setup-error-actions { display: flex; gap: 12px; }
+  .setup-error-actions button { height: 40px; padding: 0 18px; border: 1px solid #3a3a42; border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 14px; cursor: pointer; }
+  .setup-error-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .setup-error-actions .setup-error-retry { border: none; background: #00e4e4; color: #0a0a0f; font-weight: 600; }
+
   .app {
     display: flex;
     /* C27 (#3144), second attempt: the prior fix (`ad0c074a`, #3139)

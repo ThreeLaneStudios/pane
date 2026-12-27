@@ -28,18 +28,22 @@ export const PROVIDER_ROWS: ProviderRow[] = [
 export const API_PROVIDER_META: Record<ApiProviderOption, {
   hasApiKey: boolean;
   apiKeyHint: string;
+  /** Where `apiKeyHint` points. */
+  apiKeyUrl?: string;
   baseUrlDefault?: string;
   hasBaseUrl: boolean;
 }> = {
   anthropic: {
     hasApiKey: true,
     apiKeyHint: 'Get your API key at console.anthropic.com',
+    apiKeyUrl: 'https://console.anthropic.com/settings/keys',
     baseUrlDefault: 'https://api.anthropic.com/v1',
     hasBaseUrl: true,
   },
   openrouter: {
     hasApiKey: true,
     apiKeyHint: 'Get your API key at openrouter.ai/keys',
+    apiKeyUrl: 'https://openrouter.ai/keys',
     baseUrlDefault: 'https://openrouter.ai/api/v1',
     hasBaseUrl: true,
   },
@@ -52,6 +56,7 @@ export const API_PROVIDER_META: Record<ApiProviderOption, {
   venice: {
     hasApiKey: true,
     apiKeyHint: 'Get a key at venice.ai/settings/api',
+    apiKeyUrl: 'https://venice.ai/settings/api',
     // Spec §28.5: Venice has no Base URL field — no default to prefill/discard.
     hasBaseUrl: false,
   },

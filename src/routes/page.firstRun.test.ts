@@ -9,14 +9,18 @@ import { activeChatThreadId } from '$lib/stores/app';
 import { canvasState } from '$lib/stores/canvas';
 import Page from './+page.svelte';
 
-const { shouldShow, tourState } = vi.hoisted(() => ({ shouldShow: vi.fn(), tourState: vi.fn() }));
+const { shouldShow, tourState, session } = vi.hoisted(() => ({
+  shouldShow: vi.fn(),
+  tourState: vi.fn(),
+  session: (id: string) => ({ id, project_id: 'workspace', title: id, origin: 'user', created_at: '2026-01-01T00:00:00Z', last_active_at: '2026-01-01T00:00:00Z' }),
+}));
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (cmd: string, args: any = {}) => {
     if (cmd === 'should_show_onboarding') return shouldShow();
     if (cmd === 'help_tour_state') return tourState();
     if (cmd === 'check_fresh_install') return true;
-    if (cmd === 'get_active_session') return { id: 'launch-session', project_id: 'workspace' };
-    if (cmd === 'switch_session') return { id: args.sessionId, project_id: 'workspace' };
+    if (cmd === 'get_active_session') return session('launch-session');
+    if (cmd === 'switch_session') return session(args.sessionId);
     return [];
   }),
   convertFileSrc: (p: string) => p,
