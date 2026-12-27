@@ -354,6 +354,21 @@ describe('earlier lessons', () => {
     expect([shown(2), shown(3)]).toEqual([false, true]);
   });
 
+  it('stay collapsed after Finish, and the last lesson stays open', async () => {
+    tour!.number = 6;
+    be.messages[HELP.id] = [1, 2, 3, 4, 5, 6].map((n) => ({ id: rowId(n), thread_id: HELP.id, role: 'assistant', content: `Lesson ${n} words`, created_at: '' }));
+    await show();
+    await fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
+    await waitFor(() => expect(bar()).toBeNull());
+    await settle();
+    expect(get(helpTour).tour!.status).toBe('done');
+    expect([1, 2, 3, 4, 5, 6].map(shown)).toEqual([false, false, false, false, false, true]);
+    expect(line(6), 'the last lesson is not collapsed').toBeNull();
+    expect(line(5)!.getAttribute('aria-expanded')).toBe('false');
+    await fireEvent.click(line(5)!);
+    expect(shown(5)).toBe(true);
+  });
+
   it('are only the tour session own messages', async () => {
     be.messages[OTHER.id].push({ id: rowId(1), thread_id: OTHER.id, role: 'assistant', content: 'a copy elsewhere', created_at: '' });
     await show(OTHER);
