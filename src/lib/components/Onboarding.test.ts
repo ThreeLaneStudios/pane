@@ -452,6 +452,26 @@ describe('OpenClaw pairing trust boundary', () => {
     expect(saves()).toHaveLength(0);
   });
 
+  it.each([
+    ['fingerprint', { tls_fingerprint: '', cert_pem: 'cert' }],
+    ['certificate', { tls_fingerprint: 'AA:BB:CC:DD', cert_pem: '' }],
+  ])('an empty %s from the gateway is refused on the address step', async (_what, health) => {
+    const c = await atUrl({ gateway_fetch_fingerprint: () => health });
+    await enterUrl(c);
+    expect(c.textContent).toContain("Something responded but it doesn't look like a Pane Gateway.");
+    expect(byId(c, 'oc-url-input')).toBeTruthy();
+    expect(byId(c, 'oc-pairing-code-input')).toBeNull();
+  });
+
+  it('Back from an import error clears it and returns to the fingerprint step', async () => {
+    const c = await pair({ sync_initial_import: () => { throw 'Sync broke'; } });
+    expect(c.textContent).toContain('Sync broke');
+    await press(c, 'Back');
+    expect(byId(c, 'oc-fingerprint')?.textContent).toBe('AA:BB:CC:DD');
+    expect(byId<HTMLInputElement>(c, 'oc-pairing-code-input')!.value).toBe('');
+    expect(c.textContent).not.toContain('Sync broke');
+  });
+
   it('ignores a gateway_hostname and uses one reviewed origin for fetch, exchange, persistence, and sync', async () => {
     await pair();
     expect(invokeMock).toHaveBeenCalledWith('gateway_fetch_fingerprint', { url: URL });
