@@ -15668,14 +15668,21 @@ You are running on {}.",
         // be sent on the wire) replaces the old `&dispatch_cfg.runtime_type` parameter
         // — the prompt now renders literally what's being sent, not a second
         // same-runtime re-derivation of what tools "should" exist.
-        build_messages_with_context_for_runtime(
+        let mut built = build_messages_with_context_for_runtime(
             &effective_system,
             &messages,
             &db_context,
             is_workshop_session,
             &tools,
             &dispatch_cfg.runtime_type,
-        )
+        );
+        // #1302: in the Pane Help session, the AI is told the lessons and which
+        // one the user is on. A failure never stops the chat.
+        match db.0.lock() {
+            Ok(conn) => crate::help_tour::add_lesson_block(&conn, &session_id_str, &mut built),
+            Err(e) => eprintln!("[HELP-TOUR] The lesson doc was left out of the prompt: {e}"),
+        }
+        built
     };
 
     // Debug: log which messages have attachment_ids
