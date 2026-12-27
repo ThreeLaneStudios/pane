@@ -23,6 +23,7 @@ mod filesystem_policy;
 // (post-sync recompute hook) as of PR 7 — no longer dead code, so the
 // PR 6-era `#[allow(dead_code)]` is removed.
 mod formula;
+mod help;
 mod gateway_client;
 mod import;
 mod install_uuid;
