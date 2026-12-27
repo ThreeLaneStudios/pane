@@ -145,7 +145,7 @@ Switch sessions with the picker at the top of the chat. From there you can also 
 
 **Try it:** start a session with your new agent as captain.
 
-**Menu labels named:** Name, Project, Captain, Crew, Home.
+**Menu labels named:** Name, Project, Captain, Crew, Home, +.
 
 ## Lesson 7
 
@@ -172,7 +172,7 @@ To keep something for later, press Save to Memory on any message. Lesson 9 cover
 
 **Try it:** ask “Add a sheet to Test with three columns: task, owner, and due date”, then “Show me all tasks due today.”
 
-**Menu labels named:** All Tasks, Trash, Save to Memory, AI.
+**Menu labels named:** All Tasks, Trash, Save to Memory, AI, Brave Search API key.
 
 ## Lesson 8
 
@@ -198,7 +198,7 @@ One more switch lives in Settings, AI. Web search needs your own Brave Search ke
 
 **Try it:** open Settings, AI, and choose a model for each Smart Feature.
 
-**Menu labels named:** AI, Smart Features, Semantic Search, Save & Test, Home, Pane Help.
+**Menu labels named:** AI, Smart Features, Semantic Search, Save & Test, Home, Pane Help, Brave Search API key.
 
 ## Lesson 9
 
@@ -221,7 +221,7 @@ To save something yourself, press Save to Memory on any message and choose a cat
 
 **Try it:** press Save to Memory on one of my messages, then open Settings, Memories to see it in the list of saved facts.
 
-**Menu labels named:** Save to Memory, Memories, Daily Logs.
+**Menu labels named:** Save to Memory, Memories, Daily Logs, Project settings.
 
 ## Lesson 10
 
@@ -300,4 +300,4 @@ That’s the tour. I’m still here in the Pane Help session whenever you have a
 
 **Try it:** open one of your projects and start a session there.
 
-**Menu labels named:** Columns, Save to Memory, Jobs.
+**Menu labels named:** Columns, Save to Memory, Jobs, Project settings.

@@ -66,7 +66,16 @@ export const ANCHORS: Record<string, Anchor[]> = {
   Name: [sessionField('Name')],
   Project: [sessionField('Project')],
   Captain: [sessionField('Captain')],
-  Crew: [sessionField('Crew <em>(optional)</em>')],
+  // The New session window's field, and the Crew button at the top of the chat.
+  Crew: [
+    sessionField('Crew <em>(optional)</em>'),
+    { file: c('SessionSwitcher'), snippet: '{@render crewGlyph()}<span class="ss-word">Crew</span>' },
+  ],
+  // The New session button at the top of the chat: a plus icon, titled "New session".
+  '+': [
+    { file: c('SessionSwitcher'), snippet: 'title="New session" data-testid="ss-new-line"' },
+    { file: c('SessionSwitcher'), snippet: '<path d="M7 2V12M2 7H12"/></svg><span class="ss-word">New session</span>' },
+  ],
   Trash: [sidebar('Trash')],
   'Save to Memory': [{ file: c('ChatPanel'), snippet: 'title="Save to Memory"' }],
   'Smart Features': [{ file: c('Settings'), snippet: 'align-items:center;gap:8px">\n            SMART FEATURES' }],
@@ -82,5 +91,10 @@ export const ANCHORS: Record<string, Anchor[]> = {
   Acts: [toolLabel('acts', 'Acts')],
   Deletes: [toolLabel('deletes', 'Deletes')],
   Secrets: [{ file: c('SecretsPanel'), snippet: '<div class="eyebrow">Secrets</div>' }],
+  'Brave Search API key': [{ file: c('Settings'), snippet: '<div class="form-row-label">Brave Search API key</div>' }],
+  'Project settings': [
+    { file: c('DeskHeader'), snippet: 'title="Project settings"' },
+    { file: c('DeskHeader'), snippet: "{layout.settings === 'short' ? 'Settings' : 'Project settings'}" },
+  ],
   Columns: [{ file: c('BoardColumnsControl'), snippet: ": 'Columns'}" }],
 };
