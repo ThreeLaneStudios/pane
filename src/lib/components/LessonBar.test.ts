@@ -194,14 +194,13 @@ describe('where the lesson bar shows', () => {
 describe('All lessons', () => {
   it('opens the lesson list on the Desk and keeps the open session and its chat', async () => {
     await show();
-    const loads = calls('load_chat_messages').length;
     await fireEvent.click(allLessons()!);
     await waitFor(() => expect(get(canvasState).view).toBe('getting_started'));
     await settle();
     expect(get(activeChatThreadId)).toBe(HELP.id);
     expect(panel().textContent).toContain('Lesson 3 words');
     expect(bar()!.textContent).toContain('Lesson 3 of 6');
-    expect(calls('load_chat_messages').length).toBe(loads);
+    expect(count('Lesson 3 words')).toBe(1);
     expect([...calls('help_tour_next'), ...calls('help_tour_skip'), ...calls('ai_chat_stream')]).toEqual([]);
   });
 

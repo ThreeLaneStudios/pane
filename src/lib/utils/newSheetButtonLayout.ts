@@ -16,6 +16,7 @@
 //   3. Board to its icon
 //   4. New Note to its icon
 //   5. New Sheet folds into a caret menu beside New Note
+//   6. A page's note (#1304, the lesson list's "Lesson 3 of 12") is not drawn
 // Project settings is never an icon and never folds, and Board never folds.
 //
 // With Back on the band (#1222) its words come first (Matt, Dec 23), then the buttons', in this order:
@@ -39,6 +40,8 @@ export interface BandLayout {
   back?: 'words' | 'arrow';
   /** The note's folder and its slash are not drawn. */
   folderHidden?: true;
+  /** The page's note is not drawn. */
+  noteHidden?: true;
 }
 
 export interface ButtonWidths {
@@ -57,6 +60,8 @@ export interface BandBoxes {
   board: ButtonWidths | null;
   /** The page's own action (New Project, Empty Trash), which never steps down. `null` when there is none. */
   pageAction?: number | null;
+  /** The words a page adds at the right (#1304). `null` or absent when it has none. */
+  note?: number | null;
   newSheet: ButtonWidths | null;
   newNote: ButtonWidths | null;
   /** Project settings: its two wordings. `null` when there is no project. */
@@ -69,13 +74,14 @@ export interface BandBoxes {
   folder?: number;
 }
 
-type Step = 'settingsShort' | 'newSheetIcon' | 'boardIcon' | 'newNoteIcon' | 'newSheetMenu';
-const STEP_ORDER: readonly Step[] = ['settingsShort', 'newSheetIcon', 'boardIcon', 'newNoteIcon', 'newSheetMenu'];
+type Step = 'settingsShort' | 'newSheetIcon' | 'boardIcon' | 'newNoteIcon' | 'newSheetMenu' | 'noteHidden';
+const STEP_ORDER: readonly Step[] = ['settingsShort', 'newSheetIcon', 'boardIcon', 'newNoteIcon', 'newSheetMenu', 'noteHidden'];
 
 function stepApplies(step: Step, boxes: BandBoxes): boolean {
   if (step === 'settingsShort') return boxes.settings !== null;
   if (step === 'boardIcon') return boxes.board !== null;
   if (step === 'newNoteIcon') return boxes.newNote !== null;
+  if (step === 'noteHidden') return !!boxes.note;
   return boxes.newSheet !== null;
 }
 
@@ -86,7 +92,8 @@ function layoutAfter(steps: readonly Step[]): BandLayout {
     else if (step === 'newSheetIcon') layout.newSheet = 'icon';
     else if (step === 'boardIcon') layout.board = 'icon';
     else if (step === 'newNoteIcon') layout.newNote = 'icon';
-    else layout.newSheet = 'menu';
+    else if (step === 'newSheetMenu') layout.newSheet = 'menu';
+    else layout.noteHidden = true;
   }
   return layout;
 }
@@ -95,6 +102,7 @@ function layoutAfter(steps: readonly Step[]): BandLayout {
 export function buttonsWidth(layout: BandLayout, boxes: BandBoxes): number {
   const widths: number[] = [];
   if (boxes.pageAction) widths.push(boxes.pageAction);
+  if (boxes.note && !layout.noteHidden) widths.push(boxes.note);
   if (boxes.board) widths.push(boxes.board[layout.board]);
   if (boxes.newSheet) widths.push(layout.newSheet === 'menu' ? 0 : boxes.newSheet[layout.newSheet]);
   if (boxes.newNote) widths.push(boxes.newNote[layout.newNote]);

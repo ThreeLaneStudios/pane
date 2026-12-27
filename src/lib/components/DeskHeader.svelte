@@ -161,8 +161,9 @@
       left: widthOf('left') ?? 0,
       gap: parseFloat(cs.columnGap) || 0,
       board: pair('board'),
-      // A page with no project brings an action or a note; both never step down.
-      pageAction: widthOf('page-action') ?? widthOf('page-note'),
+      // A page with no project brings an action, which never steps down, or a note.
+      pageAction: widthOf('page-action'),
+      note: widthOf('page-note'),
       newSheet: pair('new-sheet'),
       newNote: pair('new-note'),
       settings: pair('settings', 'short'),
@@ -280,7 +281,7 @@
   </div>
 
   <div class="desk-band__actions">
-    {#if pageNote}
+    {#if pageNote && !layout.noteHidden}
       <span class="desk-band__note" data-testid="desk-band-note">{pageNote}</span>
     {/if}
     {#if showBoard}

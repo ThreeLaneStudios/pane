@@ -5,6 +5,6 @@
     { "view": "project_config", "tool": "show_view", "project": true, "agentOnly": false },
     { "view": "due_today", "tool": "show_due_today", "project": false, "agentOnly": true }
   ],
-  "showViewPages": ["settings"],
+  "showViewPages": ["settings", "getting_started"],
   "pageTools": ["navigate_home", "navigate_all_projects", "navigate_all_tasks", "navigate_trash", "navigate_jobs"]
 }

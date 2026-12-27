@@ -196,6 +196,13 @@ fn view(conn: &Connection, tour: Tour) -> Result<HelpTourState, String> {
     })
 }
 
+/// Whether there is a lesson list to open (`show_view`). It reads what
+/// `help_tour_state` reads, so a tour the page cannot draw is an error here too.
+pub(crate) fn has_tour(conn: &Connection) -> Result<bool, String> {
+    let state = load_tour(conn)?.map(|tour| view(conn, tour)).transpose()?;
+    Ok(state.is_some())
+}
+
 /// Saves a lesson as an assistant message in the tour's session, attributed to
 /// the session's agent. A message already saved under `id` is left as it is.
 fn insert_lesson_message(

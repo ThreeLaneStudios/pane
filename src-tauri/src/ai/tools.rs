@@ -74,7 +74,8 @@ pub const VALID_STATUS_VALUES: &[&str] = &["cabinet", "todo", "in_progress", "re
 /// config action) and no AI tool (not `show_view`, not any `navigate_*`)
 /// could reach either before #3036 PR2. `kanban` (a project's board) is
 /// `show_view`'s default since #909, which replaced `notes_browser` and
-/// removed `tab`. Deliberately excludes
+/// removed `tab`. `getting_started` (#1304) is the Pane Help lesson list, which
+/// the lesson bar's "All lessons" button opens too. Deliberately excludes
 /// `home`/`project_list`/`all_tasks`/`trash` (already
 /// reachable via their own dedicated `navigate_*` tools — not duplicated
 /// here), `note_editor`/`note_list`/`search_results` (contextual, a
@@ -95,7 +96,7 @@ pub const VALID_STATUS_VALUES: &[&str] = &["cabinet", "todo", "in_progress", "re
 /// honest limitation this creates: the parity test proves the two
 /// DECLARED lists agree, it cannot verify that its own source list is
 /// correct.
-pub const SHOW_VIEW_SCREENS: [&str; 3] = ["kanban", "settings", "project_config"];
+pub const SHOW_VIEW_SCREENS: [&str; 4] = ["kanban", "settings", "project_config", "getting_started"];
 
 /// #921: the view name `show_due_today` puts in its navigation action. One
 /// source, so the frontend's parity check (#922) reads the same word.
@@ -601,15 +602,15 @@ pub fn get_pane_tools() -> Vec<ToolDef> {
                     "view": {
                         "type": "string",
                         "enum": SHOW_VIEW_SCREENS,
-                        "description": "Which screen to show. Omit for the project's board. 'settings' = app settings. 'project_config' = a project's settings."
+                        "description": "Which screen to show. Omit for the project's board. 'settings' = app settings. 'project_config' = a project's settings. 'getting_started' = Pane Help lesson list."
                     },
                     "project_id": {
                         "type": "string",
-                        "description": "Project UUID or name. Optional: defaults to this session's project, else the project open on the Desk. Ignored by 'settings'."
+                        "description": "Project UUID or name. Optional: defaults to this session's project, else the project open on the Desk. Ignored by 'settings' and 'getting_started'."
                     },
                     "folder_id": {
                         "type": "string",
-                        "description": "Folder ID or name. Optional, board only: opens that tab. Must be one of the project's folder tabs; refused with 'settings' and 'project_config'."
+                        "description": "Folder ID or name. Optional, board only: opens that tab. Must be one of the project's folder tabs."
                     },
                     "columns": {
                         "type": "array",
@@ -25970,10 +25971,10 @@ mod tests_1030_drop_tools_section {
     fn wire_tool_list_is_unchanged_from_main() {
         const SAME_AS_ANTHROPIC: [&str; 4] = ["anthropic", "openrouter", "venice", "ollama"];
         let table: [(&str, bool, usize, &str); 4] = [
-            ("anthropic", false, 47, "1fb4b886d1399e7331f56d9ee8eb0849908643f2559d5df34376e17cfbaee8f3"),
-            ("anthropic", true, 48, "c730a3faafeab08c695e1013cd671ef9696af7abcc37f82362c6ce282bcafc87"),
-            ("openclaw", false, 44, "5dc0c4a44e6cfc4678fb95cc24a85c86c19accd505866ba633b6400c031b4b81"),
-            ("openclaw", true, 45, "dbf8070cd9318f8026272a053440c6c90c2e7ff6b376ff999919f31b645ec331"),
+            ("anthropic", false, 47, "00863d9ac037554f6aa4283b09f4a49dc50384e532aa2f0b331cfb48a22ce7b3"),
+            ("anthropic", true, 48, "b6818135c510fb6aefd38414311683e079d965ae8619a8a72cc47136dc32a0be"),
+            ("openclaw", false, 44, "33f1eb4ecaab7f24dcd3299a4b17393b1a0451e1564beabb65d21c8cd931d5e2"),
+            ("openclaw", true, 45, "17f83e94464c1f6727064872b6594fa567e2a7c145269581fd265af2e38e7fcb"),
         ];
         for (runtime, crew, count, hash) in table {
             let runtimes: Vec<&str> = if runtime == "anthropic" { SAME_AS_ANTHROPIC.to_vec() } else { vec![runtime, "some-unknown-runtime"] };

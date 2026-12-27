@@ -3029,7 +3029,7 @@ pub(crate) fn build_show_view_navigate_action(
     folder_id: Option<&str>,
 ) -> serde_json::Value {
     match view_param {
-        "settings" => {
+        "settings" | "getting_started" => {
             serde_json::json!({ "view": view_param })
         }
         "project_config" => {
@@ -3080,7 +3080,8 @@ pub(crate) struct ShowViewDecision {
 /// as absent. A folder goes only with the board, and only a real folder tab of
 /// `resolved_project_id` is accepted (`resolve_board_folder_tab`). Every refusal
 /// returns no action, so nothing navigates and a corrected call in the same reply
-/// still can. An unrecognized view is rejected visibly, as before.
+/// still can. An unrecognized view is rejected visibly, as before. The Pane Help
+/// lesson list is refused when there is no tour or it cannot be read (#1304).
 pub(crate) fn decide_show_view(
     conn: &rusqlite::Connection,
     view_param: &str,
@@ -3088,6 +3089,17 @@ pub(crate) fn decide_show_view(
     resolved_project_id: &str,
 ) -> ShowViewDecision {
     let refuse = |reply: String| ShowViewDecision { action: None, log: format!("⚠️ {}", reply), reply };
+    if view_param == "getting_started" {
+        match crate::help_tour::has_tour(conn) {
+            Ok(true) => {}
+            Ok(false) => {
+                return refuse("show_view: there is no Pane Help tour, so there is no lesson list. Nothing was opened.".to_string());
+            }
+            Err(e) => {
+                return refuse(format!("show_view: the Pane Help tour could not be read: {}. Nothing was opened.", e));
+            }
+        }
+    }
     let folder_text: Option<String> = match folder_param {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -3120,7 +3132,7 @@ pub(crate) fn decide_show_view(
             }
             Err(reason) => refuse(reason),
         },
-        "settings" | "project_config" => refuse("folder_id only goes with the board.".to_string()),
+        "settings" | "project_config" | "getting_started" => refuse("folder_id only goes with the board.".to_string()),
         other => {
             let action = build_show_view_navigate_action(other, resolved_project_id, None);
             let reply = format!("show_view failed: \"{}\" is not a view I can show.", other);
@@ -26602,7 +26614,7 @@ mod tests_1030_drop_tools_section {
         }
         assert_eq!(
             hex::encode(hasher.finalize()),
-            "dbf8070cd9318f8026272a053440c6c90c2e7ff6b376ff999919f31b645ec331",
+            "17f83e94464c1f6727064872b6594fa567e2a7c145269581fd265af2e38e7fcb",
             "the OpenClaw wire list differs from main"
         );
         let system = system_for("openclaw", &tools, CONTEXT, false);
