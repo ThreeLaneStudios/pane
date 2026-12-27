@@ -1063,7 +1063,7 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 
 **Label rule.** Every label in `Menu labels named` must be an app label as the app shows it. `src/lib/helpLessonLabels.table.ts` records, for each one, the file and exact snippet that shows it, in a file the app renders, and `src/lib/helpLessonLabels.test.ts` fails when a label has no entry, an entry is unused, or a snippet is gone. A label that is the session name is checked against the header. The only label allowed to be pending is `Next`, which belongs to the lesson bar (#1304). Names in `Templates named` must be agent templates the app offers. `CI — Frontend` watches `src-tauri/src/help/**`, so a lesson-only change runs this test.
 
-**Tour commands** (`src-tauri/src/help_tour.rs`). Lesson text, the session title, the agent's name and description, and lesson counts come from the lesson file. No command takes a key, calls a model, or changes what goes into a prompt.
+**Tour commands** (`src-tauri/src/help_tour.rs`). Lesson text, the session title, the agent's name and description, and lesson counts come from the lesson file. No command takes a key or calls a model.
 
 | Command | Does |
 |---|---|
@@ -1089,6 +1089,14 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 **OpenClaw.** Lessons marked `Applies to OpenClaw: no` are left out of the state and passed over by next. Numbers are not changed, so the list reads 4 of 12, then 6 of 12.
 
 **Cut off before the agent row.** If a start is cut off after Guide's folder is written and before its agent row is saved, the launch integrity check (§24.13 in `agents.md`) leaves that folder alone while the tour is `starting`. With no agent row, setup is shown again, and the next start finishes into the same folder. An edited `SOUL.md` is kept.
+
+**Lesson doc in the prompt (#1302).** In the tour's saved session, the AI is told the lessons and which one the user is on. After the chat's system message is built, `help_tour::add_lesson_block` puts this block into it, ahead of the clock paragraph (§26.5 in `ai-integration.md`). It is not part of the workspace context. The session is found by the saved session id, never by a title or an agent name.
+
+- The block is a `## Pane Help lesson doc` heading, the sentences "This is the Pane Help session. Answer questions about Pane from this doc only.", and one `### Lesson N: title` section, with the lesson message's text, for each lesson that applies to the tour's agent.
+- While the tour is `active`, a `## Current lesson` section follows: "The user is on lesson N of M: title. Asking a question does not move the lesson. Only the Next button does." M is the lesson count of the file.
+- When the tour is `done` or `skipped`, the lesson doc stays and the current lesson section is left out.
+- A `starting` tour, no tour, or any other session: the request is unchanged. Background jobs get no block.
+- A tour that cannot be read is logged under `[HELP-TOUR]`, and the message is sent without the block. Chat does not fail.
 
 ---
 
