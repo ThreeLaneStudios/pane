@@ -2752,7 +2752,7 @@
       <button class="seg-btn" class:active={activeTab === 'ai'} onclick={() => activeTab = 'ai'}>AI</button>
       <button class="seg-btn" class:active={activeTab === 'connections'} onclick={() => activeTab = 'connections'}>Connections</button>
       <button class="seg-btn" class:active={activeTab === 'agents'} onclick={() => activeTab = 'agents'}>Agents</button>
-      <button class="seg-btn" class:active={activeTab === 'templates'} onclick={() => activeTab = 'templates'}>Templates</button>
+      <button class="seg-btn" class:active={activeTab === 'templates'} onclick={() => activeTab = 'templates'}>Note templates</button>
       <button class="seg-btn" class:active={activeTab === 'memories'} onclick={() => activeTab = 'memories'}>Memories</button>
       <button class="seg-btn" class:active={activeTab === 'logs'} onclick={() => activeTab = 'logs'}>Daily Logs</button>
       <button class="seg-btn" class:active={activeTab === 'health'} onclick={() => { activeTab = 'health'; loadHealthStats(); loadBackups(); }}>AI Health</button>
@@ -3891,7 +3891,7 @@
         <div class="section">
           <div class="tpl-set-header">
             <div class="tpl-set-header__txt">
-              <div class="tpl-set-eyebrow">Templates</div>
+              <div class="tpl-set-eyebrow">Note templates</div>
               <p class="tpl-set-lede">Templates you've saved from notes. Revise one by applying it, editing the note, and saving over the same name — there's no editor here.</p>
             </div>
             <span class="tpl-set-count">{settingsTemplates.length} template{settingsTemplates.length !== 1 ? 's' : ''}</span>
