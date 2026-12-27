@@ -26,10 +26,9 @@ import { WORKSHOP_SESSION_SCOPE_ID } from '$lib/constants';
  *
  * Explicit `agentId` binding (via `api.createSession(projectId, agentId)`)
  * rather than `api.getActiveSession('workspace')` — the latter binds to
- * whichever agent is currently `is_default`, which is correct by
- * construction (new agents are promoted to `is_default` as part of their
- * creation transaction) but adds an implicit timing dependency this function
- * avoids by being explicit (Reed's investigation, option 2).
+ * whichever agent is currently `is_default`, and a newly created agent is
+ * not the default unless the user chose that or no other agent could hold the
+ * seat (#1295).
  *
  * Throws (does not swallow) on failure — callers must surface the error per
  * SOUL.md's "no silent failures" rule; both call sites already run inside a

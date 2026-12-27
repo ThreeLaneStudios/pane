@@ -40,6 +40,9 @@ pub struct CreateLocalAgentRequest {
     /// (or its JS equivalent) as a temporary seam. Must be non-empty and one of the four
     /// known runtime types; `create_local_agent_impl` validates and rejects anything else.
     pub runtime_type: String,
+    /// #1295: the "Make this my default agent" box. Absent means off.
+    #[serde(default)]
+    pub make_default: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1004,7 +1007,7 @@ fn create_local_agent_impl(
         }
     }
 
-    // Step 3: Single transaction — demote current default, INSERT new agent as default
+    // Step 3: Single transaction — INSERT the new agent and settle the default seat
     // §24.7A: single tx for demote-then-promote, never two independent UPDATEs
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute_batch("BEGIN EXCLUSIVE")
@@ -1016,13 +1019,43 @@ fn create_local_agent_impl(
     let runtime_type = &request.runtime_type;
 
     let tx_result = (|| -> Result<(), String> {
-        // Demote current default
-        conn.execute(
-            "UPDATE ai_agents SET is_default = 0, updated_at = ?1 WHERE is_default = 1",
-            params![&now],
-        ).map_err(|e| format!("Failed to demote current default: {}", e))?;
+        // #1295: who holds the default seat after this create. Decided here, inside
+        // the transaction, never by the caller beyond the checkbox value.
+        let has_active_default: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_agents WHERE is_default = 1 AND is_active = 1)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to read current default: {}", e))?;
 
-        // Insert new agent as default (source = 'ai_created', runtime_ref = NULL).
+        // With no active default and the box off, the newest existing eligible
+        // agent takes the seat (same clause as the launch check in ai/ingest.rs).
+        let heir: Option<String> = if request.make_default || has_active_default {
+            None
+        } else {
+            conn.query_row(
+                "SELECT id FROM ai_agents WHERE is_active = 1
+                    AND NOT (role = 'sub' AND runtime_ref IS NOT NULL)
+                    ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to find an agent to make default: {}", e))?
+        };
+        let new_takes_seat = request.make_default || (!has_active_default && heir.is_none());
+
+        // Demote every holder, active or not, before the seat moves: an inactive
+        // row can still carry the flag, and the unique index allows only one.
+        if new_takes_seat || heir.is_some() {
+            conn.execute(
+                "UPDATE ai_agents SET is_default = 0, updated_at = ?1 WHERE is_default = 1",
+                params![&now],
+            ).map_err(|e| format!("Failed to demote current default: {}", e))?;
+        }
+
+        // Insert the new agent (source = 'ai_created', runtime_ref = NULL).
         // #2567 B6: role='local' at birth — a user-created agent is never a
         // subagent, structurally. Prior to this fix this literal was 'sub',
         // relying on the runtime_ref=NULL workaround predicate to disambiguate
@@ -1032,7 +1065,7 @@ fn create_local_agent_impl(
             "INSERT INTO ai_agents 
              (id, name, slug, role, description, model, is_default, is_active,
               workspace_path, config_json, source, runtime_ref, runtime_type, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'local', ?4, ?5, 1, 1, ?6, '{}', 'ai_created', NULL, ?7, ?8, ?8)",
+             VALUES (?1, ?2, ?3, 'local', ?4, ?5, ?9, 1, ?6, '{}', 'ai_created', NULL, ?7, ?8, ?8)",
             params![
                 agent_id,
                 &request.name,
@@ -1042,8 +1075,16 @@ fn create_local_agent_impl(
                 workspace_path,
                 runtime_type,
                 &now,
+                new_takes_seat,
             ],
         ).map_err(|e| format!("Failed to insert agent: {}", e))?;
+
+        if let Some(heir_id) = &heir {
+            conn.execute(
+                "UPDATE ai_agents SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+                params![&now, heir_id],
+            ).map_err(|e| format!("Failed to promote existing agent to default: {}", e))?;
+        }
 
         Ok(())
     })();
@@ -1056,6 +1097,7 @@ fn create_local_agent_impl(
     conn.execute_batch("COMMIT")
         .map_err(|e| format!("Failed to commit transaction: {}", e))?;
 
+    eprintln!("[AGENTS] create_local_agent: created {}, make_default={}", agent_id, request.make_default);
     Ok(agent_id.to_string())
 }
 
@@ -1064,7 +1106,7 @@ fn create_local_agent_impl(
 ///   1. Validate name + slug uniqueness
 ///   2. Generate ONE UUID → both agent_id and workspace_path (§4.2, Fix A audit 2026-07-26)
 ///   3. Create filesystem folder + IDENTITY.md at .pane/system/{workspace_path}
-///   4. Single transaction: demote current default, INSERT new agent as is_default=1
+///   4. Single transaction: INSERT the new agent and settle the default seat (#1295, §24.10.1)
 /// Returns error (no DB write) if filesystem or transaction step fails.
 /// ADR-0063 D1: runtime_type is always written non-NULL (backend enforcement, build-scope 1d).
 /// #2522 Stage 6a: runtime_type is now an explicit param on `request` — the caller picks it
@@ -1331,25 +1373,13 @@ mod tests {
             model: Some("gpt-4".to_string()),
             description: None,
             runtime_type: "openrouter".to_string(),
+            make_default: false,
         };
         let id = create_local_agent_impl(&conn, &req, tmp.path(), &agent_id, &workspace_path)
             .expect("create should succeed");
 
-        // New agent must be default
-        let new_default_id: String = conn
-            .query_row("SELECT id FROM ai_agents WHERE is_default = 1", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(new_default_id, id, "new agent must be promoted to default");
-
-        // Old agent must be demoted
-        let old_default: i32 = conn.query_row(
-            "SELECT is_default FROM ai_agents WHERE id = 'existing-main'",
-            [],
-            |r| r.get(0),
-        ).unwrap();
-        assert_eq!(old_default, 0, "old default must be demoted");
+        // #1295: box off and an active default exists, so the seat does not move.
+        assert_eq!(default_ids(&conn), vec!["existing-main".to_string()]);
 
         // source must be 'ai_created', runtime_ref must be NULL, runtime_type must be non-NULL,
         // role must be 'local' (#2567 B6: a user-created agent is never a subagent,
@@ -1368,6 +1398,120 @@ mod tests {
         assert!(agent_dir.join("IDENTITY.md").exists(), "IDENTITY.md must be created");
     }
 
+    // --- #1295: who holds the default seat after create ---
+
+    fn default_ids(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT id FROM ai_agents WHERE is_default = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn set_created_at(conn: &Connection, id: &str, created_at: &str) {
+        conn.execute(
+            "UPDATE ai_agents SET created_at = ?1 WHERE id = ?2",
+            params![created_at, id],
+        )
+        .unwrap();
+    }
+
+    fn create_with_box(conn: &Connection, agent_id: &str, make_default: bool) -> Result<String, String> {
+        let tmp = TempDir::new().unwrap();
+        let workspace_path = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+        let req = CreateLocalAgentRequest {
+            name: "Newcomer".to_string(),
+            model: None,
+            description: None,
+            runtime_type: "openrouter".to_string(),
+            make_default,
+        };
+        create_local_agent_impl(conn, &req, tmp.path(), agent_id, &workspace_path)
+    }
+
+    /// Pin: passes before and after #1295.
+    #[test]
+    fn test_create_local_agent_box_on_takes_the_seat() {
+        let conn = make_test_conn();
+        seed_agent(&conn, "old", "Old Main", true, true, None);
+        create_with_box(&conn, "new", true).expect("create should succeed");
+        assert_eq!(default_ids(&conn), vec!["new".to_string()]);
+    }
+
+    /// Pin: passes before and after #1295.
+    #[test]
+    fn test_create_local_agent_first_agent_is_default_with_box_off() {
+        let conn = make_test_conn();
+        create_with_box(&conn, "new", false).expect("create should succeed");
+        assert_eq!(default_ids(&conn), vec!["new".to_string()]);
+    }
+
+    /// Pin: passes before and after #1295. `migrate_v83` can leave this state.
+    #[test]
+    fn test_create_local_agent_clears_flag_left_on_inactive_row() {
+        let conn = make_test_conn();
+        seed_agent(&conn, "gone", "Gone", true, false, None);
+        create_with_box(&conn, "new", false).expect("create should succeed");
+        assert_eq!(default_ids(&conn), vec!["new".to_string()]);
+    }
+
+    #[test]
+    fn test_create_local_agent_box_off_promotes_newest_eligible_when_none_is_default() {
+        let conn = make_test_conn();
+        seed_agent(&conn, "older", "Older", false, true, None);
+        seed_agent(&conn, "newest", "Newest", false, true, None);
+        // Newer than both, but neither is eligible.
+        seed_agent_with_role(&conn, "oc-sub", "OC Sub", false, true, Some("ref-1"), "sub");
+        seed_agent(&conn, "inactive", "Inactive", false, false, None);
+        set_created_at(&conn, "older", "2026-01-01T00:00:00Z");
+        set_created_at(&conn, "newest", "2026-02-01T00:00:00Z");
+        set_created_at(&conn, "oc-sub", "2026-03-01T00:00:00Z");
+        set_created_at(&conn, "inactive", "2026-04-01T00:00:00Z");
+
+        create_with_box(&conn, "new", false).expect("create should succeed");
+
+        assert_eq!(default_ids(&conn), vec!["newest".to_string()]);
+    }
+
+    #[test]
+    fn test_create_local_agent_box_off_moves_flag_off_inactive_row_to_existing_agent() {
+        let conn = make_test_conn();
+        seed_agent(&conn, "gone", "Gone", true, false, None);
+        seed_agent(&conn, "active", "Active", false, true, None);
+
+        create_with_box(&conn, "new", false).expect("create should succeed");
+
+        assert_eq!(default_ids(&conn), vec!["active".to_string()]);
+    }
+
+    /// Pin: passes before and after #1295.
+    #[test]
+    fn test_create_local_agent_box_off_ignores_imported_subagent() {
+        let conn = make_test_conn();
+        seed_agent_with_role(&conn, "oc-sub", "OC Sub", false, true, Some("ref-1"), "sub");
+        create_with_box(&conn, "new", false).expect("create should succeed");
+        assert_eq!(default_ids(&conn), vec!["new".to_string()]);
+    }
+
+    /// Pin: passes before and after #1295. The demote rolls back with the insert.
+    #[test]
+    fn test_create_local_agent_failed_insert_keeps_previous_default() {
+        let conn = make_test_conn();
+        seed_agent(&conn, "old", "Old Main", true, true, None);
+        let err = create_with_box(&conn, "old", true).expect_err("duplicate id must fail");
+        assert!(err.contains("Failed to insert agent"), "{}", err);
+        assert_eq!(default_ids(&conn), vec!["old".to_string()]);
+    }
+
+    /// Pin: a caller that omits the field gets the box off.
+    #[test]
+    fn test_create_local_agent_request_make_default_is_off_when_absent() {
+        let req: CreateLocalAgentRequest =
+            serde_json::from_str(r#"{"name":"A","runtime_type":"openrouter"}"#).unwrap();
+        assert!(!req.make_default);
+    }
+
     /// #2522 Stage 6a: create_local_agent_impl writes whatever valid runtime_type the caller
     /// passes in — it no longer resolves this itself. Exercise a non-default value to prove
     /// the param actually flows through end to end, not just the "openrouter" fixture default.
@@ -1384,6 +1528,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "anthropic".to_string(),
+            make_default: false,
         };
         let id = create_local_agent_impl(&conn, &req, tmp.path(), &agent_id, &workspace_path)
             .expect("create should succeed");
@@ -1413,6 +1558,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "totally-not-a-runtime".to_string(),
+            make_default: false,
         };
         let err = create_local_agent_impl(&conn, &req, tmp.path(), &agent_id, &workspace_path)
             .expect_err("invalid runtime_type should error");
@@ -1443,6 +1589,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "openrouter".to_string(),
+            make_default: false,
         };
         let returned_id =
             create_local_agent_impl(&conn, &req, tmp.path(), &agent_id, &workspace_path)
@@ -1483,6 +1630,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "openrouter".to_string(),
+            make_default: false,
         };
         let agent_uuid = uuid::Uuid::new_v4();
         let agent_id = agent_uuid.to_string();
@@ -1514,6 +1662,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "openrouter".to_string(),
+            make_default: false,
         };
         let agent_uuid = uuid::Uuid::new_v4();
         let agent_id = agent_uuid.to_string();
@@ -1563,6 +1712,7 @@ mod tests {
                     model: None,
                     description: None,
                     runtime_type: "openrouter".to_string(),
+                    make_default: false,
                 };
                 let err =
                     create_local_agent_impl(&conn, &req, &pane_root, "new-agent", "WORKSPACE")
@@ -1609,6 +1759,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "openrouter".to_string(),
+            make_default: false,
         };
         create_local_agent_impl(&conn, &req, tmp.path(), "new-agent", "WORKSPACE").unwrap();
         assert_eq!(
@@ -1639,6 +1790,7 @@ mod tests {
                 model: None,
                 description: None,
                 runtime_type: "openrouter".to_string(),
+                make_default: false,
             };
             let err = create_local_agent_impl(&conn, &req, &pane_root, "new-agent", workspace)
                 .unwrap_err();
@@ -1803,8 +1955,8 @@ mod tests {
 
     #[test]
     fn test_create_local_agent_creates_logs_dir() {
-        // Regression guard: create_local_agent_impl must create logs/ because the new agent
-        // is always promoted to main (Item 3 fix, #2030).
+        // Regression guard: create_local_agent_impl must create logs/ eagerly, since the
+        // new agent can become the default (Item 3 fix, #2030).
         let conn = make_test_conn();
         let tmp = TempDir::new().unwrap();
         let agent_uuid = uuid::Uuid::new_v4();
@@ -1817,6 +1969,7 @@ mod tests {
             model: None,
             description: None,
             runtime_type: "openrouter".to_string(),
+            make_default: false,
         };
         create_local_agent_impl(&conn, &req, tmp.path(), &agent_id, &workspace_path)
             .expect("create should succeed");
@@ -2400,6 +2553,7 @@ mod tests {
                     model: Some("anthropic/claude-sonnet-4-5".to_string()), // CI-ALLOW: hardcoded-model
                     description: None,
                     runtime_type: "openrouter".to_string(),
+                    make_default: false,
                 },
                 db_state,
             )
@@ -2474,6 +2628,7 @@ mod tests {
                     model: Some("anthropic/claude-sonnet-4-5".to_string()), // CI-ALLOW: hardcoded-model
                     description: None,
                     runtime_type: "openrouter".to_string(),
+                    make_default: false,
                 },
                 db_state,
             )
@@ -2535,6 +2690,7 @@ mod tests {
                     model: Some("openclaw-pending".to_string()),
                     description: None,
                     runtime_type: "openclaw".to_string(),
+                    make_default: false,
                 },
                 db_state,
             )

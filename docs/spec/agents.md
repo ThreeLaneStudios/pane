@@ -289,7 +289,9 @@ No change to §16 model. On a chat path, resolve the **session's bound agent** (
 
 `is_main` is a single global flag (§24.2: `idx_ai_agents_main` permits one `is_main = 1` row). It changes only via **demote-then-promote in a single transaction** - the current main is demoted and the new main promoted atomically, never as two independent UPDATEs. The flag is global; the *selection rule* is provider-aware: `is_main` must always point at an agent usable under the active provider (§24.7C).
 
-Three paths exercise this:
+**Create (#1295).** `create_local_agent` moves the flag (`is_default`, formerly `is_main`) only as §24.10.1 "Name-commit is the transaction boundary" describes. Whenever it moves the flag, it first demotes every holder, active or not, in the same transaction.
+
+Three other paths exercise this:
 
 1. **Selection on provider switch to an API provider** - §24.5.5. Resolves by picker (local agents present) or by the forced create flow (none present). Supersedes the automatic single-target restore of ADR-0045 D4 (#2030 / ADR-0059).
 2. **OC-authoritative promotion on provider switch to OpenClaw** - §24.5.5. Unchanged (#956, ADR-0045 D3).
@@ -441,9 +443,11 @@ Local agents are created from Settings → Agents (§24.6). The flow carries the
 
 **The create screen (#1288).** One screen, headed "New agent", with three fields in this order, then "Never mind" and "Create {name}":
 
-1. **Name.** A slug preview sits below. A name already in use disables Create and says so.
+1. **Name.** A slug preview sits below. A name found to be in use disables Create and says so. Create stays enabled while that check is in flight; a taken name is then rejected by `create_local_agent` and reported the same way. An answer for a name the user has since changed is ignored.
 2. **Provider.** A dropdown of the connected runtimes, never OpenClaw. It shows no key, masked key, or endpoint. Below it: "This can't be changed later."
 3. **Model.** A searchable dropdown of the chosen provider's models, from one `fetch_available_models` call. If the list cannot load, or is empty for that provider, the screen shows the error and "Try again". There is no skipping the model.
+
+Below Model is a checkbox, "Make this my default agent" (#1295), off when the screen opens. Its value is the `make_default` field of the `create_local_agent` request.
 
 Create is enabled only when Name, Provider, and Model are all set. Create is the name-commit; the seeding chooser follows.
 
@@ -490,9 +494,17 @@ Changing the provider clears the model, or restores the default agent's model if
 
 **Field values.** `oc_agent_id` is NULL - this is what makes the agent local and governs its usability (§24.7C). `source = 'ai_created'`. `workspace_path` is the agent UUID per the §24.2 invariant, never the display name or slug.
 
-**Name-commit is the transaction boundary.** At the moment the customer confirms the name, one transaction performs the step-6 INSERT together with the `is_main` demote-then-promote (§24.7A, ADR-0045 D2). Steps 2-5 (UUID, folder, SOUL.md, MEMORY.md) precede it as specified above; seeding follows it, against a live agent - which is what makes "just start chatting" possible.
+**Name-commit is the transaction boundary.** At the moment the customer confirms the name, one transaction performs the step-6 INSERT and settles the default seat (§24.7A, #1295). Steps 2-5 (UUID, folder, SOUL.md, MEMORY.md) precede it as specified above; seeding follows it, against a live agent - which is what makes "just start chatting" possible. Abandoning seeding does not undo the choice.
 
-There is never a no-`is_main` interim: the previously-selected main holds the flag until the new row is committed and promoted in the same transaction. A zero-`is_main` window would break §24.7 context loading and the greeting path, both of which select on `is_main = 1`.
+The backend decides who holds `is_default` after create. An eligible agent is active and not an imported subagent (`role = 'sub'` with a `runtime_ref`).
+
+| State at create | Box ticked | Box not ticked |
+|---|---|---|
+| An active default exists | New agent | Unchanged |
+| Eligible agents exist, none is default | New agent | The newest existing eligible agent (`created_at`) |
+| No eligible agent (fresh install, or all deactivated) | New agent | New agent |
+
+Create never leaves an eligible agent without a default. The previous holder keeps the flag until the transaction commits, and keeps it if the transaction fails.
 
 **Name collision.** The `slug` UNIQUE constraint (§24.2) is validated at name entry and rejected inline - "An agent named X already exists" - checked against **all** agents, including OC-imported ones that are not currently usable. This deliberately differs from the import path's coexist-and-disambiguate rule (#1481, §24.5.5): import is non-interactive and must not fail, whereas here the customer is present and can correct the name in one keystroke.
 

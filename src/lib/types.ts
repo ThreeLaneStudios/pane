@@ -28,6 +28,8 @@ export interface CreateLocalAgentRequest {
    *  One of 'openclaw' | 'openrouter' | 'anthropic' | 'venice' | 'ollama'. Caller must resolve this
    *  before calling createLocalAgent — the backend no longer picks it internally. */
   runtime_type: string;
+  /** #1295: the "Make this my default agent" box. The backend decides who holds the seat. */
+  make_default?: boolean;
 }
 
 export interface NoteMeta {

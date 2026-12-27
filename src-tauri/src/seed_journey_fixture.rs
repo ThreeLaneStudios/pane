@@ -12,8 +12,7 @@
 //! candidate) is added below the same way -- through `upsert_agent`, the
 //! other real, already-shipped agent-creation command, never raw SQL
 //! either. See that addition's own comment (below, where it's called) for
-//! why `upsert_agent` and not a second `create_local_agent` call: the
-//! latter would steal `is_default` away from Scout.
+//! why `upsert_agent` and not a second `create_local_agent` call.
 //!
 //! Why this is a `#[cfg(test)]` lib unit test and not a `tests/*.rs` Cargo
 //! integration test: every `mod` in `lib.rs` is private (`mod agents;`, not
@@ -628,7 +627,8 @@ mod tests {
         app.manage(DbState::new(conn));
 
         // Step 2: the real `create_local_agent` command -- not a raw
-        // INSERT. Writes the `ai_agents` row (is_default=1, is_active=1,
+        // INSERT. Writes the `ai_agents` row (is_default=1 because it is the
+        // first agent, #1295; is_active=1,
         // runtime_type='ollama' -- the onboarding gate's exact requirement,
         // confirmed by the literal INSERT in create_local_agent_impl) AND
         // IDENTITY.md/SOUL.md/MEMORY.md on disk under
@@ -646,6 +646,7 @@ mod tests {
                 model: Some("llama3.2".to_string()), // CI-ALLOW: hardcoded-model
                 description: None,
                 runtime_type: "ollama".to_string(),
+                make_default: false,
             },
             db_state,
         )
@@ -663,15 +664,10 @@ mod tests {
         // crew candidate -- so the `captain-and-crew` journey shows an
         // actual crew pick instead of describing an empty crew section's
         // hypothetical "if you have any" (Matt's ruling, PR #503 round
-        // 2). Added via `upsert_agent`, never raw SQL, and deliberately
-        // NOT `create_local_agent` again: `create_local_agent_impl`'s own
-        // "Single transaction -- demote current default, INSERT new
-        // agent as default" step unconditionally demotes whichever row
-        // currently holds `is_default=1` and promotes its own new row --
-        // calling it a second time here would steal `is_default` away
-        // from Scout, which `create-an-agent`, `connect-anthropic` and
-        // `connect-venice` (every other journey sharing this one fixture)
-        // also depend on staying the pre-selected default/captain.
+        // 2). Added via `upsert_agent`, never raw SQL. Scout must stay the
+        // pre-selected default/captain for `create-an-agent`,
+        // `connect-anthropic` and `connect-venice` (every other journey sharing
+        // this one fixture).
         // `upsert_agent`'s INSERT never touches another row's
         // `is_default` and defaults its own to `false` when the request
         // omits it (`request.is_default.unwrap_or(false)`, agents.rs) --

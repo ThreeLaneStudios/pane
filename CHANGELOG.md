@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- A new agent no longer becomes your default agent by itself. Tick "Make this my default agent" on the New agent screen if you want it to. (#1295)
+- Changing the name in New agent no longer shows "already exists" because of the name you typed before. (#1288)
 - New agent is now one screen: Name, Provider, and Model. Provider and Model start on what your default agent uses, and a model is now required. (#1288)
 - Create in New agent no longer ignores a click made while the name is still being checked. (#1288)
 - internal: removed the unreachable forced-create path and agent picker from the New agent flow. (#1288)

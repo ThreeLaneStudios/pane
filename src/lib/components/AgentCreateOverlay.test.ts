@@ -476,6 +476,70 @@ describe('D — Create needs a free name, a provider, and a model', () => {
     );
   });
 
+  const defaultBox = () => screen.getByLabelText('Make this my default agent') as HTMLInputElement;
+
+  it('offers the default box under Model, off on open, and sends make_default false', async () => {
+    mockModels();
+    (createLocalAgent as any).mockResolvedValue(makeAgent());
+    const { container } = await renderOverlay(ready);
+    await typeName(container, 'Helper');
+
+    expect(defaultBox().type).toBe('checkbox');
+    expect(defaultBox().checked).toBe(false);
+    const picker = byTestId(container, 'agent-create-model-picker');
+    expect(picker.compareDocumentPosition(defaultBox()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await fireEvent.click(createButton(container));
+
+    expect(createLocalAgent).toHaveBeenCalledWith(expect.objectContaining({ make_default: false }));
+  });
+
+  it('sends make_default true when the box is ticked', async () => {
+    mockModels();
+    (createLocalAgent as any).mockResolvedValue(makeAgent());
+    const { container } = await renderOverlay(ready);
+    await typeName(container, 'Helper');
+
+    await fireEvent.click(defaultBox());
+    await fireEvent.click(createButton(container));
+
+    expect(createLocalAgent).toHaveBeenCalledWith(expect.objectContaining({ make_default: true }));
+  });
+
+  it('keeps the tick after a failed create', async () => {
+    mockModels();
+    (createLocalAgent as any).mockRejectedValue(new Error('disk is full'));
+    const { container } = await renderOverlay(ready);
+    await typeName(container, 'Helper');
+    await fireEvent.click(defaultBox());
+
+    await fireEvent.click(createButton(container));
+
+    await waitFor(() => expect(container.textContent).toContain('disk is full'));
+    expect(defaultBox().checked).toBe(true);
+  });
+
+  // Audit of #1299, finding 1. 'Stale' is used by no other test, so a debounce
+  // timer left over from an earlier one cannot stand in for this component's check.
+  it('ignores a late "taken" answer for a name that has since changed', async () => {
+    mockModels();
+    let answer!: (taken: boolean) => void;
+    (checkNameCollision as any).mockImplementation((name: string) =>
+      name === 'Stale' ? new Promise<boolean>((resolve) => (answer = resolve)) : Promise.resolve(false)
+    );
+    const { container } = await renderOverlay(ready);
+    await typeName(container, 'Stale');
+    await waitFor(() => expect(checkNameCollision).toHaveBeenCalledWith('Stale'));
+
+    await typeName(container, 'Helper');
+    answer(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await tick();
+
+    expect(createButton(container).textContent?.trim()).toBe('Create Helper');
+    expect(createButton(container).disabled).toBe(false);
+    expect(container.textContent).not.toContain('already exists');
+  });
+
   it('shows a create failure and stays on the screen', async () => {
     mockModels();
     (createLocalAgent as any).mockRejectedValue(new Error('disk is full'));
