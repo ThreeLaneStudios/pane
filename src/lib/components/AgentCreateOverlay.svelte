@@ -915,6 +915,11 @@
     accent-color: var(--accent);
   }
 
+  /* An unticked native box is white unless told the theme is dark. */
+  :global([data-theme='dark']) .agent-default-choice input {
+    color-scheme: dark;
+  }
+
   .agent-retry {
     margin-top: 10px;
   }
