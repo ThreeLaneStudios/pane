@@ -10,6 +10,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 - In Pane Help, earlier lessons no longer fold into one line. Every lesson stays open in the chat, in order. (#1330)
 - In "Getting started", click a finished lesson or the one you are on to scroll the chat to it. (#1330)
+- During setup, the API key field now shows a row of dots beside "Connected" instead of looking empty. The dots are the same for every key, and pasting another key replaces it. (#1330)
 
 ## [1.0.111] - 2026-12-27
 

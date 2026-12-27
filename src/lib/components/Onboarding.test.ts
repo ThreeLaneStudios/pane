@@ -30,6 +30,9 @@ const TOUR = {
   agent_description: '', session_name: 'Pane Help', list_title: 'Getting started', lesson_count: 1, lessons: [],
 };
 
+/** What the key field shows once a key is accepted (#1330): always these 16 dots. */
+const DOTS = '\u2022'.repeat(16);
+
 type Handlers = Record<string, (args: any) => any>;
 /** Unlisted commands answer null. A handler that throws rejects, as invoke does. */
 function backend(overrides: Handlers = {}) {
@@ -163,6 +166,9 @@ describe('Connect: provider and key', () => {
     expect(calls('fetch_available_models')).toHaveLength(0);
     expect(byId<HTMLInputElement>(c, 'connect-model')!.disabled).toBe(true);
     expect(c.textContent).not.toContain('Connected');
+    // #1328: a rejected key stays in the field, so it can be fixed.
+    expect(byId<HTMLInputElement>(c, 'connect-key')!.value).toBe('placeholder');
+    expect(byId<HTMLInputElement>(c, 'connect-key')!.placeholder).toBe('Paste your API key');
     // Leaving the field does not check the same text again.
     await fireEvent.blur(byId(c, 'connect-key')!);
     await settle();
@@ -170,7 +176,7 @@ describe('Connect: provider and key', () => {
   });
 
   it.each(PROVIDER_ROWS.map((r) => r.id).filter((id) => id !== 'ollama' && id !== 'openclaw'))(
-    '%s: a good key is saved once, the field is cleared, and only "Connected" shows',
+    '%s: a good key is saved once, the field is cleared, and "Connected" shows beside the dots',
     async (id) => {
       const c = await mount({ fetch_available_models: () => [{ id: 'm', name: 'M', provider: id }] });
       await chooseProvider(c, id);
@@ -180,12 +186,41 @@ describe('Connect: provider and key', () => {
       expect(byId<HTMLInputElement>(c, 'connect-key')!.value).toBe('');
       expect(c.innerHTML).not.toContain('placeholder ');
       expect(c.textContent).toContain('Connected');
+      expect(byId<HTMLInputElement>(c, 'connect-key')!.placeholder).toBe(DOTS);
       await pickModel(c, 'm');
       await press(c, 'Open Pane');
       expect(saves()).toHaveLength(1);
       expect(calls('set_ai_setting')).toHaveLength(0);
     },
   );
+
+  it.each(['fake', 'a much longer run of plain words that is not any real key'])(
+    'the dots are the same whatever the key is, and are not the value: %s',
+    async (text) => {
+      const c = await mount();
+      await chooseProvider(c, 'anthropic');
+      const field = byId<HTMLInputElement>(c, 'connect-key')!;
+      expect(field.placeholder).toBe('Paste your API key');
+      expect(c.textContent).not.toContain('To replace the key, paste another');
+      await enterKey(c, text);
+      expect(field.placeholder).toBe(DOTS);
+      expect(field.value).toBe('');
+      expect(c.textContent).toContain('To replace the key, paste another');
+    },
+  );
+
+  it('a new key pasted over the dots is checked, and a rejected one stays without them', async () => {
+    const c = await mount({ validate_anthropic_key: ({ apiKey }) => { if (apiKey === 'wrong words') throw 'Key rejected.'; } });
+    await chooseProvider(c, 'anthropic');
+    await enterKey(c);
+    const field = byId<HTMLInputElement>(c, 'connect-key')!;
+    expect(field.placeholder).toBe(DOTS);
+    await fireEvent.input(field, { target: { value: 'wrong words' }, inputType: 'insertFromPaste' });
+    await settle();
+    expect(field.value).toBe('wrong words');
+    expect(field.placeholder).toBe('Paste your API key');
+    expect(c.textContent).not.toContain('To replace the key, paste another');
+  });
 
   it('checks on paste and on leaving the field, but not while typing', async () => {
     const c = await mount();
@@ -212,6 +247,7 @@ describe('Connect: provider and key', () => {
     await chooseProvider(c, 'openrouter');
     expect(c.textContent).not.toContain('Connected');
     expect(byId<HTMLInputElement>(c, 'connect-key')!.value).toBe('');
+    expect(byId<HTMLInputElement>(c, 'connect-key')!.placeholder).toBe('Paste your API key');
     expect(byId<HTMLInputElement>(c, 'connect-model')!.disabled).toBe(true);
     expect(button(c, 'Open Pane')!.disabled).toBe(true);
   });
@@ -246,6 +282,7 @@ describe('Connect: Ollama', () => {
     await chooseProvider(c, 'ollama');
     expect(byId(c, 'connect-key')).toBeNull();
     expect(c.textContent).toContain('Connected');
+    expect(c.innerHTML).not.toContain(DOTS);
     expect(saves()).toEqual([['ai_configure_and_save', { provider: 'ollama', apiKey: null, model: null, endpoint: 'http://localhost:11434' }]]);
     await pickModel(c, 'model-l');
     await press(c, 'Open Pane');
