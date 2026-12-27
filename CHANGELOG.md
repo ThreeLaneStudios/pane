@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- New agent can start from a template: Researcher, Strategist, or Writer. A template gives the agent its Soul right away, with no setup questions. (#1288)
+- Errors on the New agent screen no longer show a server address written as host and port. (#1288)
 - A new agent no longer becomes your default agent by itself. Tick "Make this my default agent" on the New agent screen if you want it to. (#1295)
 - Changing the name in New agent no longer shows "already exists" because of the name you typed before. (#1288)
 - New agent is now one screen: Name, Provider, and Model. Provider and Model start on what your default agent uses, and a model is now required. (#1288)

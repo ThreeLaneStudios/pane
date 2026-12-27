@@ -196,13 +196,13 @@ describe('A — the provider dropdown offers connected runtimes only', () => {
     expect(await providerOptions(container)).toEqual(['anthropic']);
   });
 
-  it('shows the three fields in order: Name, Provider, Model, with no step dots', async () => {
+  it('shows the fields in order: template, Name, Provider, Model, with no step dots', async () => {
     mockModels();
     const { container } = await renderOverlay([makeConn()]);
 
     expect(container.querySelector('h1')?.textContent).toBe('New agent');
     expect(Array.from(container.querySelectorAll('.agent-field-label')).map((l) => l.textContent)).toEqual([
-      'Name', 'Provider', 'Model',
+      'Start from a template', 'Name', 'Provider', 'Model',
     ]);
     expect(container.textContent).toContain("This can't be changed later.");
     expect(container.querySelector('.agent-create-step-dot')).toBeNull();
@@ -370,6 +370,20 @@ describe('C — the model follows the provider', () => {
     await waitFor(() => expect(modelInput(container)?.value).toBe('Claude Opus 4.5'));
     expect(container.textContent).not.toContain('request failed');
     expect(createButton(container).disabled).toBe(false);
+  });
+
+  // Audit of #1299, nit 3: an endpoint with no scheme is an endpoint too.
+  it('hides a bare host:port in an error, and leaves a model tag alone', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'fetch_available_models') return null;
+      throw 'connect to endpoint.invalid:11434, 10.0.0.5:8080, myhost:9000, and [::1]:4000 failed for gemma:27b';
+    });
+    const { container } = await renderOverlay(connections);
+
+    for (const address of ['endpoint.invalid', '10.0.0.5', 'myhost', '::1', '11434', '8080']) {
+      expect(container.innerHTML).not.toContain(address);
+    }
+    expect(container.textContent).toContain('failed for gemma:27b');
   });
 
   it('says so, and offers a retry, when the provider has no models', async () => {
