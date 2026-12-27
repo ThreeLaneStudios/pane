@@ -518,16 +518,17 @@ describe('D — Create needs a free name, a provider, and a model', () => {
     expect(defaultBox().checked).toBe(true);
   });
 
-  // Audit of #1299, finding 1.
+  // Audit of #1299, finding 1. 'Stale' is used by no other test, so a debounce
+  // timer left over from an earlier one cannot stand in for this component's check.
   it('ignores a late "taken" answer for a name that has since changed', async () => {
     mockModels();
     let answer!: (taken: boolean) => void;
     (checkNameCollision as any).mockImplementation((name: string) =>
-      name === 'Taken' ? new Promise<boolean>((resolve) => (answer = resolve)) : Promise.resolve(false)
+      name === 'Stale' ? new Promise<boolean>((resolve) => (answer = resolve)) : Promise.resolve(false)
     );
     const { container } = await renderOverlay(ready);
-    await typeName(container, 'Taken');
-    await waitFor(() => expect(checkNameCollision).toHaveBeenCalledWith('Taken'));
+    await typeName(container, 'Stale');
+    await waitFor(() => expect(checkNameCollision).toHaveBeenCalledWith('Stale'));
 
     await typeName(container, 'Helper');
     answer(true);
