@@ -239,3 +239,31 @@ describe('resolveBandLayout: Back (#1222)', () => {
     expect(resolveBandLayout(0, boxes({ folder: FOLDER, back: null }))).toEqual(ORDER[5]);
   });
 });
+
+describe('#1304 a page note gives way before the name is cut', () => {
+  const noted = () => boxes({ board: null, newSheet: null, newNote: null, settings: null, caret: 0, note: 80 });
+
+  it('is kept while the name and the note both fit', () => {
+    const b = noted();
+    expect(resolveBandLayout(b.left + GAP + 80, b).noteHidden).toBeUndefined();
+  });
+
+  it('is hidden one unit short of that, and takes no room', () => {
+    const b = noted();
+    const got = resolveBandLayout(b.left + GAP + 80 - 1, b);
+    expect(got.noteHidden).toBe(true);
+    expect(buttonsWidth(got, b)).toBe(0);
+  });
+
+  it('with no note there is no step for it', () => {
+    const b = boxes({ board: null, newSheet: null, newNote: null, settings: null, caret: 0, note: null });
+    expect(resolveBandLayout(0, b).noteHidden).toBeUndefined();
+    expect(resolveBandLayout(0, b).step).toBe(0);
+  });
+
+  it('with Back on the band the note goes before the words of Back are cut', () => {
+    const b = { ...noted(), back: { words: 100, floor: 40, arrow: 20 } };
+    const got = resolveBandLayout(100 + GAP + b.left + GAP, b);
+    expect(got).toMatchObject({ noteHidden: true, back: 'words' });
+  });
+});

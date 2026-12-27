@@ -109,6 +109,44 @@ describe('#1303 the Getting started page', () => {
     });
   }
 
+  it('the status is on the title line, and the subtitle has the full width under both', async () => {
+    await open(state('active', 2));
+    for (const [row, word] of [[rows()[0], 'Done'], [rows()[1], 'You are here']] as const) {
+      const head = row.querySelector('.gs__head')!;
+      expect(text(head.querySelector('.gs__title'))).toMatch(/^Title /);
+      expect(text(head.querySelector('.gs__status'))).toBe(word);
+      expect(head.querySelector('.gs__subtitle')).toBeNull();
+      expect(row.querySelector('.gs__subtitle')!.parentElement).toBe(head.parentElement);
+    }
+  });
+
+  it('when the band is too narrow for the name and the note, the note goes and the name stays', async () => {
+    const widths: Record<string, number> = { left: 120, 'page-note': 90 };
+    let room = 400;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return { width: widths[this.dataset.measure ?? ''] ?? 0 } as DOMRect;
+    });
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => room);
+    const observers: Array<() => void> = [];
+    (globalThis as any).ResizeObserver = class {
+      constructor(cb: () => void) { observers.push(cb); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    await open(state('active', 2));
+    expect(note()).toBe('Lesson 2 of 4');
+    room = 150;
+    observers.forEach((cb) => cb());
+    await settle();
+    expect(q('desk-band-note')).toBeNull();
+    expect(title()).toBe('Start here');
+    room = 400;
+    observers.forEach((cb) => cb());
+    await settle();
+    expect(note()).toBe('Lesson 2 of 4');
+  });
+
   it('the rows are not controls', async () => {
     await open(state('active', 2));
     const list = q('help-lessons')!;

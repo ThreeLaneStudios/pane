@@ -1320,6 +1320,22 @@ mod tests {
 
     #[test]
     #[serial(pane_test_root)]
+    fn help_tour_has_tour_says_whether_there_is_a_lesson_list_to_show() {
+        let f = Fixture::new();
+        let has = |f: &Fixture| has_tour(&f.db().0.lock().unwrap());
+        assert_eq!(has(&f), Ok(false));
+
+        f.start().expect("start");
+        assert_eq!(has(&f), Ok(true));
+        help_tour_skip(f.db()).expect("skip");
+        assert_eq!(has(&f), Ok(true), "a skipped tour still has its list");
+
+        f.sql("UPDATE ai_settings SET value = 'not json' WHERE key = 'help_tour'");
+        assert!(has(&f).unwrap_err().contains("cannot be read"));
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
     fn help_tour_unreadable_state_is_an_error_everywhere() {
         for bad in [
             "",

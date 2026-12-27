@@ -22598,6 +22598,9 @@ mod tests_3036_pr2_navigate_and_show_view {
         assert!(action.get("project_id").is_none());
 
         // project_config — carries the real project id.
+        let action = build_show_view_navigate_action("getting_started", "", None);
+        assert_eq!(action, serde_json::json!({ "view": "getting_started" }));
+
         let action = build_show_view_navigate_action("project_config", &project.id, None);
         assert_eq!(action["view"], "project_config");
         assert_eq!(action["project_id"], project.id);
@@ -22678,10 +22681,10 @@ mod tests_3036_pr2_navigate_and_show_view {
     /// 4th value there wouldn't be exercised) and by the frontend parity
     /// test (`canvas.showViewParity.test.ts`) against `canvas.ts`.
     #[test]
-    fn test_show_view_screens_constant_is_the_pinned_three() {
+    fn test_show_view_screens_constant_is_the_pinned_four() {
         assert_eq!(
-            crate::ai::tools::SHOW_VIEW_SCREENS,
-            ["kanban", "settings", "project_config"]
+            crate::ai::tools::SHOW_VIEW_SCREENS.as_slice(),
+            ["kanban", "settings", "project_config", "getting_started"].as_slice()
         );
     }
 
@@ -26276,7 +26279,7 @@ mod tests_909_navigation_text {
     }
 
     #[test]
-    fn show_view_schema_has_no_tab_and_enum_is_kanban_settings_project_config() {
+    fn show_view_schema_has_no_tab_and_enum_is_the_pinned_screens() {
         let def = tool("show_view");
         let props = def.parameters["properties"].as_object().expect("properties");
         assert!(!props.contains_key("tab"), "show_view must not declare 'tab': {:?}", props.keys().collect::<Vec<_>>());
@@ -26292,7 +26295,7 @@ mod tests_909_navigation_text {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(enum_vals, vec!["kanban", "settings", "project_config"]);
+        assert_eq!(enum_vals, vec!["kanban", "settings", "project_config", "getting_started"]);
     }
 
     #[test]
@@ -26377,8 +26380,8 @@ mod tests_909_navigation_text {
     }
 
     #[test]
-    fn show_view_screens_constant_is_board_settings_project_config() {
-        assert_eq!(SHOW_VIEW_SCREENS, ["kanban", "settings", "project_config"]);
+    fn show_view_screens_constant_is_board_settings_project_config_lessons() {
+        assert_eq!(SHOW_VIEW_SCREENS.as_slice(), ["kanban", "settings", "project_config", "getting_started"].as_slice());
     }
 }
 

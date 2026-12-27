@@ -112,6 +112,7 @@ const panel = () => document.querySelector('.chat-panel')!;
 const bar = () => screen.queryByTestId('lesson-bar');
 const nextButton = () => screen.queryByRole('button', { name: 'Next' }) as HTMLButtonElement | null;
 const skipButton = () => screen.queryByRole('button', { name: 'Skip' }) as HTMLButtonElement | null;
+const allLessons = () => screen.queryByRole('button', { name: 'All lessons' }) as HTMLButtonElement | null;
 const calls = (cmd: string) => be.calls.filter((c) => c.cmd === cmd);
 const count = (text: string) => panel().textContent!.split(text).length - 1;
 
@@ -139,7 +140,7 @@ describe('where the lesson bar shows', () => {
     await waitFor(() => expect(bar()!.textContent).toContain('Lesson 3 of 6'));
     expect(nextButton()).not.toBeNull();
     expect(skipButton()).not.toBeNull();
-    expect(screen.queryByText('All lessons')).toBeNull();
+    expect(allLessons()).not.toBeNull();
   });
 
   it('is not in another session with the same title, and comes back with the tour session', async () => {
@@ -175,6 +176,35 @@ describe('where the lesson bar shows', () => {
     await ask('what is a sheet?');
     await waitFor(() => expect(calls('ai_chat_stream').length).toBe(1));
     expect(bar()!.textContent).toContain('Lesson 3 of 6');
+  });
+});
+
+describe('All lessons', () => {
+  it('opens the lesson list on the Desk and keeps the open session and its chat', async () => {
+    await show();
+    const loads = calls('load_chat_messages').length;
+    await fireEvent.click(allLessons()!);
+    await waitFor(() => expect(get(canvasState).view).toBe('getting_started'));
+    await settle();
+    expect(get(activeChatThreadId)).toBe(HELP.id);
+    expect(panel().textContent).toContain('Lesson 3 words');
+    expect(bar()!.textContent).toContain('Lesson 3 of 6');
+    expect(calls('load_chat_messages').length).toBe(loads);
+    expect([...calls('help_tour_next'), ...calls('help_tour_skip'), ...calls('ai_chat_stream')]).toEqual([]);
+  });
+
+  it('is there on the last lesson, where Skip is not', async () => {
+    tour!.number = 6;
+    be.messages[HELP.id].push({ id: rowId(6), thread_id: HELP.id, role: 'assistant', content: 'Lesson 6 words, after Lesson 3', created_at: '' });
+    await show();
+    expect(allLessons()).not.toBeNull();
+    expect(skipButton()).toBeNull();
+  });
+
+  it('is not shown with no bar', async () => {
+    tour!.status = 'done';
+    await show();
+    expect(allLessons()).toBeNull();
   });
 });
 
