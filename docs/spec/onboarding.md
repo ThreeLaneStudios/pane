@@ -1044,7 +1044,7 @@ Multi-machine sync is not a shipping feature. The account/sync engine that would
 
 ### 6.8 Pane Help lesson file (#1301)
 
-The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. No screen or command shows them yet.
+The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/lessons.md` and `src-tauri/src/help/guide-soul.md`, compiled into the app and read by `src-tauri/src/help/mod.rs`. The tour commands below read them. No screen calls those commands yet.
 
 **File format.** Four header values come first, one list item each: `Session name`, `Agent name`, `Agent description`, and `Lesson list page title`. Each lesson follows under `## Lesson N`, numbered from 1 in order:
 
@@ -1062,6 +1062,33 @@ The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/les
 The parser rejects a missing or empty required field, an unknown or repeated field, a duplicate id, and numbers out of order, and it names the header or lesson and the field. Lesson counts come from the parsed list. Notes for the build are never put in a bundled file.
 
 **Label rule.** Every label in `Menu labels named` must be an app label as the app shows it. `src/lib/helpLessonLabels.table.ts` records, for each one, the file and exact snippet that shows it, in a file the app renders, and `src/lib/helpLessonLabels.test.ts` fails when a label has no entry, an entry is unused, or a snippet is gone. A label that is the session name is checked against the header. The only label allowed to be pending is `Next`, which belongs to the lesson bar (#1304). Names in `Templates named` must be agent templates the app offers. `CI — Frontend` watches `src-tauri/src/help/**`, so a lesson-only change runs this test.
+
+**Tour commands** (`src-tauri/src/help_tour.rs`). Lesson text, the session title, the agent's name and description, and lesson counts come from the lesson file. No command takes a key, calls a model, or changes what goes into a prompt.
+
+| Command | Does |
+|---|---|
+| `help_tour_start(runtime_type, model)` | The start rules below. Returns the tour, or nothing on an existing install |
+| `help_tour_state()` | Nothing if there is no tour. Otherwise the status, ids, header values, the lesson count of the file, and the lessons that apply, each with number, title, subtitle, and done or current |
+| `help_tour_next(expected_lesson_id)` | Only for an `active` tour whose current lesson has that id: saves the next lesson's message and the new state in one transaction, and returns the message. On the last lesson it sets `done` and returns nothing. Otherwise it changes nothing and returns nothing |
+| `help_tour_skip()` | Sets an `active` tour to `skipped` and keeps its lesson. Any other tour is unchanged |
+
+**Start rules, in order.**
+
+1. A tour with status `starting` is finished, using its saved ids.
+2. Any other tour is returned unchanged.
+3. `onboarding_completed` is `true`: an existing install. No Guide and no tour.
+4. The default agent is an OpenClaw agent: no agent is created, the session is bound to that agent, and its Soul is not written.
+5. `runtime_type` is `openclaw` and there is no such agent: an error.
+6. Any `ai_agents` row exists: no Guide and no tour.
+7. Otherwise Guide is created with the given provider and model (the model must not be empty), with "Make this my default agent" off. It becomes the default because no other agent exists.
+
+**Start and resume.** The tour row is saved with status `starting` and a new agent id before anything is created. Each thing is then made only if it is missing: the agent by id, Guide's Soul only into an empty `SOUL.md`, the Home session by saved id or by agent and title (it becomes the active session), and the first lesson's message under an id derived from the session. A lesson message is the "Guide says" text, then the "Try it" line. Status `active`, `greeting_sent`, and `onboarding_completed` are set together, last. At launch, `should_show_onboarding` finishes a `starting` tour before its other checks when the agent row exists; if that fails it returns the error and the tour stays `starting`. With no agent row, the other checks apply. Guide is never identified by its name, and no second agent is made for its folder.
+
+**State.** One `ai_settings` row, key `help_tour`, JSON: version, status (`starting`, `active`, `done`, or `skipped`), agent id, session id, lesson id, and lesson number. No schema change. A value that cannot be read is an error, not "no tour". The lesson id is what counts; the number is used when an update has removed the id.
+
+**OpenClaw.** Lessons marked `Applies to OpenClaw: no` are left out of the state and passed over by next. Numbers are not changed, so the list reads 4 of 12, then 6 of 12.
+
+**Known limit.** If a start is cut off after Guide's folder is written and before its agent row is saved, the launch integrity check (§24) registers that folder as a `recovered` agent. The tour then stays `starting`, and a further start returns an error instead of making a second agent.
 
 ---
 

@@ -931,7 +931,7 @@ pub fn check_name_collision(name: String, db: State<DbState>) -> Result<bool, St
 /// pane_root is provided for testability without changing the runtime root.
 /// agent_id and workspace_path come from the SAME caller-generated UUID.
 /// NEVER call Uuid::new_v4() inside this function — callers own UUID generation (Fix A, audit 2026-07-26).
-fn create_local_agent_impl(
+pub(crate) fn create_local_agent_impl(
     conn: &Connection,
     request: &CreateLocalAgentRequest,
     pane_root: &std::path::Path,

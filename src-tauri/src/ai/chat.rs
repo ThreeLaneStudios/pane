@@ -17963,7 +17963,7 @@ pub(crate) fn create_session_internal(
 /// stored verbatim, so the caller trims it. Only `create_session_with_crew`
 /// passes a non-empty one; every other path goes through
 /// `create_session_internal`, which passes `''` exactly as before.
-fn create_session_internal_titled(
+pub(crate) fn create_session_internal_titled(
     conn: &rusqlite::Connection,
     project_id: &str,
     agent_id: &str,

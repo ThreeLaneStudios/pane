@@ -28,6 +28,22 @@ pub struct Lesson {
     pub templates: Vec<String>,
 }
 
+/// The field that ends "Guide says", and the label of the line it names.
+const TRY_IT: &str = "Try it";
+
+/// The bundled lesson file, parsed.
+pub fn bundled() -> Result<HelpDoc, String> {
+    parse(LESSONS_MD).map_err(|e| format!("Bundled lesson file: {e}"))
+}
+
+impl Lesson {
+    /// The chat message that teaches this lesson: the "Guide says" text, then
+    /// the "Try it" line as the file writes it.
+    pub fn message(&self) -> String {
+        format!("{}\n\n**{TRY_IT}:** {}", self.guide_says, self.try_it)
+    }
+}
+
 /// Reads a lesson file. An error names the header or lesson, and the field.
 pub fn parse(text: &str) -> Result<HelpDoc, String> {
     let mut header: Vec<&str> = Vec::new();
@@ -156,7 +172,7 @@ fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
         "Subtitle",
         "Applies to OpenClaw",
         GUIDE_SAYS,
-        "Try it",
+        TRY_IT,
         "Menu labels named",
         TEMPLATES,
     ];
@@ -167,7 +183,7 @@ fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
         let field = split_field(line);
         if let Some(text) = body.as_mut() {
             match field {
-                Some(("Try it", _)) => {
+                Some((TRY_IT, _)) => {
                     fields.add(GUIDE_SAYS, &text.join("\n"))?;
                     body = None;
                 }
@@ -193,7 +209,7 @@ fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
         }
     }
     if body.is_some() {
-        return Err(format!("lesson {number}: missing field \"Try it\""));
+        return Err(format!("lesson {number}: missing field \"{TRY_IT}\""));
     }
 
     let applies_to_openclaw = match fields.take("Applies to OpenClaw")?.as_str() {
@@ -217,7 +233,7 @@ fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
         subtitle: fields.take("Subtitle")?,
         applies_to_openclaw,
         guide_says: fields.take(GUIDE_SAYS)?,
-        try_it: fields.take("Try it")?,
+        try_it: fields.take(TRY_IT)?,
         menu_labels: fields.take_list("Menu labels named")?,
         templates,
     })
@@ -459,6 +475,21 @@ mod tests {
             for banned in ["On the Desk:", "Build notes", "ruling"] {
                 assert!(!text.contains(banned), "bundled file holds {banned:?}");
             }
+        }
+    }
+
+    #[test]
+    fn help_bundled_reads_the_bundled_file() {
+        assert_eq!(bundled().unwrap(), parse(LESSONS_MD).unwrap());
+    }
+
+    #[test]
+    fn help_lesson_message_is_the_text_then_the_try_it_line_as_the_file_has_it() {
+        for lesson in bundled().unwrap().lessons {
+            let message = lesson.message();
+            let try_it_line = message.lines().last().unwrap();
+            assert!(message.starts_with(&lesson.guide_says));
+            assert!(LESSONS_MD.lines().any(|line| line == try_it_line), "{try_it_line}");
         }
     }
 }
