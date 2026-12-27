@@ -147,11 +147,37 @@ describe('#1303 the Getting started page', () => {
     expect(note()).toBe('Lesson 2 of 4');
   });
 
-  it('the rows are not controls', async () => {
+  const buttons = () => rows().map((r) => r.querySelector('button')?.getAttribute('aria-label') ?? null);
+
+  it('done and current rows are named buttons, and upcoming rows are not controls', async () => {
     await open(state('active', 2));
-    const list = q('help-lessons')!;
+    expect(buttons()).toEqual(['Show lesson 1, Title 1, Done', 'Show lesson 2, Title 2, You are here', null, null]);
+    for (const row of rows().slice(2)) {
+      expect(row.querySelectorAll('button, a, input, [tabindex], [role="button"]')).toHaveLength(0);
+    }
+    for (const b of q('help-lessons')!.querySelectorAll('button')) expect(b.getAttribute('type')).toBe('button');
+  });
+
+  it('every row of a finished tour is a button', async () => {
+    await open(state('done', 4));
+    expect(buttons().every(Boolean)).toBe(true);
+  });
+
+  it('with no tour session yet, no row is a button', async () => {
+    await open({ ...state('starting', 1), session_id: null });
+    expect(q('help-lessons')!.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('a click that cannot open the session says why, above the list', async () => {
+    await open(state('active', 2));
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'switch_session') throw 'no such session';
+      return cmd === 'help_tour_state' ? state('active', 2) : [];
+    });
+    rows()[0].querySelector('button')!.click();
+    await vi.waitFor(() => expect(text(q('help-open-error'))).toBe('no such session'));
+    expect(q('help-open-error')!.getAttribute('role')).toBe('alert');
     expect(rows()).toHaveLength(4);
-    expect(list.querySelectorAll('button, a, input, [tabindex], [role="button"]')).toHaveLength(0);
   });
 
   it('done: every lesson is ticked and the band says how many', async () => {
