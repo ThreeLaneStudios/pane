@@ -284,7 +284,7 @@ Only you can add or change a connection. I can explain, but I can’t do it for 
 
 **Guide says**
 
-A few habits that make Pane work better.
+A few habits that make Pane work better today.
 
 - **Work inside the project.** A project’s sessions build that project’s memory, so its agent becomes the expert on it.
 - **Tell the project what it is.** In Project settings, write a short brief and pin the few notes its agents should always have.
