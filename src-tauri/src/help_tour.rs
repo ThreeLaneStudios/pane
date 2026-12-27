@@ -1,13 +1,20 @@
 //! Pane Help (#1301): Guide, the Pane Help session, and tour progress
 //! (`docs/spec/onboarding.md` §6.8).
 
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::database::DbState;
+use crate::agents::{self, CreateLocalAgentRequest};
+use crate::database::{self, DbState};
+use crate::help::{self, HelpDoc, Lesson};
 
 /// The `ai_settings` key that holds the tour.
 pub(crate) const TOUR_KEY: &str = "help_tour";
+/// The shape of the saved value. A value with another version is unreadable.
+const VERSION: u32 = 1;
+/// The `project_id` of a Home session.
+const HOME: &str = "workspace";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,35 +58,485 @@ pub struct HelpTourMessage {
     pub content: String,
 }
 
+/// What the `help_tour` row holds.
+#[derive(Debug, Serialize, Deserialize)]
+struct Tour {
+    version: u32,
+    status: TourStatus,
+    agent_id: String,
+    session_id: Option<String>,
+    lesson_id: String,
+    lesson_number: usize,
+}
+
+/// A saved setting, or `None` when there is no row. Unlike `get_ai_setting`, a
+/// read that fails is an error, so it is never taken for "not set".
+fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM ai_settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to read setting '{key}': {e}"))
+}
+
+fn load_tour(conn: &Connection) -> Result<Option<Tour>, String> {
+    let Some(value) = read_setting(conn, TOUR_KEY)? else {
+        return Ok(None);
+    };
+    let tour: Tour = serde_json::from_str(&value)
+        .map_err(|e| format!("The saved help tour cannot be read: {e}"))?;
+    if tour.version != VERSION {
+        return Err(format!(
+            "The saved help tour cannot be read: unknown version {}",
+            tour.version
+        ));
+    }
+    Ok(Some(tour))
+}
+
+fn tour_json(tour: &Tour) -> Result<String, String> {
+    serde_json::to_string(tour).map_err(|e| format!("Failed to encode the help tour: {e}"))
+}
+
+fn save_tour(conn: &Connection, tour: &Tour) -> Result<(), String> {
+    database::set_ai_setting(conn, TOUR_KEY, &tour_json(tour)?)
+}
+
+/// Writes settings and runs `also` in one transaction. `config.json` is
+/// rewritten only after the commit, so it never holds a value that was undone.
+fn save_together(
+    conn: &Connection,
+    settings: &[(&str, &str)],
+    also: impl FnOnce(&Connection) -> Result<(), String>,
+) -> Result<(), String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin the help tour save: {e}"))?;
+    also(&tx)?;
+    for (key, value) in settings {
+        tx.execute(
+            "INSERT OR REPLACE INTO ai_settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
+        .map_err(|e| format!("Failed to save setting '{key}': {e}"))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Failed to commit the help tour save: {e}"))?;
+    database::flush_ai_to_config_all_keys(conn)
+}
+
+/// The agent's `runtime_type`, or `None` when there is no such agent row.
+fn agent_runtime(conn: &Connection, agent_id: &str) -> Result<Option<Option<String>>, String> {
+    conn.query_row(
+        "SELECT runtime_type FROM ai_agents WHERE id = ?1",
+        params![agent_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to read the help agent: {e}"))
+}
+
+fn is_openclaw(conn: &Connection, agent_id: &str) -> Result<bool, String> {
+    Ok(agent_runtime(conn, agent_id)?.flatten().as_deref() == Some("openclaw"))
+}
+
+/// The lessons this tour's agent can follow, in file order.
+fn applicable(doc: &HelpDoc, openclaw: bool) -> impl Iterator<Item = &Lesson> {
+    doc.lessons
+        .iter()
+        .filter(move |lesson| !openclaw || lesson.applies_to_openclaw)
+}
+
+/// Lesson N. The saved id is what counts. The number is the fallback when an
+/// update has removed that id.
+fn current_lesson<'a>(doc: &'a HelpDoc, tour: &Tour, openclaw: bool) -> Result<&'a Lesson, String> {
+    let at = doc
+        .lessons
+        .iter()
+        .find(|lesson| lesson.id == tour.lesson_id)
+        .map_or(tour.lesson_number, |lesson| lesson.number);
+    applicable(doc, openclaw)
+        .find(|lesson| lesson.number >= at)
+        .or_else(|| applicable(doc, openclaw).last())
+        .ok_or_else(|| "The lesson file has no lesson for this agent".to_string())
+}
+
+fn view(conn: &Connection, tour: Tour) -> Result<HelpTourState, String> {
+    let doc = help::bundled()?;
+    let openclaw = is_openclaw(conn, &tour.agent_id)?;
+    let at = current_lesson(&doc, &tour, openclaw)?;
+    let (lesson_id, lesson_number) = (at.id.clone(), at.number);
+    let done = tour.status == TourStatus::Done;
+    let lessons = applicable(&doc, openclaw)
+        .map(|lesson| HelpTourLesson {
+            id: lesson.id.clone(),
+            number: lesson.number,
+            title: lesson.title.clone(),
+            subtitle: lesson.subtitle.clone(),
+            done: done || lesson.number < lesson_number,
+            current: !done && lesson.number == lesson_number,
+        })
+        .collect();
+    Ok(HelpTourState {
+        status: tour.status,
+        agent_id: tour.agent_id,
+        session_id: tour.session_id,
+        lesson_id,
+        lesson_number,
+        lesson_count: doc.lessons.len(),
+        agent_name: doc.agent_name,
+        agent_description: doc.agent_description,
+        session_name: doc.session_name,
+        list_title: doc.list_title,
+        lessons,
+    })
+}
+
+/// Saves a lesson as an assistant message in the tour's session, attributed to
+/// the session's agent. A message already saved under `id` is left as it is.
+fn insert_lesson_message(
+    conn: &Connection,
+    id: &str,
+    session_id: &str,
+    content: &str,
+) -> Result<(), String> {
+    let (project_id, agent_id): (String, Option<String>) = conn
+        .query_row(
+            "SELECT project_id, agent_id FROM chat_sessions WHERE id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("Failed to read the help session: {e}"))?;
+    // Not `INSERT OR IGNORE`: the chat search trigger runs before an ignored
+    // row too, and would corrupt the index for the row already there.
+    conn.execute(
+        "INSERT INTO chat_messages_local (id, project_id, thread_id, role, content, created_at, agent_id) \
+         SELECT ?1, ?2, ?3, 'assistant', ?4, datetime('now'), ?5 \
+         WHERE NOT EXISTS (SELECT 1 FROM chat_messages_local WHERE id = ?1)",
+        params![id, project_id, session_id, content, agent_id],
+    )
+    .map_err(|e| format!("Failed to save the lesson message: {e}"))?;
+    Ok(())
+}
+
+fn message_id(session_id: &str, lesson_id: &str) -> String {
+    format!("help-{session_id}-{lesson_id}")
+}
+
+/// Creates Guide under the id the tour row already holds.
+fn create_guide(
+    conn: &Connection,
+    doc: &HelpDoc,
+    agent_id: &str,
+    runtime_type: &str,
+    model: &str,
+) -> Result<(), String> {
+    // `create_local_agent_impl` accepts "openclaw", and those rows come only
+    // from the gateway import.
+    if runtime_type == "openclaw" {
+        return Err("The help tour cannot create an OpenClaw agent".to_string());
+    }
+    let workspace_path = uuid::Uuid::parse_str(agent_id)
+        .map_err(|e| format!("The saved help agent id is not valid: {e}"))?
+        .simple()
+        .to_string()
+        .to_uppercase();
+    // A start cut off between the folder and the row leaves a folder the launch
+    // integrity check registers under another id. One folder, one agent.
+    let taken: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM ai_agents WHERE workspace_path = ?1)",
+            params![workspace_path],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to check the help agent's folder: {e}"))?;
+    if taken {
+        return Err("The help agent's folder already belongs to another agent".to_string());
+    }
+    let request = CreateLocalAgentRequest {
+        name: doc.agent_name.clone(),
+        model: Some(model.to_string()),
+        description: Some(doc.agent_description.clone()),
+        runtime_type: runtime_type.to_string(),
+        make_default: false,
+    };
+    agents::create_local_agent_impl(
+        conn,
+        &request,
+        &database::get_pane_root(),
+        agent_id,
+        &workspace_path,
+    )?;
+    Ok(())
+}
+
+/// The saved session, else one this agent already has under the lesson file's
+/// session name, else a new Home session that becomes the active one.
+fn find_or_create_session(conn: &Connection, doc: &HelpDoc, tour: &Tour) -> Result<String, String> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT id FROM chat_sessions \
+             WHERE id = ?1 OR (project_id = ?2 AND agent_id = ?3 AND title = ?4) \
+             ORDER BY id IS ?1 DESC, created_at LIMIT 1",
+            params![tour.session_id, HOME, tour.agent_id, doc.session_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to look for the help session: {e}"))?;
+    match found {
+        Some(id) => Ok(id),
+        None => crate::ai::chat::create_session_internal_titled(
+            conn,
+            HOME,
+            &tour.agent_id,
+            "user",
+            true,
+            None,
+            &doc.session_name,
+        )
+        .map(|session| session.id),
+    }
+}
+
+/// Finishes a `starting` tour, creating only what is missing. `create_with` is
+/// the provider and model for a Guide that has no row yet. The tour becomes
+/// `active`, and setup is marked complete, together and last.
+fn finish_start(
+    conn: &Connection,
+    mut tour: Tour,
+    create_with: Option<(&str, &str)>,
+) -> Result<Tour, String> {
+    let doc = help::bundled()?;
+    if agent_runtime(conn, &tour.agent_id)?.is_none() {
+        let (runtime_type, model) = create_with
+            .ok_or_else(|| "The help agent has not been created".to_string())?;
+        create_guide(conn, &doc, &tour.agent_id, runtime_type, model)?;
+    }
+
+    let openclaw = is_openclaw(conn, &tour.agent_id)?;
+    // An OpenClaw agent keeps its own Soul. Guide's is written only into an
+    // empty file, so an edit is never overwritten.
+    if !openclaw {
+        let soul = crate::notes::read_agent_system_file(conn, &tour.agent_id, "SOUL.md")?;
+        if soul.map_or(true, |text| text.trim().is_empty()) {
+            crate::notes::write_agent_system_file(conn, &tour.agent_id, "SOUL.md", help::GUIDE_SOUL)?;
+        }
+    }
+
+    let session_id = find_or_create_session(conn, &doc, &tour)?;
+    tour.session_id = Some(session_id.clone());
+    save_tour(conn, &tour)?;
+
+    let lesson = current_lesson(&doc, &tour, openclaw)?;
+    insert_lesson_message(
+        conn,
+        &message_id(&session_id, &lesson.id),
+        &session_id,
+        &lesson.message(),
+    )?;
+
+    tour.status = TourStatus::Active;
+    save_together(
+        conn,
+        &[
+            (TOUR_KEY, &tour_json(&tour)?),
+            ("greeting_sent", "true"),
+            ("onboarding_completed", "true"),
+        ],
+        |_| Ok(()),
+    )?;
+    eprintln!("[HELP-TOUR] Started: agent={}, session={session_id}", tour.agent_id);
+    Ok(tour)
+}
+
+/// Run at launch, before the setup checks: finishes a start that was cut off
+/// after its agent was saved. With no agent row, the checks show setup again.
+pub(crate) fn resume_interrupted_start(conn: &Connection) -> Result<(), String> {
+    let Some(tour) = load_tour(conn)? else {
+        return Ok(());
+    };
+    if tour.status != TourStatus::Starting || agent_runtime(conn, &tour.agent_id)?.is_none() {
+        return Ok(());
+    }
+    eprintln!("[HELP-TOUR] Resuming an interrupted start");
+    finish_start(conn, tour, None)?;
+    Ok(())
+}
+
+/// The seven start rules of §6.8, in order.
+fn start(conn: &Connection, runtime_type: &str, model: &str) -> Result<Option<Tour>, String> {
+    let model = model.trim();
+    let create_with = Some((runtime_type, model));
+    // 1 and 2: a tour that exists is finished if it was cut off, else left alone.
+    if let Some(tour) = load_tour(conn)? {
+        if tour.status != TourStatus::Starting {
+            return Ok(Some(tour));
+        }
+        if agent_runtime(conn, &tour.agent_id)?.is_none() && model.is_empty() {
+            return Err("Choose a model for the help agent".to_string());
+        }
+        return finish_start(conn, tour, create_with).map(Some);
+    }
+    // 3: an existing install.
+    let completed = read_setting(conn, "onboarding_completed")?;
+    if completed.is_some_and(|value| value.trim_matches('"') == "true") {
+        return Ok(None);
+    }
+    // 4: an OpenClaw default agent is used as it is.
+    let openclaw_default = match agents::resolve_designated_default_agent_id(conn)? {
+        Some(id) if is_openclaw(conn, &id)? => Some(id),
+        _ => None,
+    };
+    let agent_id = match openclaw_default {
+        Some(id) => id,
+        None => {
+            // 5
+            if runtime_type == "openclaw" {
+                return Err("There is no OpenClaw agent to open the help session with".to_string());
+            }
+            // 6: an install that already has agents.
+            let has_agents: bool = conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM ai_agents)", [], |row| row.get(0))
+                .map_err(|e| format!("Failed to look for agents: {e}"))?;
+            if has_agents {
+                return Ok(None);
+            }
+            // 7. The request is checked before anything is saved.
+            if model.is_empty() {
+                return Err("Choose a model for the help agent".to_string());
+            }
+            if !matches!(runtime_type, "openrouter" | "anthropic" | "ollama" | "venice") {
+                return Err(format!("Invalid runtime_type: '{runtime_type}'"));
+            }
+            uuid::Uuid::new_v4().to_string()
+        }
+    };
+    let doc = help::bundled()?;
+    let openclaw = is_openclaw(conn, &agent_id)?;
+    let first = applicable(&doc, openclaw)
+        .next()
+        .ok_or_else(|| "The lesson file has no lesson for this agent".to_string())?;
+    let tour = Tour {
+        version: VERSION,
+        status: TourStatus::Starting,
+        agent_id,
+        session_id: None,
+        lesson_id: first.id.clone(),
+        lesson_number: first.number,
+    };
+    // Saved before anything is created, so a cut-off start can be finished.
+    save_tour(conn, &tour)?;
+    finish_start(conn, tour, create_with).map(Some)
+}
+
+/// Advances only when `expected_lesson_id` is the current lesson of an active tour.
+fn next(conn: &Connection, expected_lesson_id: &str) -> Result<Option<HelpTourMessage>, String> {
+    let Some(mut tour) = load_tour(conn)? else {
+        return Ok(None);
+    };
+    if tour.status != TourStatus::Active {
+        return Ok(None);
+    }
+    let doc = help::bundled()?;
+    let openclaw = is_openclaw(conn, &tour.agent_id)?;
+    let current = current_lesson(&doc, &tour, openclaw)?;
+    if current.id != expected_lesson_id {
+        return Ok(None);
+    }
+    let Some(lesson) = applicable(&doc, openclaw).find(|lesson| lesson.number > current.number)
+    else {
+        tour.status = TourStatus::Done;
+        save_tour(conn, &tour)?;
+        return Ok(None);
+    };
+    let session_id = tour
+        .session_id
+        .clone()
+        .ok_or_else(|| "The help tour has no session".to_string())?;
+    let message = HelpTourMessage {
+        id: message_id(&session_id, &lesson.id),
+        session_id,
+        lesson_id: lesson.id.clone(),
+        content: lesson.message(),
+    };
+    tour.lesson_id = lesson.id.clone();
+    tour.lesson_number = lesson.number;
+    save_together(conn, &[(TOUR_KEY, &tour_json(&tour)?)], |tx| {
+        insert_lesson_message(tx, &message.id, &message.session_id, &message.content)
+    })?;
+    Ok(Some(message))
+}
+
+fn lock<'a>(db: &'a State<DbState>) -> Result<std::sync::MutexGuard<'a, database::DbConn>, String> {
+    db.0.lock()
+        .map_err(|e| format!("The help tour could not open the database: {e}"))
+}
+
+/// Logs a command's failure and hands it on to the caller.
+fn logged<T>(command: &str, result: Result<T, String>) -> Result<T, String> {
+    result.inspect_err(|e| eprintln!("[HELP-TOUR] {command} failed: {e}"))
+}
+
+/// Starts the tour on a new install, or finishes a start that was cut off.
+/// Takes no key: the provider is already saved. Returns `None` on an existing
+/// install.
 #[tauri::command]
 pub fn help_tour_start(
     runtime_type: String,
     model: String,
     db: State<DbState>,
 ) -> Result<Option<HelpTourState>, String> {
-    let _ = (runtime_type, model, db);
-    Ok(None)
+    eprintln!("[HELP-TOUR] help_tour_start: runtime_type={runtime_type}, model={model}");
+    let conn = lock(&db)?;
+    logged(
+        "help_tour_start",
+        start(&conn, &runtime_type, &model)
+            .and_then(|tour| tour.map(|tour| view(&conn, tour)).transpose()),
+    )
 }
 
+/// The tour and the lessons that apply to it, or `None` when there is no tour.
 #[tauri::command]
 pub fn help_tour_state(db: State<DbState>) -> Result<Option<HelpTourState>, String> {
-    let _ = db;
-    Ok(None)
+    eprintln!("[HELP-TOUR] help_tour_state");
+    let conn = lock(&db)?;
+    logged(
+        "help_tour_state",
+        load_tour(&conn).and_then(|tour| tour.map(|tour| view(&conn, tour)).transpose()),
+    )
 }
 
+/// Saves the next lesson's message and returns it. Returns `None` when nothing
+/// was sent: the last lesson (the tour is then done), a lesson id that is not
+/// the current one, or no active tour.
 #[tauri::command]
 pub fn help_tour_next(
     expected_lesson_id: String,
     db: State<DbState>,
 ) -> Result<Option<HelpTourMessage>, String> {
-    let _ = (expected_lesson_id, db);
-    Ok(None)
+    eprintln!("[HELP-TOUR] help_tour_next: expected_lesson_id={expected_lesson_id}");
+    let conn = lock(&db)?;
+    logged("help_tour_next", next(&conn, &expected_lesson_id))
 }
 
+/// Ends an active tour early and keeps its lesson. Any other tour is unchanged.
 #[tauri::command]
 pub fn help_tour_skip(db: State<DbState>) -> Result<Option<HelpTourState>, String> {
-    let _ = db;
-    Ok(None)
+    eprintln!("[HELP-TOUR] help_tour_skip");
+    let conn = lock(&db)?;
+    let skip = || -> Result<Option<HelpTourState>, String> {
+        let Some(mut tour) = load_tour(&conn)? else {
+            return Ok(None);
+        };
+        if tour.status == TourStatus::Active {
+            tour.status = TourStatus::Skipped;
+            save_tour(&conn, &tour)?;
+        }
+        view(&conn, tour).map(Some)
+    };
+    logged("help_tour_skip", skip())
 }
 
 #[cfg(test)]
@@ -194,6 +651,8 @@ mod tests {
             assert_eq!(self.count("SELECT COUNT(*) FROM ai_agents"), 1);
             assert_eq!(self.count("SELECT COUNT(*) FROM chat_sessions"), 1);
             assert_eq!(self.count("SELECT COUNT(*) FROM chat_messages_local"), 1);
+            // The chat search index still matches the table.
+            self.sql("INSERT INTO chat_fts(chat_fts, rank) VALUES('integrity-check', 1);");
             assert_eq!(self.state().status, TourStatus::Active);
             assert_eq!(self.setting("onboarding_completed").as_deref(), Some("true"));
             assert_eq!(self.setting("greeting_sent").as_deref(), Some("true"));
@@ -475,6 +934,48 @@ mod tests {
         assert!(error.contains("OpenClaw"), "{error}");
         assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0);
         assert_eq!(f.setting(TOUR_KEY), None);
+        f.assert_nothing_created();
+    }
+
+    /// A start cut off between Guide's folder and its row: the launch integrity
+    /// check registers the folder under another id.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_never_makes_a_second_agent_for_guides_folder() {
+        let f = Fixture::new();
+        f.break_write("INSERT ON ai_agents");
+        f.start().expect_err("interrupted");
+        f.repair();
+        crate::ai::ingest::verify_agents_integrity_with_path(
+            &f.db().0.lock().unwrap(),
+            f.root.path().to_path_buf(),
+        );
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 1, "recovered from the folder");
+
+        let error = f.start().expect_err("the folder is already an agent's");
+
+        assert!(error.contains("folder"), "{error}");
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 1);
+        assert_eq!(f.state().status, TourStatus::Starting);
+        f.assert_nothing_created();
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_never_creates_an_openclaw_agent_row() {
+        let f = Fixture::new();
+        f.seed_agent("oc-main", "openclaw", Some("main"));
+        f.break_write("INSERT ON chat_sessions");
+        f.start().expect_err("interrupted");
+        f.repair();
+        // The agent the tour was bound to is gone before the start is finished.
+        f.sql("DELETE FROM ai_agents;");
+
+        let error = help_tour_start("openclaw".into(), MODEL.into(), f.db())
+            .expect_err("there is nothing to bind to");
+
+        assert!(error.contains("OpenClaw"), "{error}");
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 0);
         f.assert_nothing_created();
     }
 

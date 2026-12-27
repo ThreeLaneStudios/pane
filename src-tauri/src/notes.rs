@@ -3160,6 +3160,11 @@ pub fn should_show_onboarding(db: State<DbState>) -> Result<bool, String> {
         eprintln!("[ONBOARD] Database lock error: {}", e);
         e.to_string()
     })?;
+    // #1301: finish an interrupted Pane Help start before deciding who sees setup.
+    crate::help_tour::resume_interrupted_start(&conn).map_err(|e| {
+        eprintln!("[ONBOARD] Could not finish the Pane Help start: {}", e);
+        e
+    })?;
     should_show_onboarding_impl(&conn)
 }
 
