@@ -531,16 +531,16 @@ fn start(conn: &Connection, runtime_type: &str, model: &str) -> Result<Option<To
     let agent_id = match openclaw_default {
         Some(id) => id,
         None => {
-            // 5
-            if runtime_type == "openclaw" {
-                return Err("There is no OpenClaw agent to open the help session with".to_string());
-            }
-            // 6: an install that already has agents.
+            // 5: an install that already has agents, even when OpenClaw was just paired.
             let has_agents: bool = conn
                 .query_row("SELECT EXISTS(SELECT 1 FROM ai_agents)", [], |row| row.get(0))
                 .map_err(|e| format!("Failed to look for agents: {e}"))?;
             if has_agents {
                 return Ok(None);
+            }
+            // 6
+            if runtime_type == "openclaw" {
+                return Err("There is no OpenClaw agent to open the help session with".to_string());
             }
             // 7. The request is checked before anything is saved.
             if model.is_empty() {

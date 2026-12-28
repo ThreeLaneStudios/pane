@@ -8,6 +8,10 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Setting up with OpenClaw no longer times out while you answer the re-pair question or while a slow gateway is still importing, and quitting after the import no longer skips the Pane Help tour. (#1327)
+- If your OpenClaw gateway sends no agents during setup, Pane now says so and lets you retry. (#1327)
+- If you already have your own default agent and pair OpenClaw during setup, Pane now opens Home instead of showing an error you could not get past. (#1327)
+
 ## [1.0.113] - 2026-12-28
 
 - On Linux, Pane now starts each saved key read or write in a way that avoids a known crash in the system key store (`gnome-keyring`), which could leave Pane unable to read your keys until the key store restarted. Your saved keys are not changed. (#1120)
