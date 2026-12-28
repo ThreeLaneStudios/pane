@@ -202,6 +202,14 @@ impl SecretService {
     /// different behavior.
     pub fn connect(encryption: EncryptionType) -> Result<Self, Error> {
         let connection = Connection::new_session()?;
+        // Pane patch (#1120), the only change to the published 4.1.0 source.
+        // gnome-keyring registers a caller when its first message arrives, but
+        // can handle that message before registering. If it is OpenSession the
+        // daemon aborts. So ask one harmless question first and wait for the
+        // reply: ReadAlias is answered whether or not the caller is registered.
+        // Only the round trip matters, so its result is not used. If the service
+        // is really unreachable, OpenSession below reports that, as it always did.
+        let _ = new_proxy(&connection, SS_DBUS_PATH).read_alias("default");
         let session = Session::new(new_proxy(&connection, SS_DBUS_PATH), encryption)?;
         Ok(SecretService {
             connection,
