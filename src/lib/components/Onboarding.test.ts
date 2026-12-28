@@ -618,6 +618,23 @@ describe('OpenClaw pairing trust boundary', () => {
     expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
+  it('#1357: a re-pair that returns no agents says so and starts nothing. Retry asks again, then imports with no new code', async () => {
+    let names: string[] = [];
+    const c = await pair({ oc_agent_row_exists: () => true, check_oc_agent_collisions: () => ({ collisions: [], new_agents: [] }), reimport_oc_agents: () => names });
+    await press(c, 'Continue');
+    expect(c.querySelector('[role="alert"]')?.textContent).toBe('The gateway sent no agents. Check that OpenClaw has an agent, then press Retry.');
+    expect(calls('help_tour_start')).toHaveLength(0);
+    expect(onComplete).not.toHaveBeenCalled();
+    names = ['Main'];
+    await press(c, 'Retry');
+    expect(calls('reimport_oc_agents')).toHaveLength(1);
+    await press(c, 'Continue');
+    expect(calls('reimport_oc_agents')).toHaveLength(2);
+    expect(calls('gateway_exchange_pairing_code')).toHaveLength(1);
+    expect(calls('help_tour_start')).toHaveLength(1);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
   it('explains a stale gateway token', async () => {
     const c = await pair({ sync_initial_import: () => { throw '{"error_code":"oc_handshake_timeout","message":"x"}'; } });
     expect(c.textContent).toContain("the gateway's OpenClaw token may be out of date");
