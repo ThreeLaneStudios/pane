@@ -905,6 +905,113 @@ mod tests {
         assert_eq!(state.lessons.iter().filter(|l| l.current || l.done).count(), 1);
     }
 
+    /// The state as the page gets it.
+    fn sent(f: &Fixture) -> serde_json::Value {
+        serde_json::to_value(f.state()).unwrap()
+    }
+
+    /// A project row, or a folder when `parent` is given.
+    fn project(f: &Fixture, id: &str, parent: Option<&str>, is_system: bool, created_at: &str) {
+        f.db()
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, name, parent_id, is_system, owner_id, created_at, updated_at)
+                 VALUES (?1, ?1, ?2, ?3, 'user_local', ?4, ?4)",
+                params![id, parent, is_system, created_at],
+            )
+            .expect("project row");
+    }
+
+    fn desk_project(f: &Fixture) -> serde_json::Value {
+        let state = sent(f);
+        let object = state.as_object().expect("an object");
+        object.get("desk_project_id").expect("desk_project_id is sent").clone()
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_state_sends_each_lessons_desk_as_the_approved_table_has_it() {
+        let f = Fixture::new();
+        f.start().unwrap();
+        let state = sent(&f);
+        let desks: Vec<(u64, &str)> = state["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["number"].as_u64().unwrap(), l["desk"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            desks,
+            [
+                (1, "lessons"),
+                (2, "all_projects"),
+                (3, "project_board"),
+                (4, "project_board"),
+                (5, "lessons"),
+                (6, "unchanged"),
+                (7, "unchanged"),
+                (8, "lessons"),
+                (9, "unchanged"),
+                (10, "jobs"),
+                (11, "lessons"),
+                (12, "lessons"),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_desk_project_is_the_newest_top_level_project() {
+        let f = Fixture::new();
+        f.start().unwrap();
+        // None yet, as when lesson 2 was skipped.
+        assert_eq!(desk_project(&f), serde_json::Value::Null);
+
+        // Inserted out of order, with names that sort the other way.
+        project(&f, "b-newest", None, false, "2026-12-27T10:00:00+00:00");
+        project(&f, "z-old", None, false, "2026-12-27T08:00:00+00:00");
+        // A folder and a system project made later do not count.
+        project(&f, "folder", Some("z-old"), false, "2026-12-27T12:00:00+00:00");
+        project(&f, "system", None, true, "2026-12-27T13:00:00+00:00");
+        assert_eq!(desk_project(&f), "b-newest");
+
+        // Renamed: the same project.
+        f.sql("UPDATE projects SET name = 'Renamed' WHERE id = 'b-newest'");
+        assert_eq!(desk_project(&f), "b-newest");
+
+        // Deleted: the next newest, then none.
+        f.sql("DELETE FROM projects WHERE id = 'b-newest'");
+        assert_eq!(desk_project(&f), "z-old");
+        f.sql("DELETE FROM projects WHERE parent_id = 'z-old'; DELETE FROM projects WHERE id = 'z-old'");
+        assert_eq!(desk_project(&f), serde_json::Value::Null);
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_desk_project_compares_times_not_their_spelling() {
+        let f = Fixture::new();
+        f.start().unwrap();
+        // `datetime('now')` writes a space, the app a `T`: as text the earlier one sorts last.
+        project(&f, "earlier", None, false, "2026-12-27T08:00:00.123456789+00:00");
+        project(&f, "later", None, false, "2026-12-27 09:00:00");
+        assert_eq!(desk_project(&f), "later");
+    }
+
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_prompt_holds_no_desk_lines() {
+        let (f, session_id) = started();
+        let block = added(&f, &session_id);
+        assert!(LESSONS_MD.contains("- **Desk:** project_board"));
+        for banned in ["Desk:", "project_board", "all_projects", "unchanged"] {
+            assert!(!block.contains(banned), "{banned}");
+        }
+        let lesson_two = f.next(&doc().lessons[0].id).expect("lesson 2");
+        assert!(!lesson_two.content.contains("Desk:"));
+    }
+
     #[test]
     #[serial(pane_test_root)]
     fn help_tour_start_twice_changes_nothing_and_keeps_an_edited_soul() {
@@ -1624,6 +1731,9 @@ mod tests {
             serde_json::json!({ "expectedLessonId": started["lesson_id"] }),
         );
         assert_eq!(message["lesson_id"], doc().lessons[1].id.as_str());
+        let state = invoke("help_tour_state", none.clone());
+        assert_eq!(state["lessons"][1]["desk"], "all_projects");
+        assert!(state.as_object().unwrap().contains_key("desk_project_id"));
         assert_eq!(invoke("help_tour_skip", none)["status"], "skipped");
         drop(f);
     }

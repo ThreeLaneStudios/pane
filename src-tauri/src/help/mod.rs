@@ -255,6 +255,7 @@ mod tests {
 - **Title:** A title\n\
 - **Subtitle:** A subtitle\n\
 - **Applies to OpenClaw:** yes\n\
+- **Desk:** lessons\n\
 \n**Guide says**\n\
 \nFirst line.\n\
 \n- **Bold:** a bullet with “quotes” and it’s apostrophe.\n\
@@ -308,11 +309,12 @@ mod tests {
     }
 
     /// The lines of each required field in `lesson()`, with the name an error uses.
-    const FIELDS: [(&str, &str); 6] = [
+    const FIELDS: [(&str, &str); 7] = [
         ("Id", "- **Id:** one\n"),
         ("Title", "- **Title:** A title\n"),
         ("Subtitle", "- **Subtitle:** A subtitle\n"),
         ("Applies to OpenClaw", "- **Applies to OpenClaw:** yes\n"),
+        ("Desk", "- **Desk:** lessons\n"),
         ("Try it", "**Try it:** ask “Hello”\n"),
         (
             "Menu labels named",
@@ -335,6 +337,37 @@ mod tests {
                     error.contains("lesson 1") && error.contains(name),
                     "{name}: {error}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn help_parser_accepts_the_five_desk_values_and_no_other() {
+        let good = format!("{HEADER}{}", lesson(1, "one"));
+        for value in ["lessons", "all_projects", "project_board", "jobs", "unchanged"] {
+            let text = good.replace("Desk:** lessons", &format!("Desk:** {value}"));
+            assert!(parse(&text).is_ok(), "{value}: {:?}", parse(&text));
+        }
+        for value in ["Jobs", "board", "all projects", "lessons."] {
+            let error = error_for(&good.replace("Desk:** lessons", &format!("Desk:** {value}")));
+            assert!(
+                error.contains("lesson 1") && error.contains("Desk") && error.contains(value),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_bundled_desk_lines_never_reach_a_lesson_message() {
+        let values = ["all_projects", "project_board", "unchanged"];
+        for value in values {
+            assert!(LESSONS_MD.contains(&format!("- **Desk:** {value}")), "{value}");
+        }
+        for lesson in bundled().unwrap().lessons {
+            let message = lesson.message();
+            assert!(!message.contains("Desk:"), "lesson {}", lesson.number);
+            for value in values {
+                assert!(!message.contains(value), "lesson {}: {value}", lesson.number);
             }
         }
     }
