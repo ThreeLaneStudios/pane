@@ -145,26 +145,26 @@ Daily logs: strategy agent only. Sub-agents are ephemeral - output summaries go 
 No "Pane System" project in `projects` table. No agent-related entries in `projects`. Sidebar shows only user projects. Agent management lives exclusively in Settings → Agents.
 
 ### 24.5 Import Behavior
-> **Status:** PARTIAL. Discovery + identity-file fetch via gateway BUILT through v0.65.5; redesigned read-only display NOT BUILT (sub-tasks #883, #275 - display-only Your Team).
+> **Status:** PARTIAL. Discovery + identity-file fetch via gateway BUILT through v0.65.5. Setup has no screen for the imported agents (`onboarding.md` §6.6.5).
 > **Updated:** 2026-05-07 - rewritten for onboarding redesign (#953) and gateway architecture (§22C cutover, 2026-04-27).
 
-When Pane completes pairing with an OpenClaw gateway during onboarding (`docs/spec/onboarding.md` §6.5, `docs/spec/sync.md` §22C.22), it discovers and imports OC's existing agents into Pane's local model. The import is automatic - there is no manual "Import from OpenClaw" step, and the customer does not choose which agents to import or which agent is the main agent.
+When Pane completes pairing with an OpenClaw gateway during onboarding (`docs/spec/onboarding.md` §6.6, `docs/spec/sync.md` §22C.22), it discovers and imports OC's existing agents into Pane's local model. The import is automatic - there is no manual "Import from OpenClaw" step, and the customer does not choose which agents to import or which agent is the main agent.
 
 #### 24.5.1 Discovery and import - gateway endpoints
 
 The flow uses gateway endpoints (the bridge equivalents are retired per §22B.2 / §22C.16):
 
-1. **Initial sync - `GET /v1/sync/initial`** (per §22C.6.2 / §22C.22). Pulls the whitelisted identity files (per `docs/spec/onboarding.md` §6.5.4) for every agent OC knows about. Returns content grouped by agent. SameMachine: with a symlink in place, the on-disk files are typically already present; initial sync is a state-machine-consistency call (it surfaces missing-file conditions deterministically). SplitMachine: this is where the files actually arrive.
+1. **Initial sync - `GET /v1/sync/initial`** (per §22C.6.2 / §22C.22). Pulls the whitelisted identity files (per `docs/spec/onboarding.md` §6.6.4) for every agent OC knows about. Returns content grouped by agent. SameMachine: with a symlink in place, the on-disk files are typically already present; initial sync is a state-machine-consistency call (it surfaces missing-file conditions deterministically). SplitMachine: this is where the files actually arrive.
 
 2. **Upsert into `ai_agents`.** For each discovered agent: insert a row in `ai_agents` if not present (keyed on agent identity from `IDENTITY.md` / `openclaw.json`'s agent registry); update if present. The `is_main` flag is set per OC's main-agent designation (see §24.5.2). The `workspace_path` is the agent's directory name under `.pane/system/`, matching OC's workspace layout.
 
-3. **Filesystem materialization.** `.pane/system/{workspace_path}/` directory is ensured to exist. Whitelisted files (per `onboarding.md` §6.5.4) are written if missing or stale. SameMachine: symlink already provides this; the integrity check in §24.0 confirms. SplitMachine: gateway-side push from initial sync writes the files atomically (per §22C.6.2 atomic-write invariant + §2.3A).
+3. **Filesystem materialization.** `.pane/system/{workspace_path}/` directory is ensured to exist. Whitelisted files (per `onboarding.md` §6.6.4) are written if missing or stale. SameMachine: symlink already provides this; the integrity check in §24.0 confirms. SplitMachine: gateway-side push from initial sync writes the files atomically (per §22C.6.2 atomic-write invariant + §2.3A).
 
 The previous bridge-endpoint flow (`GET /agents` + `POST /identity` per §22B.2) is retired. No new code references those endpoints; existing code paths that still reference them are tracked for migration per §22C.16.
 
 #### 24.5.2 Main agent - determined by OC config, not user selection
 
-In the redesign, the main agent is determined by OC's configuration on the OC side, not by the customer's selection during Pane onboarding. The "Your Team" screen in onboarding (§6.5.5) is **display-only** - it shows the customer who their main agent is and what other agents are available, with no picker UI.
+In the redesign, the main agent is determined by OC's configuration on the OC side, not by the customer's selection during Pane onboarding. Setup has no screen for the imported agents and no picker (`onboarding.md` §6.6.5).
 
 Source of truth for "which agent is main":
 
@@ -172,11 +172,9 @@ Source of truth for "which agent is main":
 - Pane reads this designation through the gateway's agent-list / initial-sync responses.
 - Pane writes `is_main = 1` for the matching row in `ai_agents` (and `is_main = 0` for the others).
 
-The pre-redesign UI element - a radio-button picker on the "Your Team" screen letting the customer choose the main agent - retires (sub-task #883). Customers who want to change the main agent are directed to edit OpenClaw's config:
+Pane has no main-agent picker for OpenClaw agents during setup (the pre-redesign radio-button picker retired, sub-task #883). To change the main agent, the customer edits OpenClaw's config.
 
-> Help text on the Your Team screen and in Settings: "To change main agent, edit OpenClaw config."
-
-This applies to both onboarding and Settings. Sub-task #275 ensures Settings does not surface a model picker for OC users either (the model is OC's choice; Pane displays it read-only).
+Sub-task #275 ensures Settings does not surface a model picker for OC users either (the model is OC's choice; Pane displays it read-only).
 
 #### 24.5.3 Re-discovery on subsequent sessions
 
@@ -215,7 +213,7 @@ The split is deliberate: the read phase informs the modal decision; the write ph
   - **All files are overwritten, including `IDENTITY.md`.** This is a **deliberate divergence from `sync_initial_import`**, which preserves `IDENTITY.md` via an `!exists` guard (appropriate at first-time onboarding, where no prior identity exists to protect). `sync_re_import` carries no such guard: on a provider switch *back* to OpenClaw, the gateway is authoritative for identity too. A local `IDENTITY.md` that differs from the gateway's is stale by definition - the agent moved on in another setup, and the gateway copy is current. Preserving the local copy would reintroduce the staleness that the re-sync exists to correct. This divergence is intentional and documented here precisely so it is not flagged as an inconsistency at audit. (Matt, 2026-06-15.)
 
 - **No `oc_agent_id` match, but the incoming slug collides with an existing row: coexist + disambiguate.**
-  - This is the **default path for every non-OC provider**. Onboarding always creates one main agent (`ensureMainAgent` → `upsert_agent`) with `oc_agent_id = NULL` and a slug derived from the agent name (§24.2 slugify: lowercase, hyphens). When the customer later switches to OpenClaw, the incoming OC main agent slugs to the same value (its name, or its OC agent id when the name is null, run through the identical slugify), and the slugs collide. This happens for Anthropic, OpenRouter, Ollama, and any future provider - the rule is keyed on **slug equality with any existing `ai_agents` row** (including `oc_agent_id IS NULL` rows), not on which provider the customer came from.
+  - This is the **default path for every non-OC provider**. First-run setup on a non-OC provider creates Guide through `help_tour_start` (`onboarding.md` §6.8), with `oc_agent_id = NULL` and a slug derived from the agent name (§24.2 slugify: lowercase, hyphens). When the customer later switches to OpenClaw, an incoming OC agent whose slug (from its name, or its OC agent id when the name is null, run through the identical slugify) equals an existing one collides with it. This happens for Anthropic, OpenRouter, Ollama, and any future provider - the rule is keyed on **slug equality with any existing `ai_agents` row** (including `oc_agent_id IS NULL` rows), not on which provider the customer came from.
 
   > **#2629 fix note (D7):** prior to this fix, `ensureMainAgent`'s `upsert_agent` call passed no `runtime_type` and no `model`, so the INSERT branch always fell back to `resolve_runtime_type_for_new_local_agent`'s ambient keychain inference (tie-breaking to `openrouter` whenever both an Anthropic and an OpenRouter key were present in the keychain) instead of the provider the customer actually just connected and validated (`connectProvider`) — and the chosen model was written only to the retired `ai_settings.model` scalar (dead since #2585/D8, never read by dispatch), leaving `ai_agents.model` NULL. `CreateAgentRequest` gained a new `runtime_type: Option<String>` field; `upsert_agent`'s INSERT branch now calls new helper `resolve_runtime_type_for_upsert(conn, &request.runtime_type)`, which uses an explicit `Some(valid_value)` directly (validated against the known runtime types: four at #2629, five with `'venice'` under ADR-0065, erroring on anything else) and skips ambient inference entirely, falling back to the original `resolve_runtime_type_for_new_local_agent` behavior only when `None` — preserving every other existing caller unchanged. `ensureMainAgent` now passes `runtime_type: connectProvider` and `model: connectModel || selectedComplexModel` directly on the `upsert_agent` request, so the main agent's `runtime_type` and `model` are set correctly at creation, in one write, with no dependence on keychain state or a second dead-key write path. (Relates to #2629.)
 
@@ -564,7 +562,7 @@ Filesystem unchanged. **No impact on memory system** — `ai_memory`, `chat_mess
 
 | Section | Change |
 |---------|--------|
-| §6.5.3 Screen 3 | "Creates Pane System" → "Inserts into `ai_agents`" |
+| §6.5.3 Screen 3 (retired: that onboarding screen no longer exists) | "Creates Pane System" → "Inserts into `ai_agents`" |
 | §16.2 Creation | Reference §24.2 for storage |
 | §21 Schema | Add `ai_agents` table |
 | §22 API | Add `get_agents`, `get_agent`, `update_agent`, `deactivate_agent` |

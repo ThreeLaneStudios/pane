@@ -393,7 +393,7 @@ Two operating modes: **push-only** (Pane open) and **push-pull** (reconnect afte
 
 #### 22B.3.3 What Syncs
 
-All files in `.pane/system/{agent}/` matching the identity whitelist (§6.5.4):
+All files in `.pane/system/{agent}/` matching the identity whitelist (§6.6.4):
 
 ```
 SOUL.md
@@ -775,7 +775,7 @@ When we host OpenClaw for Pane Cloud customers:
 
 ### 22B.8A Bridge Authentication
 
-> **Status:** RETIRED as of 2026-05-07 (onboarding redesign #953 / PR #960). Superseded by gateway bearer-token authentication (§22C.5.1) plus TLS fingerprint pinning (§22C.4.3). The redesign's onboarding pairing flow (`docs/spec/onboarding.md` §6.5.3 + §22C.22.4) replaces the bridge's one-time auth-code model with the gateway's:
+> **Status:** RETIRED as of 2026-05-07 (onboarding redesign #953 / PR #960). Superseded by gateway bearer-token authentication (§22C.5.1) plus TLS fingerprint pinning (§22C.4.3). The redesign's onboarding pairing flow (`docs/spec/onboarding.md` §6.6.3 + §22C.22.4) replaces the bridge's one-time auth-code model with the gateway's:
 > - 8-digit pairing code with 5-min TTL, one-time use (§22C.5.1, external-contract-captures §3)
 > - 256-bit opaque bearer token with 90-day rotation (§22C.5.1)
 > - Per-tenant scope (`tenant_id`, single tenant at launch per ADR-0013)
@@ -2179,7 +2179,7 @@ When the cascade results in a new split-machine OC connection that needs pairing
 
 The four steps run sequentially in the same panel. The user does not navigate between screens.
 
-> **INVARIANT (added 2026-08-21, #2635 / D11 fix).** Every OpenClaw pairing ceremony - onboarding's (§6.5.3, §24.5.1) and Settings'/New-Provider's (this section) alike - MUST call `sync_initial_import` after `ai_configure_and_save` succeeds. `sync_initial_import` is the canonical (and, as of this fix, only) way to create the `ai_agents` row that `sync_client::has_active_openclaw_agent()` / `get_gateway_url()` depend on. Prior to this fix, the Settings/New-Provider pairing ceremony (`ProviderConnectionCard.svelte`'s `completePairing()`) called `ai_configure_and_save` but never `sync_initial_import`, so a pairing performed here (as opposed to during onboarding) never created that row and `sync_client` never detected the gateway - see `docs/audits/2026-08-21-d11-sync-endpoint-mismatch.md`. Teaching `ai_configure_and_save` to INSERT the row itself (an alternative fix eliminating this ordering dependency) was considered and explicitly deferred - file a separate issue before implementing it, since two independent code paths (`ai_configure_and_save` and `sync_initial_import`) racing to INSERT the same row needs its own conflict-handling review, not a drive-by change alongside this fix.
+> **INVARIANT (added 2026-08-21, #2635 / D11 fix).** Every OpenClaw pairing ceremony - onboarding's (§6.6.3, §24.5.1) and Settings'/New-Provider's (this section) alike - MUST call `sync_initial_import` after `ai_configure_and_save` succeeds. `sync_initial_import` is the canonical (and, as of this fix, only) way to create the `ai_agents` row that `sync_client::has_active_openclaw_agent()` / `get_gateway_url()` depend on. Prior to this fix, the Settings/New-Provider pairing ceremony (`ProviderConnectionCard.svelte`'s `completePairing()`) called `ai_configure_and_save` but never `sync_initial_import`, so a pairing performed here (as opposed to during onboarding) never created that row and `sync_client` never detected the gateway - see `docs/audits/2026-08-21-d11-sync-endpoint-mismatch.md`. Teaching `ai_configure_and_save` to INSERT the row itself (an alternative fix eliminating this ordering dependency) was considered and explicitly deferred - file a separate issue before implementing it, since two independent code paths (`ai_configure_and_save` and `sync_initial_import`) racing to INSERT the same row needs its own conflict-handling review, not a drive-by change alongside this fix.
 >
 > **INVARIANT (added 2026-08-21, #2640 / D13 fix).** `sync_initial_import` MUST NOT let the imported OC main agent collide with, or steal, an existing default agent's `is_default = 1` status. `ai_agents.is_default` is protected by a partial UNIQUE index (`idx_ai_agents_default ON ai_agents(is_default) WHERE is_default = 1`) that the INSERT's `ON CONFLICT(runtime_type, runtime_ref)` clause does not name, so an unconditional `is_default = (oc_id == "main")` derivation collides and rolls back the entire import batch whenever a non-OC default agent already exists (e.g. an OpenRouter-onboarded default created during onboarding, before OC is ever paired) - see `docs/audits/2026-08-21-d13-is-default-collision-scoping.md`. The fix: a pre-flight `SELECT EXISTS(SELECT 1 FROM ai_agents WHERE is_default = 1)` check inside the same transaction as the per-agent INSERT loop, gating `is_default` on `runtime_type == 'openclaw' && oc_id == "main" && !default_agent_exists`. **When a default agent already exists, the imported OC main agent imports as non-default with `role = 'local'`** (not `'sub'` - `'sub'` would get it filtered out of the agent picker per `DefaultAgentPickerModal.svelte`'s `role !== 'sub'` eligibility filter, and OC's own main agent must stay pickable). The existing default agent's row is never touched - **no import path may ever steal or collide on default status.** This is a one-directional check, not a demote-then-promote: `sync_re_import`'s demote-then-promote pattern (which actively steals default status from a pre-existing default) is a semantically distinct, pre-existing behavior for the explicit-provider-switch re-import path and is out of scope for this fix (tracked separately as #2644). `sync_initial_import` also ports `sync_re_import`'s `claimed_slugs` collision-avoidance pattern (pre-populated `HashSet<String>` from `SELECT slug FROM ai_agents`, suffix-increment on collision) to close the same root-cause class on the `slug` UNIQUE constraint, which had no collision avoidance at all prior to this fix.
 
@@ -2218,7 +2218,7 @@ The four steps run sequentially in the same panel. The user does not navigate be
 | Pairing token exchange | Code expired or invalid | Settings shows §22C.11A.6 "Pairing failed" inline. User generates a new code on the gateway host, pastes, retries. The TLS fingerprint accept does not need to repeat - it's already stored for this URL. |
 | Connection test | Token stored but gateway rejects subsequent calls (auth failure, no agents, gateway misconfigured) | Settings shows §22C.11A.6 error inline. The user can re-pair (regenerate code on gateway, paste again) without going through TLS accept again, since the URL and fingerprint are still valid. |
 
-**Why inline, not wizard.** The onboarding wizard (§6.5.3) is shaped for fresh-install: provider choice → URL+token entry → agent detect → completion. A user changing settings has already made the provider choice (it's the field they edited) and has context for the URL+token decision (they're swapping a known gateway for another). The wizard's linear sequence discards that context. Inline expansion keeps the user in their decision loop.
+**Why inline, not wizard.** The onboarding flow (§6.6.3) is shaped for fresh-install: Connect (provider and gateway URL) → fingerprint and pairing code → import. A user changing settings has already made the provider choice (it's the field they edited) and has context for the URL+token decision (they're swapping a known gateway for another). The wizard's linear sequence discards that context. Inline expansion keeps the user in their decision loop.
 
 **Pairing flow is the implicit confirmation.** Per §22C.11A.3, "non-OC → OC" cascades run without a confirmation banner because the inline pairing flow is itself the user's active confirmation - they have to perform the fingerprint accept and code paste, which can't happen by accident.
 
@@ -2582,13 +2582,13 @@ External-system contracts that onboarding depends on (gateway pairing wire shape
 
 The cases this sub-section covers:
 
-- **First-time pairing** during onboarding (SplitMachine only; see §6.5.3).
+- **First-time pairing** during onboarding (SplitMachine only; see §6.6.3).
 - **Initial sync** - the `GET /v1/sync/initial` call that pulls every agent's whitelisted identity files on first connect.
 - **Topology-choice writeback** - the persistence of the customer's screen 2.5 choice into `ai_settings.tier3_topology` (§22C.11), including the interaction between the customer's stated choice and §22C.11's URL-based topology inference.
 
 The cases this sub-section does **not** cover (referenced for completeness):
 
-- Settings post-onboarding cascade-flow re-pairing - covered by §22C.11A.5 (the Settings inline pairing flow). The redesign uses §22C.11A.5 as the template for §6.5.3's "Verify and connect" screen; the two screens implement the same mechanics in different contexts (Settings vs. onboarding wizard).
+- Settings post-onboarding cascade-flow re-pairing - covered by §22C.11A.5 (the Settings inline pairing flow). The redesign uses §22C.11A.5 as the template for §6.6.3's "Verify and connect" screen; the two screens implement the same mechanics in different contexts (Settings vs. onboarding wizard).
 - Subscription/lapse/take-over checks at sign-in - these are ecom-side, not gateway-side, and live in `docs/spec/onboarding.md` §6.1 (with ADRs 0024/0025/0026).
 - Same-machine direct-read of `openclaw.json` for model discovery - covered by §22C.11.
 
@@ -2639,7 +2639,7 @@ On Connect:
 
    **`gateway_version` — required field (#1508).** The `PairResponse` body includes `gateway_version`, a semver string identifying the running Pane Gateway build (sourced from the gateway's `CARGO_PKG_VERSION`). This field is a **required** part of the pairing wire contract: the gateway MUST emit it on every 200 `PairResponse`, and Pane MAY reject a `PairResponse` that lacks it as a malformed/incompatible response. The field exists because Pane (user machine) and Pane Gateway (OC machine) ship and update as independent artifacts, so the two machines can run mismatched versions; `gateway_version` is the runtime signal Pane uses to detect that skew at pairing time. What Pane does with the value — any minimum-version floor, comparison logic, warn-versus-block behavior, or where it is stored/logged — is Pane-side implementation (#1508) and is deliberately NOT part of this wire contract; the contract guarantees only that the field is present, is a semver string, and is required.
 
-4. On 401 (any of the three reachable `Unauthorized(_)` sub-cases per external-contract-captures §2), Pane surfaces the customer-visible copy per §6.5.3's error mapping table. The `gateway_exchange_pairing_code` command extracts the wire `message` field from the 401 JSON body and returns it as the error string, enabling frontend error discrimination. The customer can retry within the 5-min code window without invalidating the active code (capture §3 confirms this).
+4. On 401 (any of the three reachable `Unauthorized(_)` sub-cases per external-contract-captures §2), Pane surfaces the customer-visible copy per §6.6.3's error mapping table. The `gateway_exchange_pairing_code` command extracts the wire `message` field from the 401 JSON body and returns it as the error string, enabling frontend error discrimination. The customer can retry within the 5-min code window without invalidating the active code (capture §3 confirms this).
 
 **Step 3: TLS-pin enforcement on subsequent calls.**
 
@@ -2647,9 +2647,9 @@ Once `gateway_tls_fingerprint` and `gateway_tls_cert_pem` are stored (per Step 2
 
 **Step 4: Initial sync (`GET /v1/sync/initial`).**
 
-Pulls every agent's whitelisted identity files (per §6.5.4). Endpoint behavior is defined in §22C.6.2 (which currently documents the bridge endpoint `/bridge/sync-all`; that section needs the gateway equivalent - see §22C.22.7 below for the cross-reference cleanup needed).
+Pulls every agent's whitelisted identity files (per §6.6.4). Endpoint behavior is defined in §22C.6.2 (which currently documents the bridge endpoint `/bridge/sync-all`; that section needs the gateway equivalent - see §22C.22.7 below for the cross-reference cleanup needed).
 
-On sync success, Pane writes `provider_state = configured_verified` to `ai_settings`. This is the field §22C.22.5 lists at completion and that §6.4.3 reads to gate chat-in-Home and the welcome message.
+On sync success, Pane writes `provider_state = configured_verified` to `ai_settings`. This is the field §22C.22.5 lists at completion and that §6.5.3 reads to gate chat-in-Home and the welcome message.
 
 > **Retired (#2649, PR 3A):** the `provider_state` write described in this paragraph and listed in §22C.22.5's table has been deleted from the onboarding write path. A full-codebase search (`.svelte`/`.ts`/`.rs`/`.js`) found zero readers of `provider_state` anywhere — whatever currently gates chat-in-Home and the welcome message, it is not this key. The table row and this paragraph are retained for historical/git-blame context; do not resurrect the write.
 
@@ -2661,15 +2661,15 @@ The redesign decision (per Q-decision in dev dispatch and sub-task #21) is **ret
 
 A side effect of retry-all-or-fail is that an interrupted onboarding (network drops mid-sync) leaves `onboarding_resume_state = oc_pairing` - not `sync_in_progress` - so resuming requires re-pairing. Per dev dispatch §State machine: edge cases. Sub-task #42 (smart resume on mid-sync quit) is also filed POST-LAUNCH.
 
-**Step 5: Read-only Your Team display.**
+**Step 5: Imported agents.**
 
-Per §6.5.5.
+Setup has no screen for them (§6.6.5).
 
 **Step 6: Onboarding completion.**
 
-Per §6.4. SplitMachine does **not** need a "Point OpenClaw to Pane" workspace-reconfig screen - gateway sync handles bidirectional file movement, OC needs no workspace reconfig in SplitMachine (decision OC-C; verified by Brit sub-task #22).
+Hand-off per §6.5. SplitMachine does **not** need a "Point OpenClaw to Pane" workspace-reconfig screen - gateway sync handles bidirectional file movement, OC needs no workspace reconfig in SplitMachine (decision OC-C; verified by Brit sub-task #22).
 
-**Spec-error correction (2026-05-15).** An earlier draft of this subsection referenced `openclaw gateway fingerprint` and `openclaw gateway pairing-code` as user-facing commands on the OC machine. Those commands do not exist in OC's CLI and should not — pairing is between Pane and Pane Gateway, both of which are Pane-owned components. The corrected references are above: the fingerprint is fetched by Pane from `/v1/health` and verified by the user against the gateway's stderr banner; the pairing code is read from the gateway's stderr (or regenerated via `pane-gateway pairing-code` if expired). See §22C.5 for the full pairing-code lifecycle and §6.5.3 for the user-facing onboarding step.
+**Spec-error correction (2026-05-15).** An earlier draft of this subsection referenced `openclaw gateway fingerprint` and `openclaw gateway pairing-code` as user-facing commands on the OC machine. Those commands do not exist in OC's CLI and should not — pairing is between Pane and Pane Gateway, both of which are Pane-owned components. The corrected references are above: the fingerprint is fetched by Pane from `/v1/health` and verified by the user against the gateway's stderr banner; the pairing code is read from the gateway's stderr (or regenerated via `pane-gateway pairing-code` if expired). See §22C.5 for the full pairing-code lifecycle and §6.6.3 for the user-facing onboarding step.
 
 ### §22C.22.5 Topology-choice persistence and provider-state
 
@@ -2689,7 +2689,7 @@ The redesign writes more state at completion than the pre-redesign flow. All row
 | `last_validation_at` | timestamp |
 | `onboarding_resume_state` | `complete` (after Home reached) |
 
-`provider_state = configured_verified` on completion enables chat in Home + fires the welcome message (§6.4.3).
+`provider_state = configured_verified` on completion enables chat in Home + fires the welcome message (§6.5.3).
 
 Per Amendment 1 (#1167), `endpoint` and `api_key` are the canonical generic-provider keys (§2.3C) shared by chat and sync layers when `provider = openclaw`. `gateway_tls_fingerprint` and `gateway_tls_cert_pem` are gateway-pairing-specific keys written separately, not through `ai_configure_and_save`.
 
@@ -2700,10 +2700,10 @@ Failure modes within onboarding's OC paths use the same error categories as §22
 | Onboarding screen | Failure modes (with §22C.11A.6 reference) |
 |---|---|
 
-| §6.5.3 step 1 - URL probe | "Unreachable" vs. "reachable but not a gateway" - sub-task #17 distinction. §22C.11A.6 "Can't reach gateway" + new "Not a gateway" error class. |
-| §6.5.3 step 2 - fingerprint mismatch | §22C.4.3 hard-block. No Continue path; customer aborts. |
-| §6.5.3 step 2 - pairing failure | §22C.11A.6 "Pairing failed" with three sub-cases distinguished by error message (capture §2): expired, invalid code, no active code. UX per §6.5.3 error-mapping table. |
-| §6.5.3 step 4 - initial sync failure | New v1 behavior: retry-all-or-fail-pairing per sub-task #21. §22C.11A.6 covers the underlying transport errors; the v1 decision to not partially commit lives in the onboarding spec. |
+| §6.6.3 step 1 - URL probe | "Unreachable" vs. "reachable but not a gateway" - sub-task #17 distinction. §22C.11A.6 "Can't reach gateway" + new "Not a gateway" error class. |
+| §6.6.3 step 2 - fingerprint mismatch | §22C.4.3 hard-block. No Continue path; customer aborts. |
+| §6.6.3 step 2 - pairing failure | §22C.11A.6 "Pairing failed" with three sub-cases distinguished by error message (capture §2): expired, invalid code, no active code. UX per §6.6.3 error-mapping table. |
+| §6.6.3 step 3 - initial sync failure | New v1 behavior: retry-all-or-fail-pairing per sub-task #21. §22C.11A.6 covers the underlying transport errors; the v1 decision to not partially commit lives in the onboarding spec. |
 
 ### §22C.22.7 Cross-references that need the bridge→gateway endpoint update
 

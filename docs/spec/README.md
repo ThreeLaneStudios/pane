@@ -17,7 +17,7 @@ This directory contains the Pane architecture specification, split into domain-s
 | [ai-integration.md](ai-integration.md) | §4, §4A, §26, Appendix A | Chat, tools, streaming, tool calling, prompt caching, system prompt |
 | [memory-pipeline.md](memory-pipeline.md) | §5 | Memory extraction, synthesis, decay, search scoring |
 | [sync.md](sync.md) | §9, §22B | cr-sqlite, CRDTs, Supabase, Pane Bridge, encryption |
-| [onboarding.md](onboarding.md) | §6 | Wizard flow, agent setup, first-run experience |
+| [onboarding.md](onboarding.md) | §6 | Welcome, Connect, Pane Help hand-off |
 | [agents.md](agents.md) | §24 | First-class agent entities, lifecycle, teams, migration |
 | [smart-routing.md](smart-routing.md) | §27 | Classifier, model resolution, dual-provider |
 | [testing.md](testing.md) | §25 | CI pipeline, pre-build checks, test layers, invariants |

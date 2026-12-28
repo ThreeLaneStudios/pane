@@ -100,7 +100,7 @@ The connection is `pane-gateway`, a small Rust service in this repo (`src-gatewa
 
 ## Install
 
-macOS: download the DMG from [Releases](https://github.com/ThreeLaneStudios/pane/releases/latest), open it, drag Pane to Applications. The build is signed and notarized. On first launch Pane asks for a provider and a key; after that it opens to Home.
+macOS: download the DMG from [Releases](https://github.com/ThreeLaneStudios/pane/releases/latest), open it, drag Pane to Applications. The build is signed and notarized. On first launch Pane asks for a provider, its key or address, and a model (OpenClaw: the gateway address and a pairing code), then opens Pane Help.
 
 Linux: install the .deb, .rpm, or AppImage from the same Releases page. Keys go to the Secret Service keyring. Linux launched alongside macOS but sees less daily use; what is still being finished is tracked in [#249](https://github.com/ThreeLaneStudios/pane/issues/249). Windows is not supported yet ([#250](https://github.com/ThreeLaneStudios/pane/issues/250)).
 

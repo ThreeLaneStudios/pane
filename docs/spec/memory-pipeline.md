@@ -650,8 +650,8 @@ The "Open in Editor" button on any of these notes exists as a **read-only view a
 |-----------|------------------------|
 | `memory` | Memory Settings (§5.12) — inline edit/delete on facts; consolidator and router render the file from `ai_memory` |
 | `daily` | Memory pipeline only — extraction (§5.4) appends, end-of-day agent (§5.5.2) dedups and headers |
-| `soul` / `rules` / `user` / `tools` | Onboarding wizard creates these at first run (§6.2). Post-onboarding UI editing is deferred per ADR-0011 |
-| `identity` | Onboarding agent creation writes initial content (§6.2). Settings rename updates on agent rename. Integrity check writes stub if missing. See ADR-0039. |
+| `soul` / `rules` / `user` / `tools` | Creating a local agent writes SOUL.md (first-run setup creates Guide, `onboarding.md` §6.8). No setup or agent-creation step creates Rules, User, or Tools; OpenClaw files arrive by sync. Post-onboarding UI editing is deferred per ADR-0011 |
+| `identity` | Agent creation, including first-run Guide, writes initial content (`onboarding.md` §6.8). Settings rename updates on agent rename. Integrity check writes stub if missing. See ADR-0039. |
 
 **View surface for system notes:** The Agents settings page is the canonical surface for inspecting all system notes alongside per-file token cost (see #682). Until that page ships, "Open in Editor" remains the sole inspection path; the read-only rule applies regardless.
 
