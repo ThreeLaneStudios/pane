@@ -550,11 +550,69 @@ describe('OpenClaw pairing trust boundary', () => {
 
   it('a failed import shows its error and starts nothing. Retry imports again with no new code', async () => {
     let fail = true;
-    const c = await pair({ sync_initial_import: () => { if (fail) throw 'Sync broke'; return { agent_names: [], agents_missing_model: [] }; } });
+    const c = await pair({ sync_initial_import: () => { if (fail) throw 'Sync broke'; return { agent_names: ['Main'], agents_missing_model: [] }; } });
     expect(c.textContent).toContain('Sync broke');
     expect(calls('help_tour_start')).toHaveLength(0);
     fail = false;
     await press(c, 'Retry');
+    expect(calls('gateway_exchange_pairing_code')).toHaveLength(1);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it('#1327: saves setup as unfinished before the import, so a quit shows setup again', async () => {
+    await pair({ help_tour_start: () => new Promise(() => {}) });
+    const order = invokeMock.mock.calls.map(([cmd, args]) => (cmd === 'set_ai_setting' ? `${cmd}:${args.key}=${args.value}` : cmd));
+    expect(order).toContain('set_ai_setting:onboarding_completed=false');
+    expect(order.indexOf('set_ai_setting:onboarding_completed=false')).toBeLessThan(order.indexOf('sync_initial_import'));
+  });
+
+  it('#1327: if that cannot be saved, the error is shown and nothing is imported', async () => {
+    const c = await pair({ set_ai_setting: () => { throw 'Disk is full'; } });
+    expect(c.textContent).toContain('Disk is full');
+    expect(button(c, 'Retry')).toBeTruthy();
+    expect(calls('sync_initial_import')).toHaveLength(0);
+    expect(calls('help_tour_start')).toHaveLength(0);
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  /** Fake time that still lets `settle` run. */
+  const fakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+  async function wait(ms: number) {
+    await vi.advanceTimersByTimeAsync(ms);
+    await settle();
+  }
+
+  it('#1327: a re-pair question answered a minute later still starts the tour', async () => {
+    fakeClock();
+    const c = await pair({ oc_agent_row_exists: () => true, check_oc_agent_collisions: () => ({ collisions: [], new_agents: [] }), reimport_oc_agents: () => ['Main'] });
+    await wait(60_000);
+    expect(c.textContent).not.toContain('timeout');
+    await press(c, 'Continue');
+    expect(calls('reimport_oc_agents')).toHaveLength(1);
+    expect(calls('help_tour_start')).toHaveLength(1);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it('#1327: an import that takes a minute still starts the tour', async () => {
+    fakeClock();
+    const c = await pair({ sync_initial_import: () => new Promise((r) => setTimeout(() => r({ agent_names: ['Main'], agents_missing_model: [] }), 60_000)) });
+    await wait(30_000);
+    expect(c.textContent).toContain('Importing your agent files from the gateway...');
+    await wait(30_000);
+    expect(calls('help_tour_start')).toHaveLength(1);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it('#1327: a gateway that sends no agents says so and starts nothing. Retry imports again with no new code', async () => {
+    let names: string[] = [];
+    const c = await pair({ sync_initial_import: () => ({ agent_names: names, agents_missing_model: [] }) });
+    expect(c.querySelector('[role="alert"]')?.textContent).toBe('The gateway sent no agents. Check that OpenClaw has an agent, then press Retry.');
+    expect(button(c, 'Back')).toBeTruthy();
+    expect(c.textContent).not.toContain('Your agents are in Pane');
+    expect(calls('help_tour_start')).toHaveLength(0);
+    names = ['Main'];
+    await press(c, 'Retry');
+    expect(calls('sync_initial_import')).toHaveLength(2);
     expect(calls('gateway_exchange_pairing_code')).toHaveLength(1);
     expect(onComplete).toHaveBeenCalledTimes(1);
   });

@@ -1241,6 +1241,31 @@ mod tests {
         f.assert_nothing_created();
     }
 
+    /// #1327: agents exist and the default is not OpenClaw, so this is an
+    /// existing install even when OpenClaw was just paired: no tour, no error.
+    #[test]
+    #[serial(pane_test_root)]
+    fn help_tour_openclaw_start_with_its_own_default_gets_no_tour() {
+        let f = Fixture::new();
+        f.seed_agent("mine", "openrouter", None);
+        // `seed_agent` always makes the default, so the imported row is inserted here.
+        f.sql(
+            "INSERT INTO ai_agents (id, name, slug, role, is_default, is_active, workspace_path,
+                source, runtime_ref, runtime_type, created_at, updated_at)
+             VALUES ('oc-main', 'oc-main', 'oc-main', 'main', 0, 1, 'oc-main', 'import', 'main',
+                'openclaw', datetime('now'), datetime('now'))",
+        );
+
+        let started = help_tour_start("openclaw".into(), String::new(), f.db())
+            .expect("an existing install is not an error");
+
+        assert!(started.is_none());
+        assert_eq!(f.setting(TOUR_KEY), None);
+        assert_eq!(f.count("SELECT COUNT(*) FROM ai_agents"), 2);
+        assert_eq!(f.text("SELECT id FROM ai_agents WHERE is_default = 1").as_deref(), Some("mine"));
+        f.assert_nothing_created();
+    }
+
     fn check_integrity(f: &Fixture) {
         crate::ai::ingest::verify_agents_integrity_with_path(
             &f.db().0.lock().unwrap(),
