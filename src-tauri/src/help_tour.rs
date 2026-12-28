@@ -10,7 +10,7 @@ use crate::ai::openrouter::split_system_cache_tail;
 use crate::ai::provider::ChatMessage;
 use crate::database::{self, DbState};
 use crate::filesystem_policy::{ExistingKind, PaneFs, PaneRoot};
-use crate::help::{self, HelpDoc, Lesson};
+use crate::help::{self, Desk, HelpDoc, Lesson};
 
 /// The `ai_settings` key that holds the tour.
 pub(crate) const TOUR_KEY: &str = "help_tour";
@@ -40,6 +40,8 @@ pub struct HelpTourState {
     pub session_name: String,
     pub list_title: String,
     pub lesson_count: usize,
+    /// The project a `project_board` lesson shows, or `None` when there is none.
+    pub desk_project_id: Option<String>,
     pub lessons: Vec<HelpTourLesson>,
 }
 
@@ -49,6 +51,7 @@ pub struct HelpTourLesson {
     pub number: usize,
     pub title: String,
     pub subtitle: String,
+    pub desk: Desk,
     pub done: bool,
     pub current: bool,
 }
@@ -166,6 +169,19 @@ fn current_lesson<'a>(doc: &'a HelpDoc, tour: &Tour, openclaw: bool) -> Result<&
         .ok_or_else(|| "The lesson file has no lesson for this agent".to_string())
 }
 
+/// The newest project, not a folder or a system project, however it was made.
+/// Times are compared as times: their spelling differs between writers.
+fn newest_project(conn: &Connection) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT id FROM projects WHERE parent_id IS NULL AND COALESCE(is_system, 0) = 0 \
+         ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to read the newest project: {e}"))
+}
+
 fn view(conn: &Connection, tour: Tour) -> Result<HelpTourState, String> {
     let doc = help::bundled()?;
     let openclaw = is_openclaw(conn, &tour.agent_id)?;
@@ -178,6 +194,7 @@ fn view(conn: &Connection, tour: Tour) -> Result<HelpTourState, String> {
             number: lesson.number,
             title: lesson.title.clone(),
             subtitle: lesson.subtitle.clone(),
+            desk: lesson.desk,
             done: done || lesson.number < lesson_number,
             current: !done && lesson.number == lesson_number,
         })
@@ -189,6 +206,7 @@ fn view(conn: &Connection, tour: Tour) -> Result<HelpTourState, String> {
         lesson_id,
         lesson_number,
         lesson_count: doc.lessons.len(),
+        desk_project_id: newest_project(conn)?,
         agent_name: doc.agent_name,
         agent_description: doc.agent_description,
         session_name: doc.session_name,

@@ -9,6 +9,7 @@
 - **Title:** About Pane
 - **Subtitle:** What it is and how it works
 - **Applies to OpenClaw:** yes
+- **Desk:** lessons
 
 **Guide says**
 
@@ -19,6 +20,8 @@ Pane is the open-source app for running AI agents you own. It runs on your machi
 - Your work lives in projects, as notes, sheets, and tasks stored on your computer.
 - You create agents and pick the model each one runs on.
 - Agents can do most things in the app for you, so try asking before you click.
+
+The chat is on the left. The Desk is on the right, where your projects, notes, sheets, and jobs open.
 
 Have a question I can’t answer? Ask in the [House of Pane Discord](https://discord.com/invite/PhRd2yGwR8).
 
@@ -36,6 +39,7 @@ If you wander off, come back to Home and ask me to open the lessons again.
 - **Title:** Projects, notes, and sheets
 - **Subtitle:** Where your work lives
 - **Applies to OpenClaw:** yes
+- **Desk:** all_projects
 
 **Guide says**
 
@@ -57,6 +61,7 @@ To start a project, open All Projects in the left menu, or ask me to create one.
 - **Title:** How tasks work
 - **Subtitle:** Statuses, due dates, and the board
 - **Applies to OpenClaw:** yes
+- **Desk:** project_board
 
 **Guide says**
 
@@ -80,6 +85,7 @@ To set these yourself, open the note. Status, priority, and due date are the pil
 - **Title:** Note templates
 - **Subtitle:** Reuse a note you write often
 - **Applies to OpenClaw:** yes
+- **Desk:** project_board
 
 **Guide says**
 
@@ -101,6 +107,7 @@ Build the note once, then start each day from it.
 - **Title:** Create a new agent
 - **Subtitle:** From a template or from scratch
 - **Applies to OpenClaw:** no
+- **Desk:** lessons
 
 **Guide says**
 
@@ -127,6 +134,7 @@ An agent stays on the provider it was created on. To use another provider, conne
 - **Title:** New sessions
 - **Subtitle:** Pick a captain and crew
 - **Applies to OpenClaw:** yes
+- **Desk:** unchanged
 
 **Guide says**
 
@@ -143,9 +151,9 @@ The project and the captain are fixed once the session starts. You can change th
 
 Switch sessions with the picker at the top of the chat. From there you can also rename or hide one.
 
-**Try it:** start a session with your new agent as captain.
+**Try it:** start a session with your new agent as captain. When you're done, pick Pane Help at the top of the chat.
 
-**Menu labels named:** Name, Project, Captain, Crew, Home, +.
+**Menu labels named:** Name, Project, Captain, Crew, Home, +, Pane Help.
 
 ## Lesson 7
 
@@ -153,6 +161,7 @@ Switch sessions with the picker at the top of the chat. From there you can also 
 - **Title:** What the AI can do for you
 - **Subtitle:** The tools your agents have
 - **Applies to OpenClaw:** yes
+- **Desk:** unchanged
 
 **Guide says**
 
@@ -180,6 +189,7 @@ To keep something for later, press Save to Memory on any message. Lesson 9 cover
 - **Title:** Smart Features
 - **Subtitle:** Background helpers you switch on
 - **Applies to OpenClaw:** yes
+- **Desk:** lessons
 
 **Guide says**
 
@@ -206,6 +216,7 @@ One more switch lives in Settings, AI. Web search needs your own Brave Search ke
 - **Title:** Memory
 - **Subtitle:** What your agents remember
 - **Applies to OpenClaw:** yes
+- **Desk:** unchanged
 
 **Guide says**
 
@@ -229,6 +240,7 @@ To save something yourself, press Save to Memory on any message and choose a cat
 - **Title:** Jobs
 - **Subtitle:** Work that runs without you
 - **Applies to OpenClaw:** yes
+- **Desk:** jobs
 
 **Guide says**
 
@@ -252,6 +264,7 @@ Each scheduled job writes into its own session, and the bell in the left menu te
 - **Title:** Connections and saved secrets
 - **Subtitle:** Reach outside services with MCP
 - **Applies to OpenClaw:** yes
+- **Desk:** lessons
 
 **Guide says**
 
@@ -281,6 +294,7 @@ Only you can add or change a connection. I can explain, but I can’t do it for 
 - **Title:** Best practices
 - **Subtitle:** Habits that make Pane work better
 - **Applies to OpenClaw:** yes
+- **Desk:** lessons
 
 **Guide says**
 

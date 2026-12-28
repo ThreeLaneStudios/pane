@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use serde::Serialize;
+
 pub const LESSONS_MD: &str = include_str!("lessons.md");
 pub const GUIDE_SOUL: &str = include_str!("guide-soul.md");
 
@@ -22,10 +24,39 @@ pub struct Lesson {
     pub title: String,
     pub subtitle: String,
     pub applies_to_openclaw: bool,
+    /// The screen opened beside the chat for this lesson. Never part of its message.
+    pub desk: Desk,
     pub guide_says: String,
     pub try_it: String,
     pub menu_labels: Vec<String>,
     pub templates: Vec<String>,
+}
+
+/// What a lesson's `Desk` line can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Desk {
+    /// The lesson list.
+    Lessons,
+    AllProjects,
+    /// The newest project's board, else All Projects.
+    ProjectBoard,
+    Jobs,
+    /// Left as it is.
+    Unchanged,
+}
+
+impl Desk {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "lessons" => Some(Self::Lessons),
+            "all_projects" => Some(Self::AllProjects),
+            "project_board" => Some(Self::ProjectBoard),
+            "jobs" => Some(Self::Jobs),
+            "unchanged" => Some(Self::Unchanged),
+            _ => None,
+        }
+    }
 }
 
 /// The field that ends "Guide says", and the label of the line it names.
@@ -166,7 +197,8 @@ fn parse_header(lines: &[&str]) -> Result<HelpDoc, String> {
 fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
     const GUIDE_SAYS: &str = "Guide says";
     const TEMPLATES: &str = "Templates named";
-    const KNOWN: [&str; 8] = [
+    const KNOWN: [&str; 9] = [
+        "Desk",
         "Id",
         "Title",
         "Subtitle",
@@ -221,6 +253,12 @@ fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
             ))
         }
     };
+    let value = fields.take("Desk")?;
+    let desk = Desk::parse(&value).ok_or_else(|| {
+        format!(
+            "lesson {number}: field \"Desk\" must be lessons, all_projects, project_board, jobs, or unchanged, not \"{value}\""
+        )
+    })?;
     let templates = if fields.values.contains_key(TEMPLATES) {
         fields.take_list(TEMPLATES)?
     } else {
@@ -232,6 +270,7 @@ fn parse_lesson(number: usize, lines: &[&str]) -> Result<Lesson, String> {
         title: fields.take("Title")?,
         subtitle: fields.take("Subtitle")?,
         applies_to_openclaw,
+        desk,
         guide_says: fields.take(GUIDE_SAYS)?,
         try_it: fields.take(TRY_IT)?,
         menu_labels: fields.take_list("Menu labels named")?,
@@ -288,6 +327,7 @@ mod tests {
                 title: "A title".into(),
                 subtitle: "A subtitle".into(),
                 applies_to_openclaw: true,
+                desk: Desk::Lessons,
                 guide_says:
                     "First line.\n\n- **Bold:** a bullet with “quotes” and it’s apostrophe.".into(),
                 try_it: "ask “Hello”".into(),

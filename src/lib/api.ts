@@ -2929,14 +2929,20 @@ export interface HelpTourState {
   list_title: string;
   /** Every lesson of the file, also those that do not apply to this agent. */
   lesson_count: number;
+  /** The newest project, for a `project_board` lesson. Null when there is none. */
+  desk_project_id: string | null;
   lessons: HelpTourLesson[];
 }
+
+/** The screen a lesson's `Desk` line names (`help/mod.rs`). */
+export type HelpLessonDesk = 'lessons' | 'all_projects' | 'project_board' | 'jobs' | 'unchanged';
 
 export interface HelpTourLesson {
   id: string;
   number: number;
   title: string;
   subtitle: string;
+  desk: HelpLessonDesk;
   done: boolean;
   current: boolean;
 }

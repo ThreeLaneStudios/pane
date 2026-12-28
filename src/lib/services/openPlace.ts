@@ -3,7 +3,7 @@
  *
  * Every session belongs to a place: Home, or one project. A project's session only ever sits beside its
  * own project's things, and Home can sit beside anything. This file is the only one that moves the chat
- * to a place, in two ways:
+ * to a place, in two ways (the Pane Help tour's own session stays put on a project's name, #1330):
  *
  * - `openPlace(place)`: a place's name was clicked. The Desk shows the place, and the chat opens the last
  *   session used there.
@@ -26,6 +26,8 @@ import { openSessionInChat } from '$lib/services/openInChat';
 import { isJobSessionOrigin, projectGone } from '$lib/services/openSession';
 import { deskProjectForStamp } from '$lib/utils/deskStamp';
 import { isOfferedProject } from '$lib/utils/sessionGroupOptions';
+import { helpTour, refreshHelpTour } from '$lib/stores/helpTour';
+import { openLessonDesk } from '$lib/services/showLesson';
 
 /** A line for the chat's banner: a place whose session could not be opened. Cleared by the next move. */
 export const placeError = writable<string | null>(null);
@@ -75,14 +77,31 @@ async function moveChat(place: string, byName: boolean): Promise<void> {
 }
 
 /** The Desk on a place: its board, or nothing for Home. */
-function showOnDesk(place: string, ...options: [] | [NavigateOptions]) {
+export function showOnDesk(place: string, ...options: [] | [NavigateOptions]) {
   return place === HOME_PROJECT_ID
     ? navigateTo({ view: 'home' }, ...options)
     : navigateTo({ view: 'kanban', projectId: place }, ...options);
 }
 
-/** A place's name: the Desk moves at once, then the chat. Already there, only the Desk moves. */
+/** The Pane Help tour is on and the open session is the tour's own. */
+function inTourSession(): boolean {
+  const tour = get(helpTour).tour;
+  return tour?.status === 'active' && !!tour.session_id && tour.session_id === get(activeChatThreadId);
+}
+
+/**
+ * A place's name: the Desk moves at once, then the chat. Already there, only the Desk moves. In the tour's
+ * own session a project's name moves only the Desk too, so the lessons stay on screen (#1330).
+ */
 export async function openPlace(place: string): Promise<void> {
+  if (place !== HOME_PROJECT_ID && inTourSession()) {
+    // This click is newer than a move still under way.
+    move = null;
+    placeError.set(null);
+    // Settings has no chat, so coming from there its messages are loaded.
+    await showOnDesk(place, get(canvasState).view === 'settings' ? {} : { skipMessageLoad: true, clearMessages: false });
+    return;
+  }
   const settled = liveMove() === null;
   const visiting = settled && isJobSessionOrigin(get(activeSessionOrigin));
   const stays = place === currentPlace() && !visiting;
@@ -111,10 +130,18 @@ export async function moveToSession(session: Session): Promise<void> {
 export async function openLaunchPlace(): Promise<void> {
   await navigateTo({ view: 'home' });
   const place = sessionPlace();
-  if (place === HOME_PROJECT_ID) return;
+  if (place === HOME_PROJECT_ID) return openLaunchLesson();
   // The board and the bands name the project from this list, which may not be loaded yet.
   if (!get(projects).some((p) => p.id === place)) projects.set(await api.listProjects());
   if (get(canvasState).view === 'home' && currentPlace() === place && !moveUnderWay()) await openPlace(place);
+}
+
+/** A launch into the tour's own session opens the current lesson's screen (#1330). */
+async function openLaunchLesson(): Promise<void> {
+  await refreshHelpTour();
+  const tour = get(helpTour).tour;
+  // Not once the user has put something on the Desk.
+  if (tour && get(canvasState).view === 'home' && inTourSession()) await openLessonDesk(tour, { listIfUnchanged: true });
 }
 
 // ── The rule ─────────────────────────────────────────────────────────────────

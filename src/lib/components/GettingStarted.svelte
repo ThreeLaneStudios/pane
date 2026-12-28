@@ -5,13 +5,15 @@
    * The Desk page that lists the Pane Help lessons and how far the tour is. The title and every
    * word of a lesson come from the state (`stores/helpTour.ts`); the title and "Lesson N of M"
    * are in the Desk's header band, which the page hands them through `deskActions`. A done row and
-   * the current one are buttons that scroll the chat to the lesson (#1330). One `DeskPage` column, so its sizes are the `--page-*` tokens, and no ground of
+   * the current one are buttons that scroll the chat to the lesson; the current one also opens the
+   * lesson's screen (#1330). One `DeskPage` column, so its sizes are the `--page-*` tokens, and no ground of
    * its own.
    */
   import { onDestroy, onMount } from 'svelte';
+  import type { HelpTourLesson } from '$lib/api';
   import { helpTour, refreshHelpTour } from '$lib/stores/helpTour';
   import { registerDeskActions, unregisterDeskActions } from '$lib/stores/deskActions';
-  import { showLesson } from '$lib/services/showLesson';
+  import { openLessonDesk, showLesson } from '$lib/services/showLesson';
   import DeskPage from './DeskPage.svelte';
 
   let tour = $derived($helpTour.tour);
@@ -27,11 +29,14 @@
   });
 
   let openError = $state<string | null>(null);
-  async function show(lessonId: string) {
+  async function show(lesson: HelpTourLesson) {
     if (!tour) return;
+    const read = tour;
     openError = null;
     try {
-      await showLesson(tour, lessonId);
+      await showLesson(read, lesson.id);
+      // "You are here" also brings the lesson's screen back. A finished row leaves the list.
+      if (lesson.current) await openLessonDesk(read);
     } catch (e) {
       console.error('[HELP-TOUR] Could not show the lesson:', e);
       openError = e instanceof Error ? e.message : String(e);
@@ -88,7 +93,7 @@
                 type="button"
                 class="gs__open"
                 aria-label="Show lesson {lesson.number}, {lesson.title}, {lesson.done ? 'Done' : 'You are here'}"
-                onclick={() => show(lesson.id)}
+                onclick={() => show(lesson)}
               ></button>
             {/if}
             <span class="gs__mark" data-testid="help-lesson-mark" aria-hidden="true">

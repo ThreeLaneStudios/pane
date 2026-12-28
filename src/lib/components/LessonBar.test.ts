@@ -409,7 +409,8 @@ describe('#1330 the Desk follows the lesson', () => {
     h.navError = 'no page';
     await fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
     await waitFor(() => expect(bar()!.querySelector('[role="alert"]')!.textContent).toBe('no page'));
-    expect(screen.queryByRole('button', { name: 'Finish' })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Finish' })).toBeNull());
+    expect(bar()!.querySelector('[role="alert"]')!.textContent).toBe('no page');
     await open(OTHER);
     expect(bar()).toBeNull();
   });
