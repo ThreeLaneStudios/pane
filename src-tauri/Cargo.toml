@@ -153,3 +153,11 @@ tokio-rustls = "0.26"
 # tauri::State<DbState> and invoke #[tauri::command] fns (e.g. upsert_agent)
 # through the actual handler signature, not just their inner `_impl` helpers.
 tauri = { version = "=2.11.6", features = ["test"] }
+
+# #1120: Pane's own copy of dbus-secret-service 4.1.0 (Linux only, pulled in
+# by `keyring`), kept under vendor/ so its `connect()` can be patched.
+# cargo-audit does NOT report advisories for this crate: a path copy has no
+# `source` in Cargo.lock, and cargo-audit skips those. Its own dependencies
+# (`dbus`, `zeroize`) still come from crates.io and are still audited.
+[patch.crates-io]
+dbus-secret-service = { path = "vendor/dbus-secret-service" }
