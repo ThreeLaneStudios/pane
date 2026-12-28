@@ -34,7 +34,7 @@ Smart model routing addresses cost optimization for AI-powered chat. A single-mo
 > **RETIRED — per-project routing columns (ADR-0061, 2026-08-16):** The four `projects` columns `default_model`, `smart_routing_enabled`, `router_model`, `simple_tier_model` are retired. They remain physically in the schema (SQLite column drops require a table rebuild) but have zero production read or write sites after the ADR-0061 code fix, and the ADR-0061 one-time migration sets all four to NULL. Test fixtures declaring them are historical schema. No reader or writer may be reintroduced without a superseding ADR.
 
 **AI settings (key-value) — live:**
-- `simple_tier_model` → model ID. The single smart-routing configuration key: it is both the classifier model and the simple-tier response model (§27.6.1a). Written by the Settings → AI Smart Routing picker and the onboarding Smart Features step (ADR-0037 §3a); cleared by the Settings toggle-off path.
+- `simple_tier_model` → model ID. The single smart-routing configuration key: it is both the classifier model and the simple-tier response model (§27.6.1a). Written by the Settings → AI Smart Routing picker (first-run setup does not set it, `onboarding.md` §6.4); cleared by the Settings toggle-off path.
 - Smart routing has **no stored enable key**. Enablement is derived: enabled iff global `simple_tier_model` is non-empty AND an internal provider is configured (ADR-0061 Decision 4). The display, the gate, and the data cannot disagree.
 
 > **RETIRED `ai_settings` keys (ADR-0061):** `smart_routing_enabled` (never read by production code), `router_model`, `tier_1_model`, `tier_2_model`, `tier_3_model` (zero production references post-fix; `tier_1_model` was an orphaned-read legacy fallback). Deleted by the ADR-0061 migration; never reintroduce.
@@ -161,7 +161,7 @@ The "Chat completion (streaming)" row from §27.6.1 names `ai_settings.model` as
 
 The provider-switch sequence that surfaced this gap (issue #1448):
 
-1. Customer's primary provider is OC. `ai_settings.model` holds the OC-resolved value from onboarding (or a prior switch-back). Picker is read-only ("Set in OpenClaw" per §6.5 onboarding model-step shape).
+1. Customer's primary provider is OC. `ai_settings.model` holds the OC-resolved value from pairing (or a prior switch-back). Picker is read-only ("Set in OpenClaw": OpenClaw chooses the model, `onboarding.md` §6.6.6).
 2. Customer switches primary to OpenRouter. `ai_settings.model` is overwritten with the OR model the customer picks. Picker becomes editable and shows the OR model.
 3. Customer switches primary back to OC. The save codepath (e.g., `ai_configure_and_save`) calls into the OC agent-resolution path (e.g., `fetch_oc_agent_model`), resolves the OC default agent's model, writes the resolved value to `ai_settings.model`, and updates runtime `state.model`. The backend is now correct.
 4. WITHOUT this invariant: the Settings picker continues to display the OR value from step 2 (or an empty/stale value), because the frontend picker state was not re-read from the now-updated backend state. The customer sees a wrong model in Settings while chat dispatches via the gateway-resolved correct one.
@@ -222,13 +222,13 @@ The internal provider is resolved from `ai_settings` via `get_internal_provider(
 Resolution outcomes (first match wins):
 
 1. `internal_provider` + required keys for that provider → dispatch direct.
-2. `internal_provider` set but required keys missing → all background AI features disabled (treated as "no internal provider configured"). The Settings → AI → Smart Features section surfaces the missing-key state inline; onboarding §6.4 prevents this state at first run.
+2. `internal_provider` set but required keys missing → all background AI features disabled (treated as "no internal provider configured"). The Settings → AI → Smart Features section surfaces the missing-key state inline; first-run setup does not produce this state, since it sets no Smart Features (`onboarding.md` §6.4).
 3. `internal_provider` null → all background AI features disabled. No fallback to primary. The customer has not opted into Smart Features.
 4. `internal_provider` unset (Tier 1/2 back-compat fallback) and the default agent's `runtime_type` is a key-bearing provider (`openrouter` / `anthropic` / `venice`) with a resolvable key → that provider's key is reused for the internal path (Step 2 fallback, `ai::provider`). Venice-primary customers resolve through this arm exactly like OpenRouter/Anthropic-primary customers do — R2 (#2795) closed a gap where this arm previously hard-errored (`Err("Unsupported provider for internal calls: venice")`) for Venice-primary installs with no `internal_provider` row, the only one of the four key-bearing/local runtimes that fell through to the generic error instead of resolving.
 
 **Diagnostic logging security:** `get_ai_setting()` and `set_ai_setting()` emit `[SETTINGS-LOAD]` / `[SETTINGS-SAVE]` lines to stderr for `internal_provider` and `internal_api_key` keys. The `internal_api_key` value is always masked to `***` in log output; the actual value is returned/stored unmodified. (v0.65.53, PR #1243)
 
-Ollama-specific note: Ollama is a local endpoint with no auth header. The `internal_endpoint` key holds the full URL including the port (`http://localhost:11434` is the default). If the customer runs Ollama on a non-default endpoint, they configure it during onboarding §6.4 or via Settings → AI → Smart Features. `internal_api_key` is unused for Ollama.
+Ollama-specific note: Ollama is a local endpoint with no auth header. The `internal_endpoint` key holds the full URL including the port (`http://localhost:11434` is the default). If the customer runs Ollama on a non-default endpoint, they configure it via Settings → AI → Smart Features (`onboarding.md` §6.4). `internal_api_key` is unused for Ollama.
 
 #### 27.6.3 Gate behavior on null
 
@@ -240,15 +240,15 @@ The disabled state is **silent**:
 - **Settings → AI → Smart Features section surfaces the configuration state.** Pickers show their configured value or an empty/disabled state; this is the customer's path to enable a feature post-onboarding.
 - **Memories tab rerank cross-reference label** reads "(none configured)" when `memory_search_llm_rerank_model` is null, per ADR-0037 §4.
 
-The silent-disable model is load-bearing for cost: a customer who declines Smart Features at onboarding and never sets it up later should pay $0 for background AI tasks. Any error/banner/retry on every chat turn would push the customer to "fix" a non-bug, and would create surface area for the kind of regressions Phase 1 is closing.
+The silent-disable model is load-bearing for cost: a customer who never sets up Smart Features (first-run setup does not ask, `onboarding.md` §6.4) should pay $0 for background AI tasks. Any error/banner/retry on every chat turn would push the customer to "fix" a non-bug, and would create surface area for the kind of regressions Phase 1 is closing.
 
 #### 27.6.4 Cross-references
 
 - **ADR-0038 (amended 2026-05-19)** — extraction model routing; §5.4C is the per-feature resolution detail
-- **ADR-0037 (amended 2026-05-19) §3a** — onboarding pickers as a documented exception
+- **ADR-0037 (amended 2026-05-19) §3a** — onboarding pickers as a documented exception (historical: setup has no pickers, `onboarding.md` §6.4)
 - **memory-pipeline.md §5.4C** — extraction model resolution (per-feature lookup, no fallback)
 - **memory-pipeline.md §5.15.6** — rerank configuration; cross-reference label semantics
-- **onboarding.md §6.4** — Smart Features onboarding step (PR #1202)
+- **onboarding.md §6.4** — Smart Features are set only in Settings and are off on a new install
 - **`docs/archive/smart-model-routing-spec.md` §29** — historical origin; do not cite as live spec
 
 > **📌 Why §27.6 was a stub:** Pre-2026-05-19, dual-provider routing was scoped as a Tier-3-OpenClaw-only concern, and the live spec deferred to the archived design doc. The Phase 1 product decision (2026-05-19) pulled three things into Pane's load-bearing path: extraction must route direct (not via gateway); three internal providers must be accepted (not just OR); per-feature lookup with no cross-feature fallback. With these locked, §27.6 became the source-of-truth for runtime behavior — too important to live in an archive. Reed audit 2026-05-19 (Addendum 2) was the empirical trigger; the architectural surface was already drifting.

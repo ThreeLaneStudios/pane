@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: removed the unused `fetch_gateway_models` command and updated internal docs that still described the old first-run setup. (#1328)
 - Setting up with OpenClaw no longer times out while you answer the re-pair question or while a slow gateway is still importing, and quitting after the import no longer skips the Pane Help tour. (#1327)
 - If your OpenClaw gateway sends no agents during setup, Pane now says so and lets you retry. (#1327)
 - If you already have your own default agent and pair OpenClaw during setup, Pane now opens Home instead of showing an error you could not get past. (#1327)

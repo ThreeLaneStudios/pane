@@ -864,51 +864,6 @@ pub fn ensure_tasks_directory() -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch available models from OpenClaw gateway
-/// Used during onboarding to populate model picker
-/// Bypasses ATS by making the HTTP request from Rust instead of WebView
-#[tauri::command]
-pub async fn fetch_gateway_models(url: String, token: String, db: tauri::State<'_, crate::database::DbState>) -> Result<Vec<String>, String> {
-    eprintln!("[GATEWAY_MODELS] Fetching models from: {}", url);
-    
-    // Use gateway client with cert pinning
-    let client = crate::gateway_client::build_gateway_client(&db)?;
-    
-    let models_url = format!("{}/models", url.trim_end_matches('/'));
-    
-    let response = client
-        .get(&models_url)
-        .header("Authorization", format!("Bearer {}", token.trim()))
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, error_text));
-    }
-    
-    let json: serde_json::Value = response.json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
-    
-    // Extract model IDs from response { "data": [{"id": "..."}, ...] }
-    let models = json.get("data")
-        .and_then(|d| d.as_array())
-        .ok_or_else(|| "Invalid response format: missing 'data' array".to_string())?
-        .iter()
-        .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(|s| s.to_string()))
-        .collect::<Vec<String>>();
-    
-    if models.is_empty() {
-        return Err("No models found in gateway response".to_string());
-    }
-    
-    eprintln!("[GATEWAY_MODELS] Retrieved {} model(s)", models.len());
-    Ok(models)
-}
-
 // Test-only override for `validate_openrouter_key`'s hardcoded auth endpoint
 // (F2 stored-key-fallback integration tests, #2455 venice live-test v2 delta
 // review) — same `#[cfg(test)]` thread_local carve-out shape as

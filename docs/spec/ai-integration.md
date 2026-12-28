@@ -616,7 +616,7 @@ Anthropic returns HTTP 400 `invalid_request_error` when a key is valid but the a
 
 **Implementation:** `is_anthropic_billing_error(status, error_type, message) -> bool` in `src-tauri/src/ai/anthropic.rs`. Four call sites: `chat`, `chat_with_tools`, `stream_anthropic` (inference), `validate_anthropic_key` (validation). Inference paths return: *"Insufficient Anthropic credits. Add credits at console.anthropic.com/settings/plans to continue."* Validation path preserves: *"Key valid but insufficient credits. Add credits at console.anthropic.com"*.
 
-See also: `docs/spec/onboarding.md §6.4.3` for validation-path context.
+See also: `docs/spec/onboarding.md §6.3.2` for validation-path context.
 
 ### 4.3.2 OpenRouter Billing-Error Handling
 > **Status:** NOT BUILT - #993
@@ -4603,11 +4603,10 @@ Two more shortfalls sit next to these. The checkpoint caller of compaction resol
 > **Status:** NOT BUILT - #1627 / #1628
 
 Settings → AI tab renders provider configuration and live connection status at runtime.
-Onboarding (§6) establishes initial setup via wizard screens; Settings is where the user
+Onboarding (§6) establishes initial setup on the Connect screen; Settings is where the user
 reconfigures and re-verifies afterward. This section governs how the AI tab reports connection
-status. It does not restate onboarding's probe definitions, which remain canonical (§6.3.3
-primary-BYOK Ollama, single `/api/tags`; §6.4.4 internal-provider Ollama, two-step
-`ollama_probe_two_step`).
+status. It does not restate onboarding's probe definitions, which remain canonical (§6.3.3,
+the Connect screen's Ollama probe, `ollama_probe_two_step`).
 
 **Model picker.** All primary providers (OR, Anthropic, Ollama, Venice) use the shared
 `SearchableModelSelect` component (§6.3 #38). Ollama models are adapted from
@@ -4616,9 +4615,9 @@ primary-BYOK Ollama, single `/api/tags`; §6.4.4 internal-provider Ollama, two-s
 
 ### 28.1 Internal-Provider Ollama Probe
 
-The AI tab renders the internal-provider (Smart Features) Ollama connection state. Onboarding
-walks the probe as wizard screens (§6.4.4); Settings runs the **same probe** and renders the
-outcomes as **inline status** within the tab.
+The AI tab renders the internal-provider (Smart Features) Ollama connection state. The
+Connect screen runs the probe for the primary provider (§6.3.3); Settings runs the **same probe**
+and renders the outcomes as **inline status** within the tab.
 
 **On load - never assume success.** When the AI tab opens with Ollama configured as the
 internal provider, connection status defaults to **not tested**. Settings MUST NOT render a
@@ -4626,7 +4625,7 @@ success/connected state until a probe has run and returned success in the curren
 *(Current bug #1627: the AI tab sets status = success unconditionally on load, with no probe.)*
 
 **Probe contract.** Settings uses the same backend probe as onboarding -
-`ollama_probe_two_step` (`/api/version` then `/api/tags`; §6.4.4, external-contract-captures §8)
+`ollama_probe_two_step` (`/api/version` then `/api/tags`; §6.3.3, external-contract-captures §8)
 - and branches on the returned `error_class`. Settings MUST NOT issue a raw `fetch` to the
 Ollama endpoint; the two-step backend command is the single source of probe truth so onboarding
 and Settings cannot drift.
@@ -4634,7 +4633,7 @@ and Settings cannot drift.
 **Probe trigger.** On AI-tab open when the internal provider is `ollama`, and on demand via the
 tab's Test action. "Not tested" holds until the first result returns.
 
-**Inline sub-case states** (inline messaging, not wizard screens; copy intent mirrors §6.4.4):
+**Inline sub-case states** (inline messaging, not wizard screens; copy intent mirrors §6.3.3):
 
 | `error_class` | Meaning | Inline copy intent |
 |---|---|---|

@@ -38,4 +38,9 @@ describe('production WebView security boundaries', () => {
     expect(systemFilesSource).not.toContain('fn proxy_http_post');
     expect(commandRegistration).toContain('system_files::gateway_chat_completions');
   });
+
+  it('does not expose the caller-less gateway model listing command', () => {
+    expect(commandRegistration).not.toContain('fetch_gateway_models');
+    expect(systemFilesSource).not.toContain('fn fetch_gateway_models');
+  });
 });

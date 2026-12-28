@@ -113,9 +113,9 @@ The architecturally interesting part is **where each kind of call goes** (smart-
                                           through the gateway)
 ```
 
-**Two providers, by design.** Chat goes through whatever you set as primary. Background calls — classifier, memory rerank, fact extraction — go direct to a separate **internal provider** you configure during onboarding. The internal provider can be **OpenRouter, Anthropic, or Ollama**.
+**Two providers, by design.** Chat goes through whatever you set as primary. Background calls — classifier, memory rerank, fact extraction — go direct to a separate **internal provider** you set in Settings, AI. It is optional. The internal provider can be **OpenRouter, Anthropic, or Ollama**.
 
-Why the split? When your primary is a gateway (Tier 3), that gateway only reliably routes your main agent's model. Trying to push a Haiku classifier call through the same gateway fails because the gateway is shaped for chat, not arbitrary side calls. So background calls bypass the gateway and call their provider direct. (Memory features — extraction, smart routing, rerank — won't work without an internal provider configured. This is enforced at onboarding, no internal provider means no memory.)
+Why the split? When your primary is a gateway (Tier 3), that gateway only reliably routes your main agent's model. Trying to push a Haiku classifier call through the same gateway fails because the gateway is shaped for chat, not arbitrary side calls. So background calls bypass the gateway and call their provider direct. (Extraction, smart routing, and rerank don't run until you configure them; chat works without them.)
 
 ---
 
@@ -183,17 +183,17 @@ This system is independent of Tier 3 gateway sync. They solve different problems
 
 ## Onboarding
 
-First launch sets up your AI. The flow depends on which tier you pick.
+First launch sets up your AI. A fresh install shows **Welcome**, then **Connect**: a provider, its key or address, and a model. Setup lands in the Pane Help session (onboarding.md §6).
 
-**Tier 2 (BYOK):** Pick a provider (Anthropic / OpenRouter / Ollama), paste your API key, done.
+**Tier 2 (BYOK):** Pick a provider on Connect, paste your API key (Ollama takes an address instead), and choose a model.
 
-**Tier 3 (OpenClaw):** A three-trust-boundary pairing flow — network reach, TLS identity, app-level pairing code (onboarding.md §6.5.3, sync.md §22C.5):
+**Tier 3 (OpenClaw):** A three-trust-boundary pairing flow — network reach, TLS identity, app-level pairing code (onboarding.md §6.6.3, sync.md §22C.5):
 
-1. **URL entry.** Paste the gateway URL (e.g., `https://your-machine.ts.net:8443`). Pane probes it.
-2. **Verify & connect.** Pane fetches the gateway's self-signed TLS fingerprint and shows it. You compare against what the gateway printed to its terminal when it started, then accept. Then you paste a **6-digit pairing code** (5-minute expiry) that the gateway also printed at startup. If the code expires, you run `openclaw gateway pairing-code` on the compute machine to get a fresh one.
-3. **Initial sync.** The gateway returns all your existing agents and their files. Pane imports them. A "Your Team" screen shows what landed.
+1. **URL entry.** Pick OpenClaw on Connect and paste the gateway URL (e.g., `https://your-machine.ts.net:8443`). Pane probes it.
+2. **Verify & connect.** Pane fetches the gateway's self-signed TLS fingerprint and shows it. You compare against what the gateway printed to its terminal when it started, then accept. Then you paste an **8-digit pairing code** (5-minute expiry) that the gateway also printed at startup. If the code expires, you run `pane-gateway pairing-code` on the compute machine to get a fresh one.
+3. **Initial sync.** The gateway returns all your existing agents and their files. Pane imports them, then opens Pane Help.
 
-Then a **Smart Features** step picks the internal provider (OpenRouter / Anthropic / Ollama) that backs extraction, classifier, and rerank. This step is required — no internal provider, no memory features.
+Smart Features (extraction, classifier, and rerank) are optional and set in Settings, AI.
 
 **Tier 1 (post-launch):** Sign in, done. No gateway pairing because the gateway is ours.
 

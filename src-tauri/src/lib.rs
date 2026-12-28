@@ -1702,7 +1702,6 @@ pub fn run() {
             system_files::ensure_logs_directory,
             system_files::write_log_file,
             system_files::ensure_tasks_directory,
-            system_files::fetch_gateway_models,
             system_files::validate_openrouter_key,
             system_files::validate_anthropic_key,
 
