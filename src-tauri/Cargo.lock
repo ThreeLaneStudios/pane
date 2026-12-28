@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "pane"
-version = "1.0.111"
+version = "1.0.112"
 dependencies = [
  "argon2",
  "axum",

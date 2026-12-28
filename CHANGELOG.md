@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+## [1.0.112] - 2026-12-28
+
 - In Pane Help, pressing Next now opens that lesson's screen beside the chat, such as All Projects, your newest project's board, or Jobs. Reopening Pane mid tour, or clicking the lesson you are on, opens it too. (#1330)
 - During the Pane Help tour, clicking a project in Pane Help opens it on the Desk and keeps the chat on your lessons. Everywhere else, a project click works as before. (#1330)
 - Pane Help now says that the chat is on the left and the Desk is on the right, and how to get back after starting a new session. (#1330)
