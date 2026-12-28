@@ -11,6 +11,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 - Setting up with OpenClaw no longer times out while you answer the re-pair question or while a slow gateway is still importing, and quitting after the import no longer skips the Pane Help tour. (#1327)
 - If your OpenClaw gateway sends no agents during setup, Pane now says so and lets you retry. (#1327)
 - If you already have your own default agent and pair OpenClaw during setup, Pane now opens Home instead of showing an error you could not get past. (#1327)
+- An OpenClaw import that is interrupted no longer leaves broken agents behind. (#1357)
 
 ## [1.0.113] - 2026-12-28
 

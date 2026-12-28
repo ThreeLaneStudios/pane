@@ -5651,6 +5651,10 @@ pub async fn sync_initial_import(
             conn.execute("COMMIT", [])
                 .map_err(|e| format!("Failed to commit transaction: {}", e))?;
             eprintln!("[SYNC] Transaction committed successfully");
+            // #1357: the rows are saved, so these folders are no longer pending.
+            for (_, _, uuid, _) in &imported_agents {
+                crate::sync_client::clear_import_pending(&pane_fs, PaneRoot::System, uuid);
+            }
 
             // BUG 22 FIX: Log import success summary
             eprintln!("[SYNC] sync_initial_import complete: imported {} agent(s)", imported_agents.len());
@@ -6511,6 +6515,28 @@ pub fn verify_agents_integrity_with_path(
                     |row| row.get(0),
                 )
                 .unwrap_or(false);
+
+            // #1357: a folder tagged by an import is not recovered until its row
+            // exists. With a row, the tag outlived the COMMIT and is removed.
+            let import_pending = entry
+                .path()
+                .join(crate::sync_client::IMPORT_PENDING_MARKER)
+                .exists();
+            if import_pending {
+                if exists {
+                    crate::sync_client::clear_import_pending(
+                        &pane_fs,
+                        PaneRoot::System,
+                        &folder_name,
+                    );
+                } else {
+                    eprintln!(
+                        "[INTEGRITY §24] Skipping '{}': its OpenClaw import did not finish",
+                        folder_name
+                    );
+                    continue;
+                }
+            }
 
             if !exists {
                 if starting_tour_folder.as_deref() == Some(folder_name.as_str()) {
