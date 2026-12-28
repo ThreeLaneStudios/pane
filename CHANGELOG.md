@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- On Linux, Pane now starts each saved key read or write in a way that avoids a known crash in the system key store (`gnome-keyring`), which could leave Pane unable to read your keys until the key store restarted. Your saved keys are not changed. (#1120)
+
 ## [1.0.112] - 2026-12-28
 
 - In Pane Help, pressing Next now opens that lesson's screen beside the chat, such as All Projects, your newest project's board, or Jobs. Reopening Pane mid tour, or clicking the lesson you are on, opens it too. (#1330)
