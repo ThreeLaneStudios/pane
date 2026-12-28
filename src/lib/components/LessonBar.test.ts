@@ -42,6 +42,8 @@ import ChatSidebar from './ChatSidebar.svelte';
 const HELP = { ...mkSession('sess-help', HOME), title: 'Pane Help' };
 const OTHER = { ...mkSession('sess-other', HOME), title: 'Pane Help' };
 const TITLES = ['About Pane', 'Projects', 'Tasks', 'Templates', 'Agents', 'Sessions'];
+/** The screen each lesson names, as `help_tour_state` sends it. */
+const DESKS = ['lessons', 'all_projects', 'project_board', 'jobs', 'unchanged', 'lessons'];
 
 type Status = 'starting' | 'active' | 'done' | 'skipped';
 let tour: { status: Status; number: number; skipped: number[] } | null;
@@ -67,7 +69,11 @@ function state() {
     session_name: 'Pane Help',
     list_title: 'Getting started',
     lesson_count: TITLES.length,
-    lessons: applicable().map((n) => ({ id: `l${n}`, number: n, title: TITLES[n - 1], subtitle: '', done: n < tour!.number, current: n === tour!.number })),
+    desk_project_id: null,
+    lessons: applicable().map((n) => ({
+      id: `l${n}`, number: n, title: TITLES[n - 1], subtitle: '', desk: DESKS[n - 1],
+      done: tour!.status === 'done' || n < tour!.number, current: tour!.status !== 'done' && n === tour!.number,
+    })),
   };
 }
 
@@ -334,6 +340,78 @@ describe('Next', () => {
     h.stream.forEach((cb) => cb({ payload: { id: be.streamIds.at(-1), done: true, fullText: '' } }));
     await waitFor(() => expect(calls('ai_chat_stream').length).toBe(2));
     expect(calls('ai_chat_stream')[1].args.messages.at(-1).content).toBe('what is a sheet?');
+  });
+});
+
+describe('#1330 the Desk follows the lesson', () => {
+  const view = () => get(canvasState).view;
+
+  it("Next opens the new lesson's screen, with no reload and no AI call", async () => {
+    await show();
+    const loads = calls('load_chat_messages').length;
+    await fireEvent.click(nextButton()!);
+    await waitFor(() => expect(view()).toBe('jobs'));
+    await settle();
+    expect(get(activeChatThreadId)).toBe(HELP.id);
+    expect(calls('load_chat_messages').length).toBe(loads);
+    expect(calls('ai_chat_stream')).toEqual([]);
+    expect(count('Lesson 4 words')).toBe(1);
+  });
+
+  it('a lesson that names nothing leaves the Desk', async () => {
+    tour!.number = 4;
+    await show();
+    canvasState.set({ view: 'trash', data: {}, context: {} } as any);
+    await fireEvent.click(nextButton()!);
+    await waitFor(() => expect(bar()!.textContent).toContain('Lesson 5 of 6'));
+    await settle();
+    expect(view()).toBe('trash');
+  });
+
+  it('Finish shows the lesson list', async () => {
+    tour!.number = 6;
+    await show();
+    await fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
+    await waitFor(() => expect(view()).toBe('getting_started'));
+  });
+
+  it('Skip leaves the Desk', async () => {
+    await show();
+    await fireEvent.click(skipButton()!);
+    await waitFor(() => expect(bar()).toBeNull());
+    await settle();
+    expect(view()).toBe('home');
+  });
+
+  it('a Next that moved nothing leaves the Desk', async () => {
+    await show();
+    next = async () => null;
+    await fireEvent.click(nextButton()!);
+    await settle();
+    expect(view()).toBe('home');
+  });
+
+  it('shows a screen that could not be opened in the bar, and clears it with All lessons', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await show();
+    h.navError = 'no page';
+    await fireEvent.click(nextButton()!);
+    await waitFor(() => expect(bar()!.querySelector('[role="alert"]')!.textContent).toBe('no page'));
+    h.navError = null;
+    await fireEvent.click(allLessons()!);
+    await waitFor(() => expect(bar()!.querySelector('[role="alert"]')).toBeNull());
+  });
+
+  it('says so too when Finish cannot open the list', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    tour!.number = 6;
+    await show();
+    h.navError = 'no page';
+    await fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
+    await waitFor(() => expect(bar()!.querySelector('[role="alert"]')!.textContent).toBe('no page'));
+    expect(screen.queryByRole('button', { name: 'Finish' })).toBeNull();
+    await open(OTHER);
+    expect(bar()).toBeNull();
   });
 });
 

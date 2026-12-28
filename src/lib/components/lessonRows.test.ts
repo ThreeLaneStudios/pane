@@ -33,7 +33,8 @@ const filler = (from: number, many: number) => Array.from({ length: many }, (_, 
 const tour = {
   status: 'active', agent_id: 'ag1', session_id: HELP.id, lesson_id: 'l3', lesson_number: 3, agent_name: 'Guide',
   agent_description: '', session_name: 'Pane Help', list_title: 'Getting started', lesson_count: 4,
-  lessons: [1, 2, 3, 4].map((n) => ({ id: `l${n}`, number: n, title: `Title ${n}`, subtitle: '', done: n < 3, current: n === 3 })),
+  desk_project_id: null,
+  lessons: [1, 2, 3, 4].map((n) => ({ id: `l${n}`, number: n, title: `Title ${n}`, subtitle: '', desk: n === 2 ? 'all_projects' : 'jobs', done: n < 3, current: n === 3 })),
 };
 
 let be: PlaceBackend;
@@ -108,7 +109,16 @@ function unmoved() {
 }
 
 describe('a click on a lesson row', () => {
-  it.each([1, 3])('scrolls the chat to lesson %i, top aligned', async (n) => {
+  it('the "You are here" row scrolls the chat and opens its lesson\'s screen', async () => {
+    await show();
+    await click(3);
+    await waitFor(() => expect(scrolled).toEqual([[rowId(3), 'start']]));
+    await waitFor(() => expect(get(canvasState).view).toBe('jobs'));
+    expect(get(activeChatThreadId)).toBe(HELP.id);
+    expect(be.calls.filter((c) => c.cmd === 'help_tour_next' || c.cmd === 'load_chat_messages')).toEqual([]);
+  });
+
+  it.each([1, 2])('a finished row scrolls the chat to lesson %i, top aligned, and keeps the list', async (n) => {
     await show();
     await click(n);
     await waitFor(() => expect(scrolled).toEqual([[rowId(n), 'start']]));
