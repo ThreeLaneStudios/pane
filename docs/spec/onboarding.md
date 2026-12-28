@@ -532,7 +532,7 @@ Error mappings on `POST /pair` (capture §2 — only `Unauthorized(_)` reachable
 
 **Step 3 — Initial sync.** After successful pairing, `GET /v1/sync/initial` pulls every agent's whitelisted identity files. Per Q-decision, v1 ships retry-all-or-fail-pairing on any sync failure (sub-task #21); partial-success state is not maintained. Sub-task #25 (graceful partial-sync handling) is filed POST-LAUNCH.
 
-Setup sets no time limit of its own on this step: the backend's gateway requests have theirs, and a re-pair question waits for its answer. A first pairing whose import returns no agents shows "The gateway sent no agents. Check that OpenClaw has an agent, then press Retry." and does not start the tour (#1327).
+Setup sets no time limit of its own on this step: the backend's gateway requests have theirs, and a re-pair question waits for its answer. A first pairing or a re-pair whose import returns no agents shows "The gateway sent no agents. Check that OpenClaw has an agent, then press Retry." and does not start the tour (#1327, #1357). After a re-pair, Retry asks the re-pair question again.
 
 On failure the error shows with Retry and Back. Retry imports again with the token already held, since a pairing code works once. Back returns to Verify & Connect. There is no skip. A stale gateway token (`oc_handshake_timeout`) has its own recovery text (`sync.md` §22C.5.4).
 
