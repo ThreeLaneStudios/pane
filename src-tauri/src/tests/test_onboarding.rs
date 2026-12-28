@@ -553,13 +553,6 @@ mod onboarding_tests {
         println!("✓ test_onboarding_show_on_fresh_install passed: fresh install shows onboarding");
     }
     
-    // TODO #577: test_fetch_gateway_models_error_handling
-    // Removed temporarily because fetch_gateway_models now requires tauri::State<DbState>
-    // which cannot be easily mocked in unit tests. Needs refactoring to either:
-    // 1. Integration test using full Tauri test harness
-    // 2. Extract business logic to non-State helper function
-    // Original test verified error handling for invalid URLs and unreachable hosts
-
     /// #1296: sync_initial_import is now async + spawn_blocking.
     /// Verifies that the command:
     ///   1. Is callable from an async context (compile-time proof via #[tokio::test])
