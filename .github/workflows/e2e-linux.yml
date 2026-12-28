@@ -770,6 +770,15 @@ jobs:
             kill "$(cat /tmp/xvfb.pid)" 2>/dev/null || true
           fi
 
+      # #1120: a real scratch Secret Service daemon must survive many brand new
+      # connections, two callers in parallel, through Pane's own vendored
+      # dbus-secret-service. The count is fixed inside the script. It runs
+      # after the journeys and before the orphan check below, so a failure here
+      # changes no journey, and a daemon it left behind would be caught.
+      - name: Secret Service survives many new connections (#1120)
+        if: always()
+        run: bash scripts/ci/keyring-open-session-race.sh
+
       # #598 rework: no standing job-level daemon exists anymore -- every
       # attempt that needed one (the two generate-an-image attempts
       # above, plus this job's own earlier self-test) spawned its own and
