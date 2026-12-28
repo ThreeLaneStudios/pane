@@ -80,6 +80,7 @@ ADRs capture architectural decisions with context, rationale, and consequences. 
 | [0070](0070-local-first-launch-account-behind-flag.md) | Pane opens to Home with no sign-in; account and sync stay behind a default-off flag | Proposed | 2026-11-09 |
 | [0071](0071-mcp-client-and-secrets-store.md) | Pane is an MCP client with one keychain-backed secrets store; agents use secrets and never see them | Proposed | 2026-11-30 |
 | [0072](0072-home-desk.md) | One chat and one Desk; the main region is the Desk, and a session belongs to a place | Proposed | 2026-12-12 |
+| [0073](0073-books-first-paid-extension.md) | Books is the first paid extension: compiled in, readable code, one key for one computer, and no money moved | Proposed | 2026-12-27 |
 
 **Note on numbering:** `0049`, `0050`, `0057`, and `0054` each also have a `-session-notes.md` file sharing that number (e.g. `0049-session-notes.md` alongside `0049-attachment-html-sandbox-and-link-egress.md`) — these are raw spec-session scratch notes, not ADRs in their own right (each is explicitly "non-normative" or superseded by the real, numbered ADR it informed), so they are intentionally not rows in this table. `0054` has no standalone ADR at all, only its session-notes file — not a gap to fill, just a number that never got a formal decision document.
 
