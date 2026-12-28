@@ -447,7 +447,7 @@ No cross-feature fallback. `extraction_model` does not fall back to `simple_tier
 
 | Result | What setup does |
 |---|---|
-| A tour | Opens the tour's session by its `session_id`, then "Getting started" on the Desk, then reads the tour again (`src/lib/services/openHelpTour.ts`). The session is opened by id because launch has already opened another Home session behind setup |
+| A tour | Opens the tour's session by its `session_id`, then "Getting started" on the Desk, then reads the tour again (`src/lib/services/openHelpTour.ts`); an `active` tour then opens its current lesson's screen (§6.8). The session is opened by id because launch has already opened another Home session behind setup |
 | Nothing (an install that has agents) | Sets `onboarding_completed`, which the start does not do here. Without it, setup would return at every launch. Home opens, with today's greeting |
 | An error, from the start, from opening the session, or from saving the flag | Stays on the screen and shows it. The same button tries again. A start that has already run returns the same tour, so trying again makes nothing twice |
 
@@ -604,6 +604,7 @@ The Pane Help lessons and Guide's Soul are bundled text: `src-tauri/src/help/les
 | Title | `- **Title:**` | |
 | Subtitle | `- **Subtitle:**` | |
 | Applies to OpenClaw | `- **Applies to OpenClaw:**` | `yes` or `no` only |
+| Desk | `- **Desk:**` | The screen opened beside the chat: `lessons`, `all_projects`, `project_board`, `jobs`, or `unchanged` only (#1330) |
 | Guide says | `**Guide says**` on its own line, then the text | Ends at `Try it`. Kept as written |
 | Try it | `**Try it:**` | One line |
 | Menu labels named | `**Menu labels named:**` | Comma-separated, ends with a full stop |
@@ -618,7 +619,7 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 | Command | Does |
 |---|---|
 | `help_tour_start(runtime_type, model)` | The start rules below. Returns the tour, or nothing on an existing install |
-| `help_tour_state()` | Nothing if there is no tour. Otherwise the status, ids, header values, the lesson count of the file, and the lessons that apply, each with number, title, subtitle, and done or current |
+| `help_tour_state()` | Nothing if there is no tour. Otherwise the status, ids, header values, the lesson count of the file, the newest project's id (`desk_project_id`, or nothing), and the lessons that apply, each with number, title, subtitle, desk, and done or current |
 | `help_tour_next(expected_lesson_id)` | Only for an `active` tour whose current lesson has that id: saves the next lesson's message and the new state in one transaction, and returns the message. On the last lesson it sets `done` and returns nothing. Otherwise it changes nothing and returns nothing |
 | `help_tour_skip()` | Sets an `active` tour to `skipped` and keeps its lesson. Any other tour is unchanged |
 
@@ -650,11 +651,33 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 - A `starting` tour, no tour, or any other session: the request is unchanged. Background jobs get no block.
 - A tour that cannot be read is logged under `[HELP-TOUR]`, and the message is sent without the block. Chat does not fail.
 
-**Lesson list page (#1303).** `GettingStarted.svelte` draws the state on the Desk, read through `stores/helpTour.ts` when the app starts and when the page is shown. The tour commands emit no event, so what changes the tour reads it again. The title and every lesson's number, title, and subtitle come from the state. The band shows the title and, at the right, "Lesson N of M" (M is the file's lesson count), or when the tour is `done`, "All M lessons done", or "All lessons done" when fewer lessons apply. Below are a progress line (done lessons over listed lessons) and one row for each listed lesson. A done lesson has a tick in place of its number and "Done"; the current one reads "You are here", also after Skip. A done row and the current row are buttons, named for their lesson; an upcoming row is not a control. A click opens the tour session if it is not the open one, unfolds a folded chat, and scrolls the chat to that lesson's message, top aligned (#1330). The Desk stays on the list, and a click never moves the tour. A lesson older than the loaded messages is reached by loading older pages until it is there. A message that is in no page, or a page that cannot be loaded, is said in the chat, and a session that cannot be opened is said above the list. With no tour the page says "No lessons to show." and has no title; a read that fails shows its error. A row's "Done" or "You are here" is at the right of its title line, so the subtitle has the full width. When the band is too narrow for the title and the note, the note is not drawn.
+**Lesson list page (#1303).** `GettingStarted.svelte` draws the state on the Desk, read through `stores/helpTour.ts` when the app starts and when the page is shown. The tour commands emit no event, so what changes the tour reads it again. The title and every lesson's number, title, and subtitle come from the state. The band shows the title and, at the right, "Lesson N of M" (M is the file's lesson count), or when the tour is `done`, "All M lessons done", or "All lessons done" when fewer lessons apply. Below are a progress line (done lessons over listed lessons) and one row for each listed lesson. A done lesson has a tick in place of its number and "Done"; the current one reads "You are here", also after Skip. A done row and the current row are buttons, named for their lesson; an upcoming row is not a control. A click opens the tour session if it is not the open one, unfolds a folded chat, and scrolls the chat to that lesson's message, top aligned (#1330). A click on a done row leaves the Desk on the list. A click on the current row also opens the current lesson's screen (below). A click never moves the tour. A lesson older than the loaded messages is reached by loading older pages until it is there. A message that is in no page, or a page that cannot be loaded, is said in the chat, and a session that cannot be opened is said above the list. With no tour the page says "No lessons to show." and has no title; a read that fails shows its error. A row's "Done" or "You are here" is at the right of its title line, so the subtitle has the full width. When the band is too narrow for the title and the note, the note is not drawn.
+
+**The Desk follows the lesson (#1330).** Each lesson's `Desk` line names the screen beside the chat. The page chooses no screen by lesson number, lesson id, or project name. The line is not part of the lesson message or of the lesson doc in the prompt.
+
+| Value | Screen |
+|---|---|
+| `lessons` | The lesson list |
+| `all_projects` | All Projects |
+| `project_board` | The board of the newest top-level, non-system project by `created_at`, however it was made, found by id. All Projects when there is none |
+| `jobs` | Jobs |
+| `unchanged` | The Desk is left as it is. After a launch it shows the lesson list |
+
+| Moment | Desk |
+|---|---|
+| Next | The new lesson's screen |
+| Finish | The lesson list, all done |
+| Skip | Left as it is |
+| A launch into the tour's own session, tour `active` | The current lesson's screen. A launch into any other session is as without a tour |
+| Setup, or "Try again", with an `active` tour | The current lesson's screen |
+| A click on the current row | The current lesson's screen |
+| All lessons | The lesson list, from any screen |
+
+A screen is opened only while the tour's session is the open one. The move changes only the Desk: the chat is not reloaded, its paging is kept, an open note is closed first, and no model is called. A screen that cannot be opened is said in the lesson bar, also after Finish. While the tour is `active` and its session is open, a project's name moves only the Desk (`home-views.md` §42.2).
 
 **Opening the lesson list (#1304).** Two ways: "All lessons" in the lesson bar, and `show_view` with `view: "getting_started"` (§42.7 in `home-views.md`), which is how Guide reopens the list after the tour. Neither changes the chat session.
 
-**Lesson bar (#1304).** `LessonBar.svelte` sits above the message box, under the read-only notice when there is one. It shows only while the tour is `active` and the open session is the tour's saved session, found by id and never by title. It reads "Lesson N of M" (M is the file's lesson count), with All lessons, Skip, and Next. On the last lesson that applies, the button reads "Finish" and there is no Skip. All lessons opens the lesson list on the Desk and keeps the open session. No button calls a model, and asking a question leaves the bar where it is.
+**Lesson bar (#1304).** `LessonBar.svelte` sits above the message box, under the read-only notice when there is one. It shows only while the tour is `active` and the open session is the tour's saved session, found by id and never by title. It reads "Lesson N of M" (M is the file's lesson count), with All lessons, Skip, and Next. On the last lesson that applies, the button reads "Finish" and there is no Skip. All lessons opens the lesson list on the Desk and keeps the open session. No button calls a model, and asking a question leaves the bar where it is. Next also opens the new lesson's screen (above, #1330).
 
 - Next calls `help_tour_next` with the current lesson id. The returned message is added to the chat once, without reloading the session. If the user sent a question while the lesson was being saved, the question and its reply stay after the lesson.
 - Next is off while the AI is answering or reconnecting. Skip stays on.

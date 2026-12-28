@@ -17,6 +17,7 @@ import { canvasState, type CanvasViewType } from '$lib/stores/canvas';
 import { activeChatThreadId, activeNote, activeProject, activeSessionOrigin, activeSessionProjectId, chatSidebarOpen, jobSessionBackTarget, projects } from '$lib/stores/app';
 import { navigateTo } from '$lib/services/navigation';
 import { openSessionInChat } from '$lib/services/openInChat';
+import { helpTour } from '$lib/stores/helpTour';
 import { createNewNote, selectNote } from '$lib/services/noteService';
 import { goToJobSessionBackTarget } from '$lib/services/jobSessionBack';
 import { createSessionInGroup } from '$lib/services/createSessionInGroup';
@@ -65,6 +66,7 @@ beforeEach(() => {
   activeSessionOrigin.set(null);
   activeSessionProjectId.set(null);
   placeError.set(null);
+  helpTour.set({ tour: null, loaded: false, error: null });
   chatSidebarOpen.set(true);
   shown = [];
   globalThis.addEventListener('pane-navigation-complete', onShown);
@@ -494,5 +496,73 @@ describe('launch', () => {
     release();
     await Promise.all([launch, click]);
     expect(desk().view).toBe('jobs');
+  });
+});
+
+describe('#1330 during the Pane Help tour, in its own session, a project\'s name moves only the Desk', () => {
+  const touring = (status: 'starting' | 'active' | 'done' | 'skipped', session_id: string = S.home.id) =>
+    helpTour.set({ tour: { status, session_id } as any, loaded: true, error: null });
+
+  it('the board opens, and the chat keeps its session without a reload', async () => {
+    await startIn(S.home);
+    touring('active');
+    await openPlace(A);
+    await settle();
+    expect([thread(), desk().view, desk().project]).toEqual([S.home.id, 'kanban', A]);
+    await openPlace(B);
+    await settle();
+    expect([thread(), desk().view, desk().project]).toEqual([S.home.id, 'kanban', B]);
+    expect([asked(A), asked(B), be.count('load_chat_messages'), shown]).toEqual([0, 0, 0, []]);
+    expect(moveUnderWay()).toBe(false);
+  });
+
+  it('a move already under way is dropped', async () => {
+    await startIn(S.home);
+    const release = be.hold('get_active_session', (a) => a.projectId === A);
+    const before = openPlace(A);
+    touring('active');
+    await openPlace(B);
+    release();
+    await before;
+    await settle();
+    expect([thread(), desk().project]).toEqual([S.home.id, B]);
+  });
+
+  it('from Settings, where there is no chat, the messages are loaded', async () => {
+    await startIn(S.home);
+    touring('active');
+    canvasState.set({ view: 'settings', data: {}, context: {} });
+    await openPlace(A);
+    expect(thread()).toBe(S.home.id);
+    expect(shown).toEqual([S.home.id]);
+  });
+
+  it('Home works as it does', async () => {
+    await startIn(S.home);
+    touring('active');
+    await openPlace(A);
+    await openPlace(HOME);
+    expect([thread(), desk().view]).toEqual([S.home.id, 'home']);
+  });
+
+  it.each(['starting', 'done', 'skipped'] as const)('a %s tour moves the chat as always', async (status) => {
+    await startIn(S.home);
+    touring(status);
+    await openPlace(A);
+    expect([thread(), desk().project]).toEqual([S.a.id, A]);
+  });
+
+  it('another Home session moves the chat as always', async () => {
+    await startIn(S.home);
+    touring('active', 'another-session');
+    await openPlace(A);
+    expect([thread(), desk().project]).toEqual([S.a.id, A]);
+  });
+
+  it('a project session moves the chat as always', async () => {
+    await startIn(S.a);
+    touring('active');
+    await openPlace(B);
+    expect([thread(), desk().project]).toEqual([S.b.id, B]);
   });
 });

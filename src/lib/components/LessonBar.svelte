@@ -2,13 +2,15 @@
   /**
    * #1304 (Part of #1182), spec `docs/spec/onboarding.md` §6.8: the lesson bar above the message
    * box in the tour's session. Next and Skip are tour commands, never an AI call, and All lessons
-   * opens the lesson list on the Desk and leaves the session as it is. ChatSidebar keeps
+   * opens the lesson list on the Desk and leaves the session as it is. Next also opens the new
+   * lesson's screen on the Desk (#1330). ChatSidebar keeps
    * this mounted and it decides when to draw, so a call in flight and its error outlive a move to
    * another session.
    */
   import * as api from '$lib/api';
   import { helpTour, refreshHelpTour } from '$lib/stores/helpTour';
   import { navigateTo } from '$lib/services/navigation';
+  import { lessonDeskError, openLessonDesk } from '$lib/services/showLesson';
 
   interface Props {
     /** The open chat session. */
@@ -29,12 +31,15 @@
 
   let inFlight = $state(false);
   let actionError: string | null = $state(null);
-  let error = $derived(actionError ?? $helpTour.error);
+  let error = $derived(actionError ?? $lessonDeskError ?? $helpTour.error);
+  /** Finish ends the tour, and with it the bar: a lesson list that would not open is still said. */
+  let endedError = $derived(!tour && $helpTour.tour?.session_id === sessionId ? $lessonDeskError : null);
 
   async function run(command: string, call: () => Promise<void>) {
     if (inFlight) return;
     inFlight = true;
     actionError = null;
+    lessonDeskError.set(null);
     try {
       await call();
     } catch (e) {
@@ -48,6 +53,7 @@
 
   async function openLessons() {
     actionError = null;
+    lessonDeskError.set(null);
     try {
       await navigateTo({ view: 'getting_started' });
     } catch (e) {
@@ -60,6 +66,9 @@
     void run('help_tour_next', async () => {
       const lesson = await api.helpTourNext(lessonId);
       if (lesson) onLesson(lesson);
+      // A lesson was sent, or Finish ended the tour. Otherwise nothing moved, and the Desk stays.
+      const after = await api.helpTourState();
+      if (after && after.status === (lesson ? 'active' : 'done')) await openLessonDesk(after);
     });
   }
 
@@ -86,6 +95,10 @@
     {#if error}
       <div class="lesson-bar__error" role="alert">{error}</div>
     {/if}
+  </div>
+{:else if endedError}
+  <div class="lesson-bar" data-testid="lesson-bar">
+    <div class="lesson-bar__error" role="alert">{endedError}</div>
   </div>
 {/if}
 

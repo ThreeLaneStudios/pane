@@ -8,6 +8,9 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- In Pane Help, pressing Next now opens that lesson's screen beside the chat, such as All Projects, your newest project's board, or Jobs. Reopening Pane mid tour, or clicking the lesson you are on, opens it too. (#1330)
+- During the Pane Help tour, clicking a project in Pane Help opens it on the Desk and keeps the chat on your lessons. Everywhere else, a project click works as before. (#1330)
+- Pane Help now says that the chat is on the left and the Desk is on the right, and how to get back after starting a new session. (#1330)
 - In Pane Help, earlier lessons no longer fold into one line. Every lesson stays open in the chat, in order. (#1330)
 - In "Getting started", click a finished lesson or the one you are on to scroll the chat to it. (#1330)
 - A note's status now reads "To Do", the same as the column on the board. It used to read "Todo". (#1306)
