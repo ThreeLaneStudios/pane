@@ -8885,4 +8885,21 @@ mod interrupted_import_tests_1357 {
         assert_eq!(agents.len(), 1);
         assert_eq!((agents[0].0.as_str(), agents[0].3.as_str()), ("Coder", folder.as_str()));
     }
+
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_1357_a_marker_that_cannot_be_written_is_an_error() {
+        let fx = Fixture::new();
+        let folder = "B".repeat(32);
+        // A directory where the marker file belongs, so the write fails.
+        std::fs::create_dir_all(fx.system_dir().join(&folder).join(MARKER)).unwrap();
+        let pane_fs = PaneFs::for_runtime().unwrap();
+
+        let result = crate::sync_client::mark_import_pending(&pane_fs, PaneRoot::System, &folder);
+        assert!(result.is_err(), "{result:?}");
+
+        // Clearing what cannot be removed is logged, never fatal or destructive.
+        crate::sync_client::clear_import_pending(&pane_fs, PaneRoot::System, &folder);
+        assert!(fx.system_dir().join(&folder).join(MARKER).is_dir());
+    }
 }
