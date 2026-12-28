@@ -457,7 +457,7 @@ After either of the first two, `pane-onboarding-complete` is sent and setup clos
 
 Setup has one flag, `onboarding_completed`. The start sets it with the tour, or setup sets it when there is no tour. Until then, quitting shows setup again at the next launch, except as §6.3A and §6.8 say.
 
-A quit between the end of the OpenClaw import and the tour start is a known gap: the next launch finds a configured agent, marks setup complete, and there is no tour.
+For OpenClaw, setup saves `onboarding_completed` as `false` before the import (#1327). A quit after the import and before the tour is saved therefore shows setup again at the next launch (§6.3A rule 2), and does not mark setup complete. If the flag cannot be saved, the error is shown and nothing is imported.
 
 #### 6.5.3 First message
 
@@ -531,6 +531,8 @@ Error mappings on `POST /pair` (capture §2 — only `Unauthorized(_)` reachable
 | Network error (any layer below `/pair`) | Actual error string from gateway (e.g. `"Pairing failed: error sending request..."`). Fallback if empty: `"Pairing failed — check that the gateway is reachable and the pairing code is correct."` [Retry] |
 
 **Step 3 — Initial sync.** After successful pairing, `GET /v1/sync/initial` pulls every agent's whitelisted identity files. Per Q-decision, v1 ships retry-all-or-fail-pairing on any sync failure (sub-task #21); partial-success state is not maintained. Sub-task #25 (graceful partial-sync handling) is filed POST-LAUNCH.
+
+Setup sets no time limit of its own on this step: the backend's gateway requests have theirs, and a re-pair question waits for its answer. A first pairing whose import returns no agents shows "The gateway sent no agents. Check that OpenClaw has an agent, then press Retry." and does not start the tour (#1327).
 
 On failure the error shows with Retry and Back. Retry imports again with the token already held, since a pairing code works once. Back returns to Verify & Connect. There is no skip. A stale gateway token (`oc_handshake_timeout`) has its own recovery text (`sync.md` §22C.5.4).
 
@@ -629,8 +631,8 @@ The parser rejects a missing or empty required field, an unknown or repeated fie
 2. Any other tour is returned unchanged.
 3. `onboarding_completed` is `true`: an existing install. No Guide and no tour.
 4. The default agent is an OpenClaw agent: no agent is created, the session is bound to that agent, and its Soul is not written.
-5. `runtime_type` is `openclaw` and there is no such agent: an error.
-6. Any `ai_agents` row exists: no Guide and no tour.
+5. Any `ai_agents` row exists: no Guide and no tour. This includes an install whose own default is not OpenClaw and that has just paired OpenClaw (#1327).
+6. `runtime_type` is `openclaw`, so there is no agent to use: an error.
 7. Otherwise Guide is created with the given provider and model (the model must not be empty), with "Make this my default agent" off. It becomes the default because no other agent exists.
 
 **Start and resume.** The tour row is saved with status `starting` and a new agent id before anything is created. Each thing is then made only if it is missing: the agent by id, Guide's Soul only into an empty `SOUL.md`, the Home session by saved id or by agent and title (it becomes the active session), and the first lesson's message under an id derived from the session. A lesson message is the "Guide says" text, then the "Try it" line. Status `active`, `greeting_sent`, and `onboarding_completed` are set together, last. At launch, `should_show_onboarding` finishes a `starting` tour before its other checks when the agent row exists; if that fails it returns the error and the tour stays `starting`. With no agent row, the other checks apply. Guide is never identified by its name, and no second agent is made for its folder.

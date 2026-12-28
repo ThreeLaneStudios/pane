@@ -108,20 +108,18 @@
     error = '';
     errorCode = null;
     declined = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const outcome = await Promise.race([
-        runOcImportPhase({
-          url,
-          token,
-          confirmCollision: (found) => new Promise((resolve) => {
-            collisions = found;
-            answerRepair = resolve;
-          }),
+      // #1327: saved first, so a quit before the tour is saved shows setup again (§6.5.1).
+      await invoke('set_ai_setting', { key: 'onboarding_completed', value: 'false' });
+      // No time limit here: the backend has its own, and the user may be reading the re-pair question.
+      const outcome = await runOcImportPhase({
+        url,
+        token,
+        confirmCollision: (found) => new Promise((resolve) => {
+          collisions = found;
+          answerRepair = resolve;
         }),
-        // §22C.5.4: a stale token fails in about 10 s, so this is only the safety net.
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Gateway sync timeout')), 15000); }),
-      ]);
+      });
       if (!outcome.ok) {
         errorCode = outcome.errorCode;
         error = outcome.errorMessage;
@@ -131,13 +129,16 @@
         declined = true;
         return;
       }
+      if (outcome.isFirstPair && outcome.importedAgentNames.length === 0) {
+        error = 'The gateway sent no agents. Check that OpenClaw has an agent, then press Retry.';
+        return;
+      }
       imported = true;
-      // In the same step as the import: a quit between the two leaves a finished setup with no tour.
+      // In the same step as the import. A quit before the tour is saved shows setup again.
       await startTour();
     } catch (e) {
       ({ code: errorCode, message: error } = parseGatewayError(e instanceof Error ? e.message : String(e)));
     } finally {
-      clearTimeout(timer);
       busy = false;
     }
   }
