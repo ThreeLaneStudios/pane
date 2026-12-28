@@ -172,6 +172,37 @@ fn sync_filesystem(system_dir_override: Option<&Path>) -> Result<(PaneFs, PaneRo
     }
 }
 
+/// #1357: tags an agent folder whose import has not committed its database row.
+/// The launch integrity check does not register a tagged folder that has no row
+/// (`docs/spec/agents.md` §24.13). The gateway cannot create this file, since
+/// its filenames pass `is_allowed_sync_file`.
+pub(crate) const IMPORT_PENDING_MARKER: &str = ".pane-import-pending";
+
+/// Tags a just-created agent folder. Call before writing anything else into it.
+pub(crate) fn mark_import_pending(
+    pane_fs: &PaneFs,
+    root: PaneRoot,
+    folder: &str,
+) -> Result<(), String> {
+    write_remote_sync_file(pane_fs, root, folder, IMPORT_PENDING_MARKER, "", None)
+        .map_err(|e| format!("Failed to mark the import of {} as pending: {}", folder, e))
+}
+
+/// Removes the tag once the folder's row is committed. A failure is logged and
+/// not fatal: the launch check tries again for a folder that has a row.
+pub(crate) fn clear_import_pending(pane_fs: &PaneFs, root: PaneRoot, folder: &str) {
+    let result = PaneFs::relative_from_names([folder, IMPORT_PENDING_MARKER])
+        .and_then(|relative| pane_fs.remove_file(root, &relative));
+    match result {
+        Ok(()) => {}
+        Err(e) if e.is_not_found() => {}
+        Err(e) => eprintln!(
+            "[SYNC] Warning: failed to clear the import marker of {}: {}",
+            folder, e
+        ),
+    }
+}
+
 #[cfg(test)]
 fn legacy_test_workspace_policy(workspace_path: &str) -> Option<(PaneFs, PaneRoot, String)> {
     let workspace = Path::new(workspace_path);
@@ -1217,6 +1248,8 @@ pub fn initial_sync(
                     agent_name, agent_uuid, e
                 )
             })?;
+        // #1357: the marker goes in first, so a cut-off import is never recovered.
+        mark_import_pending(&pane_fs, system_root, &agent_uuid)?;
         eprintln!(
             "[SYNC] Creating agent directory: {}",
             agent_dir.as_path().display()
@@ -2002,6 +2035,10 @@ pub fn sync_re_import(
                     .map_err(|e| {
                         format!("[REIMPORT] Failed to create dir for {}: {}", agent.oc_id, e)
                     })?;
+                // #1357: the marker goes in first, so a failed COMMIT leaves
+                // nothing the launch check would recover.
+                mark_import_pending(&pane_fs, system_root, &uuid)
+                    .map_err(|e| format!("[REIMPORT] {}", e))?;
                 new_dirs.push(agent_relative.clone());
 
                 // logs/ sub-dir for default agent (mirrors initial_sync)
@@ -2167,6 +2204,9 @@ pub fn sync_re_import(
         Ok(_) => {
             conn.execute("COMMIT", [])
                 .map_err(|e| format!("[REIMPORT] Failed to commit: {}", e))?;
+            for folder in new_dirs.iter().filter_map(|dir| dir.to_str()) {
+                clear_import_pending(&pane_fs, system_root, folder);
+            }
             eprintln!(
                 "[REIMPORT] Transaction committed - {} agent(s) imported/updated",
                 results.len()

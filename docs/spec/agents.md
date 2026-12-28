@@ -546,6 +546,7 @@ Filesystem unchanged. **No impact on memory system** — `ai_memory`, `chat_mess
 - If files return (reconnected storage) → clear `file_missing` flag
 - Recompute `soul_hash` and `memory_hash` on every integrity check
 - **One exception (#1316):** while the Pane Help tour is `starting` (`onboarding.md` §6.8), the folder of the tour's agent is not registered when it has no DB record. The interrupted start creates the record itself. The check logs the skip. Every other folder, and any other tour status, is recovered as above. If the tour row cannot be read, the error is logged and every folder is recovered
+- **A second exception (#1357):** an OpenClaw import writes the marker file `.pane-import-pending` into each agent folder it creates, before anything else, and removes it only after the folder's DB record is committed. If the marker cannot be written, the import fails. The check does not register a marked folder that has no record; it logs the skip and leaves the folder on disk. A marked folder that has a record has the marker removed. A folder without the marker is recovered as above. This applies to the first import and to the new agents of a re-pair
 
 **What integrity check does:**
 1. Discover new agents (orphan folders from partial creates or imports)

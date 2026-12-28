@@ -129,7 +129,7 @@
         declined = true;
         return;
       }
-      if (outcome.isFirstPair && outcome.importedAgentNames.length === 0) {
+      if (outcome.importedAgentNames.length === 0) {
         error = 'The gateway sent no agents. Check that OpenClaw has an agent, then press Retry.';
         return;
       }

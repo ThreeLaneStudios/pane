@@ -5651,6 +5651,10 @@ pub async fn sync_initial_import(
             conn.execute("COMMIT", [])
                 .map_err(|e| format!("Failed to commit transaction: {}", e))?;
             eprintln!("[SYNC] Transaction committed successfully");
+            // #1357: the rows are saved, so these folders are no longer pending.
+            for (_, _, uuid, _) in &imported_agents {
+                crate::sync_client::clear_import_pending(&pane_fs, PaneRoot::System, uuid);
+            }
 
             // BUG 22 FIX: Log import success summary
             eprintln!("[SYNC] sync_initial_import complete: imported {} agent(s)", imported_agents.len());
@@ -6511,6 +6515,28 @@ pub fn verify_agents_integrity_with_path(
                     |row| row.get(0),
                 )
                 .unwrap_or(false);
+
+            // #1357: a folder tagged by an import is not recovered until its row
+            // exists. With a row, the tag outlived the COMMIT and is removed.
+            let import_pending = entry
+                .path()
+                .join(crate::sync_client::IMPORT_PENDING_MARKER)
+                .exists();
+            if import_pending {
+                if exists {
+                    crate::sync_client::clear_import_pending(
+                        &pane_fs,
+                        PaneRoot::System,
+                        &folder_name,
+                    );
+                } else {
+                    eprintln!(
+                        "[INTEGRITY §24] Skipping '{}': its OpenClaw import did not finish",
+                        folder_name
+                    );
+                    continue;
+                }
+            }
 
             if !exists {
                 if starting_tour_folder.as_deref() == Some(folder_name.as_str()) {
@@ -8649,4 +8675,257 @@ fn only_ingest_and_scheduler_name_the_writer_810() {
         assert!(!text.contains("ExternalMessage") && !text.contains("ingest_external_messages"), "{name} names the ingest writer");
     }
     assert!(seen_tools, "the scan must reach tools.rs");
+}
+
+/// #1357: an interrupted OpenClaw import must not leave folders that the launch
+/// integrity check registers as `recovered` agents (`agents.md` §24.13).
+#[cfg(test)]
+mod interrupted_import_tests_1357 {
+    use super::*;
+    use crate::backup::test_support::TestRootGuard;
+    use crate::database::DbState;
+    use crate::keychain::test_support::KeychainGuard;
+    use serial_test::serial;
+    use std::path::{Path, PathBuf};
+    use tauri::Manager;
+    use tempfile::TempDir;
+
+    /// Spelled out, not imported: this is the name on disk, which a later
+    /// launch has to recognise.
+    const MARKER: &str = ".pane-import-pending";
+
+    const TWO_AGENTS: &str = r#"{"agents":[
+        {"oc_id":"main","name":"Main","files":[{"filename":"SOUL.md","content":"main soul","checksum":"a"}]},
+        {"oc_id":"coder","name":"Coder","files":[{"filename":"SOUL.md","content":"coder soul","checksum":"b"}]}
+    ]}"#;
+
+    struct Fixture {
+        app: tauri::App<tauri::test::MockRuntime>,
+        root: TempDir,
+        _root_guard: TestRootGuard,
+        _keychain: KeychainGuard,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let keychain = KeychainGuard::set();
+            let root = TempDir::new().expect("scratch Pane root");
+            let root_guard = TestRootGuard::set(root.path());
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+            crate::migrations::run_migrations(&conn).expect("migrations");
+            let app = tauri::test::mock_app();
+            app.manage(DbState::new(conn));
+            Fixture { app, root, _root_guard: root_guard, _keychain: keychain }
+        }
+
+        fn db(&self) -> tauri::State<'_, DbState> {
+            self.app.state::<DbState>()
+        }
+
+        fn launch_check(&self) {
+            verify_agents_integrity(&self.db().0.lock().unwrap());
+        }
+
+        fn agents(&self) -> Vec<(String, String, bool, String)> {
+            let db = self.db();
+            let conn = db.0.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, source, is_default, workspace_path FROM ai_agents ORDER BY name",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows
+        }
+
+        fn system_dir(&self) -> PathBuf {
+            self.root.path().join(".pane").join("system")
+        }
+
+        /// The agent folders on disk.
+        fn folders(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(self.system_dir())
+                .expect("system dir")
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_dir() && p.file_name().unwrap().len() == 32)
+                .collect()
+        }
+    }
+
+    async fn gateway(body: &str) -> mockito::ServerGuard {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/v1/sync/initial")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body)
+            .create_async()
+            .await;
+        server
+    }
+
+    /// The part of an import that runs before any agent row is saved.
+    async fn write_folders_only(url: String) -> Result<usize, String> {
+        tokio::task::spawn_blocking(move || {
+            crate::sync_client::initial_sync(&url, "test-token", None).map(|agents| agents.len())
+        })
+        .await
+        .expect("spawn_blocking")
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_1357_quit_before_rows_then_setup_again_ends_in_the_tour() {
+        let fx = Fixture::new();
+        let server = gateway(TWO_AGENTS).await;
+
+        assert_eq!(write_folders_only(server.url()).await, Ok(2));
+        fx.launch_check();
+        assert_eq!(fx.agents(), vec![], "a half-imported folder is not an agent");
+        assert!(
+            crate::notes::should_show_onboarding(fx.db()).unwrap(),
+            "setup shows again"
+        );
+        let abandoned = fx.folders();
+        assert_eq!(abandoned.len(), 2, "nothing is deleted");
+
+        // Setup saves this before it imports.
+        crate::database::set_ai_setting(&fx.db().0.lock().unwrap(), "onboarding_completed", "false")
+            .unwrap();
+        sync_initial_import(server.url(), "test-token".to_string(), fx.db())
+            .await
+            .expect("import");
+        let tour = crate::help_tour::help_tour_start("openclaw".into(), String::new(), fx.db())
+            .expect("tour start");
+        assert!(tour.is_some(), "the tour starts");
+
+        let agents = fx.agents();
+        let summary: Vec<_> = agents
+            .iter()
+            .map(|(name, source, is_default, _)| (name.as_str(), source.as_str(), *is_default))
+            .collect();
+        assert_eq!(summary, vec![("Coder", "import", false), ("Main", "import", true)]);
+        for (name, _, _, folder) in &agents {
+            assert!(
+                !fx.system_dir().join(folder).join(MARKER).exists(),
+                "{name}: a successful import leaves no marker"
+            );
+        }
+        for folder in abandoned {
+            assert!(folder.join("SOUL.md").exists(), "abandoned folders are kept");
+        }
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_1357_failed_file_write_creates_no_agent() {
+        let fx = Fixture::new();
+        let too_long = "a".repeat(300);
+        let body = format!(
+            r#"{{"agents":[
+                {{"oc_id":"coder","name":"Coder","files":[{{"filename":"SOUL.md","content":"coder soul","checksum":"b"}}]}},
+                {{"oc_id":"main","name":"Main","files":[
+                    {{"filename":"SOUL.md","content":"main soul","checksum":"a"}},
+                    {{"filename":"memory/{too_long}.md","content":"x","checksum":"c"}}
+                ]}}
+            ]}}"#
+        );
+        let server = gateway(&body).await;
+
+        let result = write_folders_only(server.url()).await;
+        assert!(result.is_err(), "the long filename must fail the import: {result:?}");
+        assert_eq!(fx.folders().len(), 2, "both folders were started");
+
+        fx.launch_check();
+        assert_eq!(fx.agents(), vec![]);
+        assert_eq!(fx.folders().len(), 2, "nothing is deleted");
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_1357_re_import_failed_commit_creates_no_agent_and_retry_leaves_no_marker() {
+        let fx = Fixture::new();
+        let server = gateway(
+            r#"{"agents":[{"oc_id":"coder","name":"Coder","files":[{"filename":"SOUL.md","content":"coder soul","checksum":"b"}]}]}"#,
+        )
+        .await;
+        let url = server.url();
+        let db = fx.db().0.clone();
+        let re_import = move |fail_commit: bool| {
+            let (db, url) = (db.clone(), url.clone());
+            tokio::task::spawn_blocking(move || {
+                let conn = db.lock().unwrap();
+                if fail_commit {
+                    conn.commit_hook(Some(|| true));
+                }
+                let result =
+                    crate::sync_client::sync_re_import(&conn, &url, "test-token", None, None);
+                conn.commit_hook(None::<fn() -> bool>);
+                result
+            })
+        };
+
+        let failed = re_import(true).await.expect("spawn_blocking");
+        assert!(
+            failed.as_ref().is_err_and(|e| e.contains("Failed to commit")),
+            "COMMIT must fail: {failed:?}"
+        );
+        assert_eq!(fx.folders().len(), 1);
+        fx.launch_check();
+        assert_eq!(fx.agents(), vec![]);
+
+        re_import(false).await.expect("spawn_blocking").expect("retry");
+        let agents = fx.agents();
+        assert_eq!(agents.len(), 1, "{agents:?}");
+        assert!(!fx.system_dir().join(&agents[0].3).join(MARKER).exists());
+    }
+
+    #[tokio::test]
+    #[serial(pane_test_root, keychain_override)]
+    async fn test_1357_launch_check_removes_the_marker_of_a_registered_folder() {
+        let fx = Fixture::new();
+        let folder = "A".repeat(32);
+        let dir = fx.system_dir().join(&folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SOUL.md"), "soul").unwrap();
+        std::fs::write(dir.join(MARKER), "").unwrap();
+        fx.db()
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO ai_agents (id, name, slug, workspace_path, created_at, updated_at) \
+                 VALUES ('row', 'Coder', 'coder', ?1, '2026-01-01', '2026-01-01')",
+                [&folder],
+            )
+            .unwrap();
+
+        fx.launch_check();
+
+        assert!(!Path::new(&dir.join(MARKER)).exists(), "the marker is cleared");
+        let agents = fx.agents();
+        assert_eq!(agents.len(), 1);
+        assert_eq!((agents[0].0.as_str(), agents[0].3.as_str()), ("Coder", folder.as_str()));
+    }
+
+    #[test]
+    #[serial(pane_test_root, keychain_override)]
+    fn test_1357_a_marker_that_cannot_be_written_is_an_error() {
+        let fx = Fixture::new();
+        let folder = "B".repeat(32);
+        // A directory where the marker file belongs, so the write fails.
+        std::fs::create_dir_all(fx.system_dir().join(&folder).join(MARKER)).unwrap();
+        let pane_fs = PaneFs::for_runtime().unwrap();
+
+        let result = crate::sync_client::mark_import_pending(&pane_fs, PaneRoot::System, &folder);
+        assert!(result.is_err(), "{result:?}");
+
+        // Clearing what cannot be removed is logged, never fatal or destructive.
+        crate::sync_client::clear_import_pending(&pane_fs, PaneRoot::System, &folder);
+        assert!(fx.system_dir().join(&folder).join(MARKER).is_dir());
+    }
 }
