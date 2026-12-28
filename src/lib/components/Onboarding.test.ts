@@ -567,7 +567,8 @@ describe('OpenClaw pairing trust boundary', () => {
   });
 
   it('#1327: if that cannot be saved, the error is shown and nothing is imported', async () => {
-    const c = await pair({ set_ai_setting: () => { throw 'Disk is full'; } });
+    // Pairing saves settings too, so only this key fails.
+    const c = await pair({ set_ai_setting: ({ key }) => { if (key === 'onboarding_completed') throw 'Disk is full'; } });
     expect(c.textContent).toContain('Disk is full');
     expect(button(c, 'Retry')).toBeTruthy();
     expect(calls('sync_initial_import')).toHaveLength(0);
