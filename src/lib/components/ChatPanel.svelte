@@ -242,8 +242,6 @@
     onOpenChip?: (nav: OpenedPayload) => void;
     /** #1304: the Pane Help lesson bar, drawn directly above the composer. */
     lessonBar?: Snippet;
-    /** #1304: message id to title line, for the earlier lessons drawn as one line each. */
-    lessonLines?: Map<string, string>;
   }
 
   let {
@@ -290,16 +288,7 @@
     onBackClick,
     onOpenChip,
     lessonBar,
-    lessonLines,
   }: Props = $props();
-
-  // #1304: the earlier lessons the user has opened again.
-  let openLessons: Set<string> = $state(new Set());
-  function toggleLesson(id: string) {
-    const s = new Set(openLessons);
-    if (!s.delete(id)) s.add(id);
-    openLessons = s;
-  }
 
   let messageInput = $state('');
   let messagesContainer: HTMLElement;
@@ -549,10 +538,22 @@
     }
   }
 
-  function scrollToMessage(messageId: string) {
+  // #1330: a lesson scrolled to can sit near the top of what is loaded. That scroll must not load an
+  // older page, which would move the chat off the lesson. Held until the user moves the list.
+  let holdOlder = false;
+  function releaseOlderOnInput(list: HTMLElement) {
+    const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    const release = () => { holdOlder = false; };
+    events.forEach((name) => list.addEventListener(name, release, { passive: true }));
+    return { destroy: () => events.forEach((name) => list.removeEventListener(name, release)) };
+  }
+
+  function scrollToMessage(messageId: string, block: ScrollLogicalPosition) {
     const el = messagesContainer?.querySelector(`[data-message-id="${messageId}"]`);
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      // Top aligned means under the band's fade, not behind it.
+      if (block === 'start') (el as HTMLElement).style.scrollMarginTop = 'var(--chat-fade-h)';
+      el.scrollIntoView({ behavior: 'smooth', block });
       el.classList.add('highlight-flash');
       setTimeout(() => el.classList.remove('highlight-flash'), 2000);
     }
@@ -612,7 +613,7 @@
 
   async function handleScroll() {
     fadeScroll = messagesContainer?.scrollTop ?? 0;
-    if (!messagesContainer || !onLoadOlder || !hasMoreMessages || loadingOlder) return;
+    if (!messagesContainer || !onLoadOlder || !hasMoreMessages || loadingOlder || holdOlder) return;
 
     if (messagesContainer.scrollTop < 100) {
       const prevHeight = messagesContainer.scrollHeight;
@@ -782,6 +783,7 @@
   // the end can never both run, whichever was asked for last.
   let endScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let anchorScrollId: string | null = null;
+  let anchorScrollLesson = false;
   export function scrollToBottom() {
     if (endScrollTimer) clearTimeout(endScrollTimer);
     endScrollTimer = setTimeout(() => {
@@ -789,7 +791,8 @@
       const anchorId = anchorScrollId;
       anchorScrollId = null;
       if (anchorId) {
-        scrollToMessage(anchorId);
+        holdOlder = anchorScrollLesson;
+        scrollToMessage(anchorId, anchorScrollLesson ? 'start' : 'center');
       } else if (messagesContainer) {
         messagesContainer.scrollTop = messagesContainer.scrollHeight;
       }
@@ -1004,12 +1007,41 @@
     anchorSawTarget = true;
     const id = anchor.messageId;
     if (id && !messages.some(m => m.thread_id === anchor.sessionId)) return;
+    const found = !!id && messages.some(m => m.id === id);
+    if (anchor.lesson && !found) {
+      // This runs again when the page has arrived.
+      if (loadingOlder || lessonLoading) return;
+      if (onLoadOlder && hasMoreMessages) {
+        untrack(() => { void loadTowardLesson(anchor); });
+        return;
+      }
+      console.warn('[HELP-TOUR] The lesson message is not in the session:', id);
+      if (endScrollTimer) clearTimeout(endScrollTimer);
+      showErrorToast('That lesson is no longer in this chat.');
+    }
     receiptAnchor.set(null);
-    if (id && messages.some(m => m.id === id)) {
+    if (id && found) {
       anchorScrollId = id;
+      anchorScrollLesson = !!anchor.lesson;
       scrollToBottom();
     }
   });
+
+  // A lesson's own page load, until it has been answered or its failure dealt with.
+  let lessonLoading = $state(false);
+  async function loadTowardLesson(anchor: object) {
+    lessonLoading = true;
+    try {
+      await onLoadOlder?.();
+    } catch (e) {
+      console.error('[HELP-TOUR] Could not load earlier messages:', e);
+      if ($receiptAnchor !== anchor) return;
+      receiptAnchor.set(null);
+      showErrorToast('Could not load earlier messages.');
+    } finally {
+      lessonLoading = false;
+    }
+  }
 
   // Every chip's own job_id currently in view, whose last-known status
   // (or lack of one yet) is NOT terminal — these are the only ids worth
@@ -1233,7 +1265,7 @@
     </div>
   {/if}
 
-  <div class="messages-area" bind:this={messagesContainer} onscroll={handleScroll} use:keepReadingPlace>
+  <div class="messages-area" bind:this={messagesContainer} onscroll={handleScroll} use:keepReadingPlace use:releaseOlderOnInput>
     {#if messages.length === 0}
       <div class="empty-state">
         {#if isFreshSession}
@@ -1244,16 +1276,7 @@
       </div>
     {:else}
       {#each visibleMessages as message (message.id)}
-        {@const lessonLine = lessonLines?.get(message.id)}
-        {#if lessonLine}
-          <button type="button" class="lesson-line" aria-expanded={openLessons.has(message.id)} onclick={() => toggleLesson(message.id)}>
-            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8" /></svg>
-            <span>{lessonLine}</span>
-          </button>
-        {/if}
-        {#if lessonLine && !openLessons.has(message.id)}
-          <!-- #1304: a collapsed earlier lesson is its title line only. -->
-        {:else if message.consent_request_id}
+        {#if message.consent_request_id}
           <!-- §41.9 (build PR 4c-2, #553): the consent card. Pane draws it
                from the request row named by `consent_request_id`, never from
                `message.content`, and only for a row that column marks. Agent
@@ -2067,27 +2090,6 @@
     background: linear-gradient(to bottom, transparent, rgba(255,255,255,0.08));
     border-radius: 0 0 12px 12px;
     pointer-events: none;
-  }
-
-  /* #1304: an earlier lesson, one line. */
-  .lesson-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    align-self: flex-start;
-    max-width: 100%;
-    padding: 0;
-    border: none;
-    background: none;
-    color: var(--fg-3);
-    font-family: inherit;
-    font-size: 12px;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .lesson-line:hover {
-    color: var(--fg-1);
   }
 
   .show-more-btn {

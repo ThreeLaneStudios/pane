@@ -30,8 +30,8 @@
   import { buildStreamErrorContent, hasPartialText } from '$lib/utils/streamErrorContent';
   import { decideNavigationAction } from '$lib/utils/navigationDispatch';
   import ChatPanel from './ChatPanel.svelte';
+  import { receiptAnchor } from '$lib/jobReceipt';
   import LessonBar from './LessonBar.svelte';
-  import { helpTour } from '$lib/stores/helpTour';
   import { sessionStore } from '$lib/stores/sessionStore';
   import { openSessionRecord, syncOpenSessionRecord } from '$lib/stores/openSessionRecord';
   import { HOME_PROJECT_ID, refreshSessionGroups } from '$lib/stores/sessionGroups';
@@ -146,17 +146,6 @@
   let messages = $derived(
     allMessages.filter(m => m.thread_id === $activeChatThreadId)
   );
-
-  // #1304: in the tour's session, every lesson before the current one is drawn as its title line.
-  let lessonLines = $derived.by(() => {
-    const tour = $helpTour.tour;
-    if (!tour || tour.session_id !== $activeChatThreadId) return undefined;
-    return new Map(
-      tour.lessons
-        .filter((l) => l.number < tour.lesson_number)
-        .map((l) => [`help-${tour.session_id}-${l.id}`, `Lesson ${l.number}, ${l.title}`])
-    );
-  });
 
   /**
    * #1304: shows the lesson `help_tour_next` saved, without reloading (that would reset paging).
@@ -884,7 +873,17 @@
     }
     
     messageOffset += 50;
-    const olderMessages = await api.getChatMessages(threadId, 50, messageOffset);
+    let olderMessages: ChatMessage[];
+    try {
+      olderMessages = await api.getChatMessages(threadId, 50, messageOffset);
+    } catch (e) {
+      // #1330: a lesson click can be tried again, and must not skip the page that failed.
+      if (get(receiptAnchor)?.lesson) {
+        messageOffset -= 50;
+        loadingOlder = false;
+      }
+      throw e;
+    }
     olderMessages.reverse(); // DB returns DESC, display needs ASC
     
     if (olderMessages.length === 0) {
@@ -1670,7 +1669,6 @@
         ? `Reconnecting… (attempt ${reply.attempt} of 5)`
         : ''}
       {isFreshSession}
-      {lessonLines}
       {jobAwareHint}
     >
       {#snippet lessonBar()}

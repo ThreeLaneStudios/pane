@@ -374,54 +374,47 @@ describe('Skip and Finish', () => {
 
 describe('earlier lessons', () => {
   const line = (n: number) => screen.queryByRole('button', { name: `Lesson ${n}, ${TITLES[n - 1]}` });
-  const shown = (n: number) => panel().textContent!.includes(`Lesson ${n} words`);
+  const row = (n: number) => ({ id: rowId(n), thread_id: HELP.id, role: 'assistant', content: `Lesson ${n} words`, created_at: '' });
+  /** The lesson messages drawn, top to bottom. */
+  const open_ = () => Array.from(panel().querySelectorAll('[data-message-id]')).map((e) => e.getAttribute('data-message-id')!);
+  const rows = (...n: number[]) => n.map(rowId);
 
-  it('are one line each, open on a click, and close again', async () => {
+  const everyOpen = (...n: number[]) => {
+    expect(open_()).toEqual(rows(...n));
+    for (const i of n) {
+      expect(count(`Lesson ${i} words`)).toBe(1);
+      expect(line(i), `lesson ${i} has no title line`).toBeNull();
+    }
+  };
+
+  it('every lesson stays open, in order', async () => {
     await show();
-    await waitFor(() => expect(line(2)).not.toBeNull());
-    expect([shown(1), shown(2), shown(3)]).toEqual([false, false, true]);
-    expect(line(3), 'the current lesson is not collapsed').toBeNull();
-    expect(line(2)!.getAttribute('aria-expanded')).toBe('false');
-    await fireEvent.click(line(2)!);
-    expect([shown(1), shown(2)]).toEqual([false, true]);
-    expect(line(2)!.getAttribute('aria-expanded')).toBe('true');
-    await fireEvent.click(line(2)!);
-    expect(shown(2)).toBe(false);
+    await waitFor(() => expect(bar()).not.toBeNull());
+    everyOpen(1, 2, 3);
   });
 
-  it('the lesson just left collapses on Next', async () => {
+  it('every lesson stays open, in order, after Next', async () => {
     await show();
     await fireEvent.click(nextButton()!);
-    await waitFor(() => expect(line(3)).not.toBeNull());
-    expect([shown(3), shown(4)]).toEqual([false, true]);
+    await waitFor(() => expect(bar()!.textContent).toContain('Lesson 4 of 6'));
+    everyOpen(1, 2, 3, 4);
   });
 
-  it('stay collapsed after Skip', async () => {
+  it('every lesson stays open, in order, after Skip', async () => {
     await show();
     await fireEvent.click(skipButton()!);
     await waitFor(() => expect(bar()).toBeNull());
-    expect([shown(2), shown(3)]).toEqual([false, true]);
+    everyOpen(1, 2, 3);
   });
 
-  it('stay collapsed after Finish, and the last lesson stays open', async () => {
+  it('every lesson stays open, in order, after Finish', async () => {
     tour!.number = 6;
-    be.messages[HELP.id] = [1, 2, 3, 4, 5, 6].map((n) => ({ id: rowId(n), thread_id: HELP.id, role: 'assistant', content: `Lesson ${n} words`, created_at: '' }));
+    be.messages[HELP.id] = [1, 2, 3, 4, 5, 6].map(row);
     await show();
     await fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
     await waitFor(() => expect(bar()).toBeNull());
     await settle();
     expect(get(helpTour).tour!.status).toBe('done');
-    expect([1, 2, 3, 4, 5, 6].map(shown)).toEqual([false, false, false, false, false, true]);
-    expect(line(6), 'the last lesson is not collapsed').toBeNull();
-    expect(line(5)!.getAttribute('aria-expanded')).toBe('false');
-    await fireEvent.click(line(5)!);
-    expect(shown(5)).toBe(true);
-  });
-
-  it('are only the tour session own messages', async () => {
-    be.messages[OTHER.id].push({ id: rowId(1), thread_id: OTHER.id, role: 'assistant', content: 'a copy elsewhere', created_at: '' });
-    await show(OTHER);
-    expect(line(1)).toBeNull();
-    expect(panel().textContent).toContain('a copy elsewhere');
+    everyOpen(1, 2, 3, 4, 5, 6);
   });
 });
