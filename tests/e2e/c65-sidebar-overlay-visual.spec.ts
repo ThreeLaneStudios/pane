@@ -7043,6 +7043,8 @@ test.describe('#1217 a job bell', () => {
 
   /** A project board on the Desk, one bell for the target job, and a record of what the rows' animations and the message loads do. */
   async function boardWithBell(page: Pg, side: Side925) {
+    // #1348: the job is dated Dec 29, so the clock is pinned: near that day the row says Today or Tomorrow instead.
+    await page.clock.setFixedTime(new Date('2026-12-28T12:00:00-05:00'));
     await startJobs927(page, side, { width: 1400, height: 800 }, ROWS_1217);
     await go925(page, 'board');
     await settled925(page, 'open');
