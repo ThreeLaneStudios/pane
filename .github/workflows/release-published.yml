@@ -1,14 +1,22 @@
 name: Release published
 
-# #1208. Stub.
+# #1208. Step one of starting the release draft. It only records that a public
+# release was published (or that someone ran this by hand). It holds nothing:
+# no permissions, no secret, no Environment, and no checkout. A run for a
+# release event uses the tag's copy of this file, so the work that needs a key
+# is in release-dispatch.yml, which runs from the default branch.
 
 on:
+  release:
+    types: [released]
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
   published:
+    name: Record that a release was published
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - run: echo "stub"
+      - run: echo "A public release was published."

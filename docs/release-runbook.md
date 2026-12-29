@@ -119,6 +119,26 @@ Public release tags (`vX.Y.Z`) stay manual; see below.
    each ecosystem's native architecture label (`amd64` for DEB, `x86_64` for
    RPM).
 
+### The release draft (#1208)
+
+Publishing a public release starts the release notes and posts draft by
+itself. `.github/workflows/release-published.yml` records the publish, then
+`.github/workflows/release-dispatch.yml` starts the "Release draft" workflow
+in the `pane-tester-panel` repository with `to` set to the latest public tag.
+Dev prereleases do not start it. Nothing is merged or posted by itself.
+
+- Both files must be on `main`. The copy of `release-published.yml` that
+  runs on publish is the one at the tag, so a release tagged before that file
+  reached `prod` needs the hand start.
+- If a step of the start fails, the CI Discord channel says `Release draft did not
+  start. Start "Release draft" by hand.`
+- Hand start: in `pane-tester-panel`, Actions, "Release draft", Run workflow.
+  Leave `from` and `to` empty and `rehearsal` unticked. Also use this if
+  nothing arrives within 15 minutes of publishing.
+- To test the chain without publishing: in this repository, Actions, "Release
+  published", Run workflow, on `main`. It starts a draft for the latest public
+  release, which drafts nothing when that release is already on the site.
+
 ## Hotfix path
 
 Fixes always land on `main` first — there is no way to commit directly to
