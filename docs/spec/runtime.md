@@ -842,6 +842,8 @@ Always-on daemon; Telegram, email, Slack or any channel; shell, filesystem or br
 
 ## §36.16 Forward compatibility — Repo Workspace sprint (parked)
 
+> **Superseded (2026-12-29):** §44 (`docs/spec/dev.md`, not built) replaces this outline. Code runs in a rented box, not on the user's machine.
+
 A later sprint gives agents sandboxed code work: a repo connected per project, a git worktree per job, an isolated runner (container or OS sandbox, per platform), GitHub via a scoped API token, and hard consent gates on push and on anything leaving the sandbox. Outline: `docs/spec/future.md` → "Repo Workspace" (added with this spec). Nothing from it is built in §36, but two §36 PRs are shaped so it slots in without a refactor:
 
 - **PR 4 — one tool policy struct.** The offered tool set for a dispatch is computed from a single `ToolPolicy { runtime_type, proactive, tainted, chain_depth, … }` evaluated in one place, not from a chain of `if`s at call sites. The Repo Workspace tools, and #3041's per-session lists, add fields to that struct.
