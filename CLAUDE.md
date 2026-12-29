@@ -5,7 +5,7 @@
 - **Tests are red first.** Commit the failing test before the fix. A check that cannot be shown to fail is not a check.
 - **No journey workarounds for app bugs.** Fix the app. No added waits, sleeps, or retries in `e2e/journeys/`.
 - **Never print or log a secret,** including masked forms.
-- **CHANGELOG.** An entry under `[Unreleased]` is required only when `src/` or `src-tauri/src/` changed (`.github/workflows/spec-first.yml`). Write it for users. An entry with no user-visible effect starts with `internal:`.
+- **CHANGELOG.** An entry under `[Unreleased]` is required only when `src/` or `src-tauri/src/` changed (`.github/workflows/spec-first.yml`). Write it for users. An entry with no user-visible effect starts with `internal:`. A new headline feature ends its entry with `<!-- highlight: Name -->`, and a fix for a way keys, private data, or permissions could be exposed or misused ends with `<!-- security -->`. Neither goes on an `internal:` entry. The rules are Kitteh's, in `.github/prompts/kitteh.md` in `pane-tester-panel`.
 - **Spec.** Core behavioral files need a change under `docs/spec/`, or a `spec-covered-by: #N` line in the PR body that names a merged PR that touched `docs/spec/`. Other changes under `src/`, `src-tauri/src/`, or `src-gateway/src/` need any change under `docs/`, a `spec-skip:` line, or `spec-covered-by:`. The rule and the core file list live in `scripts/check-spec-first.sh`.
 - **Run before pushing:**
   - `pnpm vitest run`
