@@ -1,10 +1,14 @@
 # §44 Dev
 
-> **Status: DRAFT (2026-12-29). Nothing in this section is built.** This is the one spec draft for Dev. It becomes `docs/spec/dev.md` in the docs PR, with ADR-0074 (`adr-0074-dev-extension-draft-2026-12-29.md`) and the exported design frames. Written in the coordination session with Matt from his rulings of Dec 29, 2026. Tracking issue: #405. Milestone: Dev extension (also holds #1291, #1364, #1365, and #1368). §44 and ADR-0074 were checked on Dec 29, 2026: neither is used on `main`, and no pull request is open. Read against `main` at the tip of Dec 29, 2026 (schema version 102).
+> **Status: DRAFT v1 (2026-12-29). Nothing in this section is built.** Written in the coordination session with Matt from his rulings of December 29, 2026. Tracking issue: #405. Milestone: Dev extension (also holds #1291, #1364, #1365, and #1368). Decisions: ADR-0074.
 >
 > §44.1 to §44.7 say what Dev is, record every ruling, and list the screens. §44.8 onward is the technical part. Where it says "not verified," the scope for that piece must check it before any code is written.
 >
-> **Design:** canvas at https://claude.ai/artifact/UwQDacaQV2bWCZJtfHGyb7 (a working copy that may not open for other readers). Example data is made up.
+> **Design:** `docs/design/dev/dev-design.html` (22 large-screen frames and 6 small). The in-repo file is the reference. A working copy that Matt can edit is at https://claude.ai/artifact/UwQDacaQV2bWCZJtfHGyb7, a convenience that may not open for other readers. Every name and amount in the frames is made-up example data. Where a frame and this text disagree, this text wins.
+>
+> **Section ownership:** §44 lives in this file. It amends, by cross-reference only until each piece is built, the sections listed in §44.25.
+>
+> **What was checked.** The code facts below were read from the source at `95310b2`. The hand test (§44.6) is recorded on #405. GitHub and Fly behaviour was read from their docs, not run.
 
 ## 44.1 What Dev is
 
@@ -12,13 +16,13 @@ Dev is a paid extension for Pane. It lets a person have their agents build a sof
 
 It is aimed first at people who have an idea and are not professional developers, and it also gives a developer a place to write code by hand.
 
-The user adds Dev, and a Dev button appears in the left menu. Clicking it opens the board on the Desk, beside the chat. Three things sit behind it:
+The Dev button is in the left menu in every build, and once Dev is unlocked it opens the board on the Desk, beside the chat. Three things sit behind it:
 
 - **A box.** A rented cloud machine where the code is built and tested. Nothing runs on the user's own machine, and Pane's rule that agents cannot leave the Pane folder is unchanged.
 - **A code host.** Where the code, issues, pull requests, and checks live. GitHub first.
 - **A crew.** One agent that plans and hands out work, one that builds, and one that audits.
 
-Dev is built after Books (§43) and reuses the extension framework and the license key that Books carries (#1336).
+Dev is built after Books (§43) and reuses the extension framework and the license key that Books carries (Books build pieces 2 and 20, §43.24; #1336 is piece 2).
 
 ## 44.2 What Dev does
 
@@ -45,7 +49,7 @@ Dev is built after Books (§43) and reuses the extension framework and the licen
 - **View changes** shows the changed files with a plain-words line on what each change does.
 - **Send back** puts the pull request into the chat box as a tag. The user types what is wrong. Pane posts those words on the pull request as a comment, and the agent fixes it on the same branch.
 - **From others.** A pull request that Pane's agents did not make sits in its own group. It is not audited or previewed until the user presses "OK to check" on it, and its box is given none of the repo's secrets. A new push needs a new OK.
-- **Merge** asks the user to sign in to the code host as themselves the first time in a session. After that it merges from Pane.
+- **Merge** asks the user to sign in to the code host as themselves the first time after Pane is opened. After that it merges from Pane.
 
 **Code**
 - A file list, an editor with tabs, and a terminal that can be resized. The terminal has two tabs: the user's own, and the agent's, which is read only.
@@ -56,7 +60,7 @@ Dev is built after Books (§43) and reuses the extension framework and the licen
 - First run is one page with four steps, one open at a time: where the code runs, the code host, the crew, and the first repo. Both sign-ins happen on the step itself, with no trip to Settings. The code-host sign-in shows a short code that the user types on GitHub.
 - Crew: for each of the three jobs the user picks one of their own agents or a template, or creates a new agent.
 - Repos: each repo has a list of library sites the box may download from, and a list of secrets the box is given.
-- **Start a new project:** the user gives a name and what they are building, then does four steps on the code host that Pane checks and ticks off: create the repo, install the "Pane Dev" app on it, invite the connected account, and protect the main branch. The agent then writes the starting files, the checks, and a starter rules doc as a first pull request.
+- **Start a new project:** the user gives a name and what they are building, then does four steps on the code host that Pane checks and ticks off: create the repo with a README, so it has a main branch, install the "Pane Dev" app on it, invite the connected account, and protect the main branch. The agent then writes the starting files, the checks, and a starter rules doc as a first pull request.
 - **Connect a repo you have:** the user installs "Pane Dev" on the repo, invites the connected account, and picks the repo. Pane fills the board and says what is missing.
 - A workspace is one product. It holds one repo, or several that belong together, and has its own sessions and memory.
 
@@ -77,11 +81,11 @@ All by Matt on Dec 29, 2026.
 | Code host | Also an adapter. GitHub now. Others in this milestone only if their setup is the same and the GitHub work can be reused. |
 | Accounts | One code-host account is connected to Pane. Pane offers no second connection. Which account it is is the user's choice: Pane says they should connect an account made for their agents, as Matt does for Pane's own development, and does not require it. |
 | Owner rights | When the connected account has owner rights on a repo, Pane says once that its agents work through that account and recommends a separate one, with "Keep this one" and "Switch account". A recommendation, not a block. |
-| Merging from Pane | The user's own account is let into Pane for merging only, and never as a connection agents work through. The first time the user presses Merge in a session, they sign in to the code host as themselves. Pane gets a short-lived pass that only the Merge button can use. It is never saved, never offered to an agent as a tool, and never sent to the box, and it is gone when Pane closes. A user who skips the sign-in gets "Merge on GitHub", which takes them to that pull request's page in the browser. |
+| Merging from Pane | The user's own account is let into Pane for merging only, and never as a connection agents work through. The pass may belong to the connected account, when that account is the user's own. Pane refuses only a pass for an account that cannot merge in that repo, and then offers "Merge on GitHub". The pass stays separate from the stored connection sign-in, and no tool reaches either. The first time the user presses Merge in a session, they sign in to the code host as themselves. Pane gets a short-lived pass that only the Merge button can use. It is never saved, never offered to an agent as a tool, and never sent to the box, and it is gone when Pane closes. A user who skips the sign-in gets "Merge on GitHub", which takes them to that pull request's page in the browser. |
 | GitHub sign-in | Through one GitHub App, "Pane Dev", that Matt registers once (#1368). Users install it on their repo and sign in with a short code typed on GitHub. Dev talks to GitHub's own API, not to its hosted MCP service, so #1364 and #1365 do not block Dev. |
 | Fly sign-in | Dev talks to Fly's Sprites API. Whether the browser sign-in used in the hand test works there is checked in the first build piece. If not, the user pastes a Fly token. |
 | Carrying the code | Pane carries the code into the box and makes the commit itself. The box never holds a code-host sign-in. |
-| Start a new project | Done on the code host, with Pane guiding and checking. Four steps: create the repo, install "Pane Dev" on it, invite the connected account, and protect the main branch (GitHub's branch protection). Pane accepts the invitation, finds the repo, checks each step, and ticks it off itself. The project cannot start until main is protected, except on a repo where GitHub does not offer it (next row). The agent walks the user through any step in the chat. Pane holds no owner rights. The window asks for a name and what is being built, with no "kind" field: the agent works that out and says so in its first plan. A one-button version that does the steps in Pane can come later if users stumble. |
+| Start a new project | Done on the code host, with Pane guiding and checking. Four steps: create the repo with a README, so it has a main branch, install "Pane Dev" on it, invite the connected account, and protect the main branch (GitHub's branch protection). Pane accepts the invitation, finds the repo, checks each step, and ticks it off itself. The project cannot start until main is protected, except on a repo where GitHub does not offer it (next row). To start, protected means that changes arrive only by pull request (and, on a personal repo, with the one required approval). Required status checks are not needed to start. After the first pull request is merged, Pane reports "required checks" as missing, and the agent walks the user through adding them. The agent walks the user through any step in the chat. Pane holds no owner rights. The window asks for a name and what is being built, with no "kind" field: the agent works that out and says so in its first plan. A one-button version that does the steps in Pane can come later if users stumble. |
 | Free private repos | GitHub does not offer branch protection on a private repo with its free plan. Dev allows such repos. Pane says so plainly and relies on its own guard: the box holds no code-host sign-in, and Pane pushes only to agent branches. |
 | Connect a repo you have | The user installs "Pane Dev" on the repo, invites the connected account, and picks the repo in Pane. The board fills with its issues, pull requests, labels, and milestones. Pane says what is missing: no checks (the agent can add them), main not protected, or no rules doc (the agent writes a starter one). The agent reads the code first, posts what it learned, and changes nothing. |
 | Pull requests from others | Not audited or previewed until the user presses "OK to check" on that commit, and then in a box with none of the repo's secrets. |
@@ -118,7 +122,7 @@ All by Matt on Dec 29, 2026.
 | Running checks on GitHub (#1291) | Not the plan. Users must be able to use private models. |
 | Order of work | Define, design, spec and decision record, scope, then dev. No dev has been approved. |
 
-Decided in this draft, for Matt to overturn if wrong: Dev sessions cannot write notes, and other jobs in a Dev session are read only (§44.19).
+Also decided: Dev sessions cannot write notes, and other jobs in a Dev session are read only (§44.19).
 
 ## 44.4 Not in the first version
 
@@ -130,7 +134,7 @@ The user's own machine as a box, a second box provider, code hosts other than Gi
 - **Secrets given to the box can be read by the agent,** and so by the model provider. Everywhere else in Pane, agents never see secrets.
 - **The box and the model are billed by their providers.** The $99 is not the whole cost. The unlock page says so.
 - **A preview link is on the open internet** while it runs.
-- **The merge pass is kept from agents by Pane's own code,** not by the code host. It is one small path, and it must be built and tested as a safety rule.
+- **The merge pass is kept from agents by Pane's own code,** not by the code host. It is one small path, and it must be built and tested as a safety rule. When the connected account is the user's own, "only the user merges" is held by Pane's code alone.
 - **On a free private GitHub repo, GitHub does not protect main.** Pane's own guard is the only one there.
 - **Pane cannot control the provider's environment,** only what it puts in the box.
 - **Code and issues go to whichever model provider the agent uses.**
@@ -154,7 +158,9 @@ Other findings: Fly labels every changing tool as Deletes, which blocks all back
 
 **The frames are the design.** Large screen: 1 Board; 2 Milestone picker open; 3 New issue; 4 New milestone; 5 Pull requests, with "From others"; 6 View changes; 7 Send back, in the chat; 8 Code; 9 A card being worked on; 10 A card waiting for go; 11 Setup: box, code host, and crew; 12 Setup, scrolled down: repos and secrets; 13 Start a new project; 14 When something goes wrong; 15 Code: the agent's branch, read only while it works; 16 Before it is unlocked; 17 to 19 First run, steps 1 to 3; 20 The empty board; 21 Sign in to merge; 22 Connect a repo you have. Small screen (1280 by 800, chat closed to a strip): Board, Pull requests, Code, a card, Setup, and the unlock page.
 
-**One frame may still change:** 17, if the check in §44.11 shows Fly needs a pasted token.
+"Add a box" and "Add a code host" (frame 11 and small Setup) are drawn and not built in the first version (§44.3, §44.4).
+
+**One frame may still change:** 17, if the check in §44.11 shows Fly needs a pasted token. Frame 17 also says "Pane asks only for permission to make, run, and remove its own boxes." That is not verified (§44.11).
 
 **Rules for what is not drawn:** long pages scroll inside the Desk; a tab with nothing in it yet says how to start, as frame 20 does; the chat in the first-run frames is empty on a real first run.
 
@@ -183,7 +189,7 @@ Dev reuses the framework and the key that Books carries (§43.7 and §43.8). Boo
 - **Locked:** the `dev` view shows the unlock page (frame 16) and nothing else. No Dev tool is offered to any agent, and no Dev command answers except the unlock ones.
 - **Key:** the same signed key as Books, with product `dev`. One key for one machine, checked offline. A Books key does not unlock Dev.
 - **Code placement:** Rust in `src-tauri/src/dev/`, frontend in `src/lib/dev/`, each with the same separate license file the Books folders carry.
-- **Outside this repository:** a checkout page for Dev and the `dev` product in the key service. No refund wording.
+- **Outside this repository:** a checkout page for Dev and the `dev` product in the key service. The new-key page (§43.8) takes product `dev` too. No refund wording.
 
 ## 44.10 Places, sessions, and tools
 
@@ -212,14 +218,14 @@ One Rust trait, `Runner`, with six operations and one adapter for each provider.
 1. **Rules before content.** `set_network_rules` runs straight after `create_box`, before any file is written or any command runs. A box whose rules could not be set is destroyed and the job does not start.
 2. **Default deny.** The allowed list is the repo's library sites and nothing else. The code host is not on it (§44.12).
 3. **One box for one purpose.** A job, a preview, and the user's Code tab each get their own box.
-4. **Boxes are tracked.** Every box has a row in `dev_boxes`. On app start, and when a job ends in any way, a box whose purpose has ended is destroyed.
+4. **Boxes are tracked.** Every box has a row in `dev_boxes`. On app start, and when a job ends in any way, a box whose purpose has ended is destroyed. Every way a job can end saves first when the box can be reached (§44.15), and then destroys the box.
 5. **Output is capped and untrusted.** A command's output is cut at 50,000 characters with a note, as §41.4 does for tool results, and it taints the turn (§44.19).
 6. **An adapter never falls back.** If the provider cannot be reached, the job fails with a plain reason. Nothing runs on the user's machine.
 
 **The Fly adapter** talks to the Sprites REST API at `https://api.sprites.dev/v1`, not to Fly's hosted MCP service. The hand test showed why: the hosted service labels every changing tool as Deletes, and its address changed with stale docs.
 
 - **Sign-in: browser if it works, a pasted token if not.** Fly documents a bearer token made on its dashboard for the Sprites API, and documents browser sign-in only for its CLI and its MCP service. Matt signed in to the MCP service through Pane's browser sign-in in the hand test. **Not verified:** whether a pass from that browser sign-in is accepted by the Sprites API. Piece 2 checks it. If it is, frame 17 stays as drawn. If not, the user makes a Sprites token on Fly's dashboard and pastes it into Pane, and frame 17 changes.
-- **The token lives in the secrets store** (§41.1) as an `api_key` bound to `https://api.sprites.dev`, and only `secrets::with_secret` reads it. Nothing in the secrets store changes for this.
+- **The token lives in the secrets store** (§41.1) as an `api_key` bound to `https://api.sprites.dev`, and only `secrets::with_secret` reads it. Piece 5 adds a way for app code to bind a secret to an address with no connection row, and piece 6 uses it. This amends §41.1 and ADR-0071.
 - **No connection row.** The runner is not an MCP connection, so it has no tool labels and no background-jobs switch.
 - **Commands** run over the exec endpoint. `tokio-tungstenite` and `reqwest` are already in `Cargo.toml`.
 - **Not verified:** the exact endpoints for files and exec; whether a token can be limited to boxes Pane made; whether destroyed boxes count against a plan's limit (Fly's free plan allows 3 Sprites, and the hand test saw a cap that counted every Sprite ever made). If they do, the adapter keeps a small number of boxes and restores each to a clean checkpoint in place of making new ones. The trait does not change.
@@ -232,7 +238,7 @@ One Rust trait, `CodeHost`, with one adapter for each host. GitHub is the only a
 
 - **In:** app code downloads the branch as an archive from the code host, writes it into the box, and records a baseline there.
 - **Out:** when a job submits, app code asks the box which files changed, reads them, and creates the commit on the code host itself.
-- **Why:** an agent runs code in the box, so it can read anything in the box. A sign-in kept there could push to any branch, and on a personal repo it could merge. With no sign-in in the box, the only path from an agent to the code host is Pane's own submit function.
+- **Why:** an agent runs code in the box, so it can read anything in the box. A sign-in kept there could push to any branch, and on a personal repo it could merge. With no sign-in in the box, the only path for code from an agent to the code host is Pane's own submit function. Agents also post issues and comments (§44.20).
 - **The push guard.** That function writes only to a branch under `agent/` that Pane made for that card. It refuses the default branch and every other branch. User commits from the Code tab go to the user's own branch and never to the default branch.
 - **Cost:** a large repo moves through the user's machine at the start of each job. **Not measured.** The scope sets a size limit and tests it on Pane's own repo.
 
@@ -242,10 +248,10 @@ One Rust trait, `CodeHost`, with one adapter for each host. GitHub is the only a
 - **Why an App and not a plain OAuth sign-in:** an App's passes expire after 8 hours, carry only the rights the App asks for, and reach only repos the App was installed on. A plain OAuth sign-in with the `repo` scope reaches every repo the account can, and does not expire.
 - **The App asks for:** contents (read and write), pull requests (read and write), issues (read and write), commit statuses and checks (read), and workflows (write, so an agent can add checks).
 - **One setup step for each repo:** its owner installs "Pane Dev" on it.
-- **The connected account's sign-in** is kept in the secrets store as an `oauth` secret bound to `https://api.github.com`. **Not verified:** that §41.5's refresh code can be reused for a sign-in that is not an MCP connection.
+- **The connected account's sign-in** is kept in the secrets store as an `oauth` secret bound to `https://api.github.com`. It has no connection row: piece 5 adds a way for app code to bind a secret to an address with no connection row, and piece 6 uses it. This amends §41.1 and ADR-0071. **Not verified:** that §41.5's refresh code can be reused for a sign-in that is not an MCP connection.
 - **Not verified, each by a run on a real repo:** that a pass for an invited account reaches a repo the App is installed on; creating a commit through the API with such a pass; accepting a repo invitation with one; the exact rights a merge needs.
 
-**Reading whether main is protected.** GitHub's docs say anyone with read access can view a repo's rulesets, so the connected account can check. Pane looks for: changes arrive only by pull request, and status checks are required. On a personal repo it also looks for one required approval, because a collaborator there can merge pull requests, and nobody can approve their own. The owner still merges, since GitHub lets a personal repo's owner merge without an approval. **Not verified by a run.** Repos protected with GitHub's older branch protection may not be readable this way.
+**Reading whether main is protected.** GitHub's docs say anyone with read access can view a repo's rulesets, so the connected account can check. Pane looks for: changes arrive only by pull request, and status checks are required. On a personal repo it also looks for one required approval, because a collaborator there can merge pull requests, and nobody can approve their own. The owner still merges, since GitHub lets a personal repo's owner merge without an approval. To start a new project, Pane looks for changes arriving only by pull request (and, on a personal repo, the one required approval). Required status checks are not needed to start. After the first pull request is merged, Pane reports "required checks" as missing, the same way Connect a repo reports what is missing, and the agent walks the user through adding them. **Not verified by a run.** Repos protected with GitHub's older branch protection may not be readable this way.
 
 **A free private repo cannot be protected.** GitHub's docs give protected branches and rulesets to public repos on the free plan, and to private repos only on paid plans. Dev allows such a repo (§44.3): the "protect main" step is shown as not available on this plan, and the project can start.
 
@@ -256,10 +262,9 @@ One Rust trait, `CodeHost`, with one adapter for each host. GitHub is the only a
 - **The merge pass** is a second device-flow sign-in to the same GitHub App, by the user's own account.
 - **It lives in memory only:** one value in the app's process, never written to disk, the keychain, the database, a log, or a backup. The refresh token GitHub sends with it is thrown away at once. It ends when Pane quits or after 8 hours.
 - **One command uses it:** `dev_merge_pull_request`, a Tauri command the frontend calls when the user presses Merge. It is not a tool, and no tool-dispatch file may name it or the function behind it. A source-derived test pins that, as §41.7 does for its commands.
-- **Pane checks who signed in.** If the pass belongs to the connected account, or to an account that cannot merge in that repo, Pane says so and offers "Merge on GitHub".
+- **Pane checks who signed in.** The pass may belong to the connected account. Pane refuses only a pass for an account that cannot merge in that repo, and then offers "Merge on GitHub". The user still signs in for the pass and presses Merge. The pass stays separate from the stored connection sign-in, and no tool reaches either.
 - **The merge names the commit.** The call carries the commit the user was shown, so a push that lands between looking and pressing cannot be merged by accident.
 - **Before the button is live,** app code has seen the checks pass and the audit pass on that same commit.
-- **One rule to share.** A button the user presses is a different thing from an agent acting. The Merge button here and the Send button in Books (§43.15) should be built on the same rule.
 
 ## 44.14 Data
 
@@ -299,6 +304,10 @@ App code runs the flow. Agents do the work inside each step and cannot change th
 - **A receipt, not a wake.** When a step ends, a short receipt goes into the session it started from (§36.8). The planning agent is not woken to act.
 - **Not verified:** that app code can make a job for a chosen agent outside the crew gate of §36.17 without a change to `create_job`.
 
+**Go by button.** On Start (§44.21), app code makes a "Set up the project" issue and card. The button press is recorded as the go for it, and shows in the chat and on the issue, as any Go does. The first pull request is built on that card's `agent/` branch. The same holds for "Have my agent add checks" on Connect a repo: app code makes an issue and card, and the button press is the go.
+
+**When a job ends early.** When a job stops at a limit, fails, or the user presses "Stop work", and the box can still be reached, app code saves the changed files to the agent's branch as one commit, through the same submit path and push guard, and then destroys the box. It does not start checks handling or an audit round, and it does not count as a round.
+
 **When Pane was closed.** Today a job left running by a closed app becomes failed, with "Pane closed while this job was running" (§36.3.3). Dev adds one rule: on the next start, app code destroys that job's box and starts the same step again from the branch as last submitted. Work that was in the box and not submitted is lost. It does this once for a step, and the activity list shows both lines. **Not verified:** how a sleeping machine shows up to a running job.
 
 ## 44.16 Preview and pull requests from others
@@ -332,7 +341,7 @@ This is the one change to the secrets store, and it needs an amendment to ADR-00
 ## 44.19 Safety rules
 
 1. **What is untrusted:** command output, file contents from a repo, issue and pull request text, comments, and check logs. All of it is delimited as untrusted and taints the turn, with the workspace as the source (the source set §41.7 added).
-2. **Dev tools are confined by what they can do, not by what the turn read.** A Developer has to read the repo and then submit, so the same-source rule of §41.7 would stop all work. The guard is that no Dev tool can do anything outside the list in §44.20.
+2. **Dev tools are confined by what they can do, not by what the turn read.** A Developer has to read the repo and then submit, and §41.7's rule is for connection tools: a rule like it would stop a Developer that had also read a web page or an attachment. The guard is that no Dev tool can do anything outside the list in §44.20.
 3. **Existing gates are unchanged.** In a tainted turn the tools that change existing Pane data are refused, and a connection tool that acts is refused when the turn read from the workspace.
 4. **Build and audit jobs are offered no connection tools.**
 5. **Any other job in a Dev session** (a scheduled job or a check-in) is offered Dev's read tools only.
@@ -348,13 +357,14 @@ Offered only as §44.10 says.
 - **Build and fix jobs:** `dev_run`, `dev_box_read_file`, `dev_box_write_file`, `dev_note`, `dev_submit`.
 - **Audit jobs:** `dev_run` and `dev_box_read_file` in the Auditor's own box, and `dev_report_audit`.
 
-**What only the user can do, with no tool for it:** merge, press Go, send back, stop work, open a preview, press "OK to check", add or remove a label, close an issue, and everything in rule 6 of §44.19.
+**What only the user can do, with no tool for it:** merge, press Go, send back, stop work, open a preview, press "OK to check", press Start on a new project, press "Have my agent add checks", add or remove a label, close an issue, and everything in rule 6 of §44.19.
 
 ## 44.21 Starting and connecting a project
 
-- **Start a new project** (frame 13): the user creates the repo, installs "Pane Dev" on it, invites the connected account, and protects main. Pane accepts the invitation, finds the repo, and checks each step. Then one build job makes the first pull request: starting files, the checks, `.pane/dev.json`, and the rules doc.
+- **Start a new project** (frame 13): the user creates the repo with a README, so it has a main branch, installs "Pane Dev" on it, invites the connected account, and protects main. Pane accepts the invitation, finds the repo, and checks each step. To start, Pane looks for changes arriving only by pull request (and, on a personal repo, the one required approval, §44.12). Required status checks are not needed to start. After the first pull request is merged, Pane reports "required checks" as missing, the same way Connect a repo reports what is missing, and the agent walks the user through adding them.
+  On Start, app code makes a "Set up the project" issue and card. The button press is recorded as the go for it, and shows in the chat and on the issue, as any Go does. Then one build job makes the first pull request on that card's `agent/` branch: starting files, the checks, `.pane/dev.json`, and the rules doc.
 - **Starter labels** (bug, feature, and P0 to P2) are made by app code through the connected account. GitHub lets a collaborator make labels.
-- **Connect a repo** (frame 22): the same install and invitation. Pane fills the board and reports what is missing. "Read the code first" is a planning job with read tools only, which posts what it learned.
+- **Connect a repo** (frame 22): the same install and invitation. Pane fills the board and reports what is missing. "Read the code first" is a planning job with read tools only, which posts what it learned. For "Have my agent add checks", app code makes an issue and card, and the button press is the go.
 - **The rules doc** is `AGENTS.md` at the repo's root. It holds the project's own instructions for agents: how to run the tests, its conventions, and what to leave alone. Pane keeps no copy. The Developer's and the Auditor's briefs tell them to read it first when it is there.
 - **Templates:** the Developer and Auditor Souls already written (#1288) show in the template dropdown once Dev is unlocked.
 
@@ -366,9 +376,9 @@ Dev uses Pane's notification system (§36.7) for three things: a pull request is
 
 - **Two fakes:** a fake runner and a fake code host, so every flow runs in CI with a made-up repo and no network.
 - **The push guard:** a submit to the default branch, to another card's branch, and to a branch Pane did not make are all refused, with a mutation that removes the guard.
-- **The merge pass:** no tool-dispatch file names the merge command; the pass is written nowhere; a pass for the connected account is refused; a merge names the commit shown.
+- **The merge pass:** no tool-dispatch file names the merge command; the pass is written nowhere; a pass for an account that cannot merge is refused; a merge names the commit shown.
 - **Rules before content:** a box whose rules were not set never receives a file or a command.
-- **Boxes:** every way a job can end destroys its box; a box left by a closed app is destroyed at start.
+- **Boxes:** every way a job can end saves first when the box can be reached, then destroys its box; a box left by a closed app is destroyed at start.
 - **The flow:** no hand-off before Go; a job cannot start work; the Auditor is never the Developer; three failed rounds stop the card; send back starts the count again.
 - **Pull requests from others** are never audited or previewed without the user's OK for that commit, and their boxes are given no secrets.
 - **Places:** no Dev tool is offered in Home, a project, or Books, or while Dev is locked.
@@ -386,27 +396,39 @@ One issue each. Kitteh sets the pull requests for each piece. A piece marked sen
 | 2 | The checks in §44.27, run by hand on a real repo and a real Fly account, with the results recorded on #405 |
 | 3 | Dev as an extension: registry row, the `dev` Desk view, and the locked page (after Books pieces 2 and 20) |
 | 4 | Dev as a place: sessions, the tool filter, and the tables (sensitive) |
-| 5 | The runner: the trait, the fake, and the Fly adapter |
-| 6 | The code host: the trait, the fake, the GitHub adapter's sign-in and read side, and the cache |
+| 5 | The runner: the trait, the fake, and the Fly adapter (sensitive) |
+| 6 | The code host: the trait, the fake, the GitHub adapter's sign-in and read side, and the cache (sensitive) |
 | 7 | Setup: first run, Dev settings, crew, repos, and library sites |
 | 8 | Board, milestone picker, New issue, and New milestone |
-| 9 | The flow: plan, Go, hand-off, the box tools, submit with the push guard, the card, and the activity list |
-| 10 | Audit, rounds, the stop after three, notifications, and the messages |
+| 9 | The flow: plan, Go, hand-off, the box tools, submit with the push guard, the card, and the activity list (sensitive) |
+| 10 | Audit, rounds, the stop after three, notifications, and the messages (sensitive) |
 | 11 | Pull requests, View changes, Send back, and "From others" |
 | 12 | The merge pass and Merge (sensitive) |
 | 13 | Start a new project and Connect a repo |
 | 14 | Preview |
 | 15 | The Code tab: editor, terminal, the user's box, and commits |
 | 16 | Box secrets, with the ADR-0071 amendment (sensitive) |
-| 17 | Picking up after Pane was closed |
-| 18 | The `dev` key, the unlock page, and the two templates |
+| 17 | Picking up after Pane was closed (sensitive) |
+| 18 | The `dev` key, the unlock page, and the two templates (sensitive) |
 | 19 | Small-screen pass and the journeys |
 
 Pieces 3 to 12 give a loop Matt can run from an issue to a merge. Outside this repository: the Dev checkout page and key product, two docs pages (making an account for your agents, and publishing your app), and registering the "Pane Dev" GitHub App (#1368), which only Matt can do.
 
-## 44.25 Changes to other sections, in the docs PR
+## 44.25 Changes to other sections
 
-`ui-layout.md` §3 (a second extension icon); `home-views.md` §42.3 (the `dev` Desk view) and §42.8 (a fourth kind of place); `runtime.md` §36.3 (jobs made by the Dev flow, and picking up after a close) and §36.16 (this section replaces the parked outline); `future.md` (the Repo Workspace outline is marked as superseded by §44); `mcp-and-secrets.md` §41.1 and §41.3 (the `box_env` kind, with piece 16) and §41.7 (the workspace as a taint source); `ai-integration.md` §4 (tools offered by place); `docs/security/threat-model.md` with each build PR that makes a line true; and the spec README index and decision log.
+§44 amends these by cross-reference only. The pull request that builds a piece adds its note.
+
+| Section | Change | Piece |
+| --- | --- | --- |
+| `ui-layout.md`, "App Shell Responsive Breakpoints" (`:192`) | A second extension icon | 3 |
+| `home-views.md` §42.3 (`:59`) | The `dev` Desk view | 3 |
+| `home-views.md` §42.8 (`:169`) and §42.9 (`:197`) | A fourth kind of place; Home and project sessions cannot read Dev | 4 |
+| `runtime.md` §36.3 (`:161`) | Jobs made by the Dev flow; picking up after a close | 9, 17 |
+| `runtime.md` §36.7 (`:500`) | Dev's notifications | 10 |
+| `mcp-and-secrets.md` §41.1 and §41.3 (`:38`, `:99`) | Binding with no connection; the `box_env` kind | 5 and 6; 16 |
+| `mcp-and-secrets.md` §41.7 (`:213`) | The workspace as a taint source | 9 |
+| `ai-integration.md` §4 (`:23`) | Tools offered by place | 4 |
+| `docs/security/threat-model.md` | Each line when it is true (as §41.10 does) | each build PR |
 
 ## 44.26 What this replaces
 
@@ -415,6 +437,14 @@ The parked Repo Workspace outline (`future.md`, 2026-10-25) had the code in a fo
 ## 44.27 Not verified, checked, and sources
 
 **Not verified** (each is named where it applies; piece 2 of the build order checks them): whether Fly's browser sign-in works for the Sprites API; the Sprites endpoints for files and exec; limiting a Fly token; whether destroyed Sprites count against a plan; the size of repo that can be carried through Pane; a GitHub App pass for an invited account; commits through the API; accepting an invitation; the rights a merge needs; reading protection set with GitHub's older branch protection; the protection recipe on a personal repo; reusing §41.5's refresh code; making jobs outside the crew gate; a sleeping machine; whether an agent can do real work on a real repo in the box; and the whole preview path.
+
+Left open, for the scope of the piece named:
+
+- **9 and 10:** each build and audit job rings the existing `job_done` bell (§36.7) and shows on the Jobs page with Run now and Edit. Are Dev jobs quiet and locked?
+- **11:** frame 14 offers to bring a branch up to date with main. Carrying an archive (§44.12) has no way to merge main in.
+- **12:** a repo with no checks. Does Merge ever unlock?
+- **14 and 16:** do preview and audit boxes get the repo's secrets? A preview link can be public.
+- **15:** frame 8 draws Run tests, Commit, and Open pull request. §44.17 does not say how the user's branch is made, or whether that pull request is audited.
 
 **Checked on 2026-12-29:** §44 and ADR-0074 are free on `main`. Protected branches and rulesets are for public repos on GitHub's free plan and for private repos on paid plans. Anyone with read access can view a repo's rulesets. A collaborator on a personal repo can push and can merge pull requests. A GitHub App's user pass expires after 8 hours, carries only the rights both the user and the App have, and can be obtained by device flow. The Sprites API takes a bearer token made on Fly's dashboard. Fly bills Sprites by use, stops a Sprite that passes a spend limit, and enforces network rules outside the box.
 
