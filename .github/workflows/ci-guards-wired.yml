@@ -52,3 +52,9 @@ jobs:
       # tested here, on the pull request's own code. Needs git and PyYAML.
       - name: Run the screen test workflow tests
         run: bash scripts/tests/visual-regression/run-tests.sh
+
+      # #1208. release-published.yml and release-dispatch.yml run only after a
+      # release is published, so their shape and shell are tested here, on the
+      # pull request's own code. Needs PyYAML (installed above).
+      - name: Run the release draft start tests
+        run: bash scripts/tests/release-dispatch/run-tests.sh

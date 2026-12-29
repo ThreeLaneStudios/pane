@@ -1,0 +1,14 @@
+name: CI - Release Dispatch
+
+# #1208. Stub.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release-dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "stub"

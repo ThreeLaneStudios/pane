@@ -1,0 +1,14 @@
+name: Release published
+
+# #1208. Stub.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  published:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "stub"
