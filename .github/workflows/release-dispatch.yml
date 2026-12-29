@@ -1,0 +1,87 @@
+name: CI - Release Dispatch
+
+# #1208. Step two of starting the release draft. After "Release published"
+# succeeds, this reads the latest public release of this repository and starts
+# the "Release draft" workflow with `to` set to that tag. It only starts the
+# draft: nothing about how a release is built or published is changed.
+#
+# workflow_run runs THIS file from the default branch, so a tag or a branch
+# cannot edit it. It takes nothing from the run that triggered it beyond the
+# conditions below. The tag is read with the workflow's own token and must be
+# vX.Y.Z. Only then is a dispatch-only app token (Actions: write on one
+# repository) made from the secrets of the `kitteh-dispatch` Environment (main
+# only). Tests: scripts/tests/release-dispatch/.
+
+on:
+  workflow_run:
+    workflows: [Release published]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  release-dispatch:
+    name: Start the release draft
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/release-published.yml' &&
+      (github.event.workflow_run.event == 'release' ||
+      github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: kitteh-dispatch
+    steps:
+      # No ref given: for workflow_run this is the default branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read the latest public release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The latest release tag is not vX.Y.Z; not starting a draft." >&2
+            exit 1
+          fi
+          echo "[release-dispatch] latest public release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Mint a dispatch-only token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.KITTEH_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.KITTEH_DISPATCH_PRIVATE_KEY }}
+          owner: ThreeLaneStudios
+          repositories: pane-tester-panel
+          permission-actions: write
+
+      - name: Start the release draft
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "starting the release draft for $TAG"
+          gh api -X POST \
+            repos/ThreeLaneStudios/pane-tester-panel/actions/workflows/release.yml/dispatches \
+            -f ref=main \
+            -f "inputs[to]=$TAG" \
+            -f "inputs[rehearsal]=false"
+
+      - name: Say that the draft did not start
+        if: failure()
+        env:
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+        run: |
+          cat > discord-payload.json <<'JSON'
+          {"content": "Release draft did not start. Start \"Release draft\" by hand.", "allowed_mentions": {"parse": []}}
+          JSON
+          bash scripts/ci/post-discord-webhook.sh discord-payload.json
