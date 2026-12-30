@@ -3,6 +3,7 @@
 **Status:** Proposed (Matt, 2026-12-29)
 **Date:** 2026-12-29
 **Author:** Matt Carano (decisions)
+**Amended:** 2026-12-30 (Matt). Decision 1's price and unlock are replaced by a monthly subscription. See Amendment 2026-12-30 at the bottom of the file.
 **Supersedes:** The parked Repo Workspace outline in `docs/spec/future.md` (2026-10-25)
 **Related:** ADR-0064 (web tools, taint), ADR-0068 (Pane runtime), ADR-0071 (MCP client and secrets store, amended by Decision 9 below: box secrets, and a binding with no connection), ADR-0072 (one chat, one Desk), ADR-0073 (Books and the extension framework), §44 (`docs/spec/dev.md`)
 
@@ -18,7 +19,7 @@ If we did not decide: agent code work would arrive as a set of MCP connections w
 
 ## Decision
 
-1. **Dev is a paid extension,** built on the framework and the key that Books carries. $99 once, one key for one machine, no refunds.
+1. **Dev is a paid extension,** on the framework and the subscription check it shares with Books (ADR-0073). $10 a month, its own subscription, through Stripe, with an online check. No refunds and no free trial, on any number of computers. When the subscription ends Dev locks (ADR-0073, Decision 4). Dev is built first.
 2. **Code runs in a rented box, never on the user's machine.** One runner interface with six operations, one adapter for each provider, and Fly.io first. The user's own machine as a box can come later behind the same interface.
 3. **Adapters talk to the providers' own APIs,** not to their hosted MCP services. The same holds for the code host.
 4. **A box starts with every outbound site refused.** Only the library sites the user listed for that repo are allowed, and the rules are set before any code enters the box.
@@ -45,7 +46,7 @@ If we did not decide: agent code work would arrive as a set of MCP connections w
 - Setup has steps on the code host that a non-developer will find hard, above all protecting main.
 - A large repo moves through the user's machine at the start of each job.
 - Work stops when Pane is closed or the machine sleeps.
-- It is a large build: nineteen pieces in this repository, plus a checkout page, two docs pages, and a GitHub App that Matt registers.
+- It is a large build: nineteen pieces in this repository, plus a Stripe product, the Pane API check, two docs pages, and a GitHub App that Matt registers.
 
 ### Risks
 - **Secrets in a box can be read by the agent** and can leak into a pull request, a comment, or a request to an allowed library site. Guard: test keys only, said on screen.
@@ -70,7 +71,11 @@ If we did not decide: agent code work would arrive as a set of MCP connections w
 
 ## References
 
-- Related issues: #405, #1291, #1364, #1365, #1288, #1336, #1368
+- Related issues: #405, #1291, #1364, #1365, #1288, #1336, #1368, #1387, #1401
 - Spec section: §44 (`docs/spec/dev.md`)
 - Design: the Pane Dev canvas (22 large frames and 6 small), in `docs/design/dev/dev-design.html`
 - Related ADRs: ADR-0064, ADR-0068, ADR-0071, ADR-0072, ADR-0073
+
+## Amendment 2026-12-30: a monthly subscription through Stripe
+
+Matt's rulings of Dec 30, 2026, recorded on #405, replace "$99 once, one key for one machine" in Decision 1 with $10 a month through Stripe and an online check (ADR-0073, Decisions 3 and 4; §43.8). The other rulings of that day are in the same two decisions, and Dev has no export button. The Dev checkout page on paneapp.ai and the `dev` product in a key service are not built. This record was still Proposed, so it is changed here and not superseded.
