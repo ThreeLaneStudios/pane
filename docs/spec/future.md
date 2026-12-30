@@ -108,6 +108,8 @@ This requires: persistent agent identity, verifiable work history, reputation sc
 
 > **Status:** PARKED — outline only. Decided in principle 2026-10-25 (Matt). Needs its own spec and ADR after the §36 runtime sprint ships. Depends on §36 spawn, wake-on-complete, job sessions and the tool-policy struct.
 
+> **Superseded (2026-12-29) by §44 (`docs/spec/dev.md`), which is not built.** The outline below is kept as history.
+
 **Goal.** Let Pane agents do code work the way Matt's OC agents do today, without giving them a shell: a connected repo, an isolated place to work, and human consent at the points that matter.
 
 **Shape (eight decisions to confirm at spec time):**
