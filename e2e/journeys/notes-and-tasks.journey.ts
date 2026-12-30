@@ -125,7 +125,7 @@ const steps: JourneyStep[] = [
   {
     name: 'attach-a-file',
     title: `Attach a file.`,
-    caption: `Choose “Attach file” (up to 1 GB), or drag a file onto the note (up to 50 MB). It shows as a card. An audio file set to “Player” keeps playing while you move around.`,
+    caption: `Choose “Attach file” (up to 1 GB), or drag a file onto the note (up to 50 MB). A file shows as a card, and a picture shows in the note. An audio file set to “Player” keeps playing while you move around.`,
     action: async (tauriPage) => {
       await tauriPage.click(MORE);
       // "Attach file" opens the system's file picker, which a script cannot use,

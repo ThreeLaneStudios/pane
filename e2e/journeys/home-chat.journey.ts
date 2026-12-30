@@ -124,6 +124,8 @@ const steps: JourneyStep[] = [
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible(SHEET)).toBe(true);
       expect(await tauriPage.inputValue('[data-testid="ns-name"]')).toBe('Launch marketing');
+      // The whole window, so "New session" and "Home" are not cropped.
+      expect(await tauriPage.isVisible('.app')).toBe(true);
     },
   },
   {

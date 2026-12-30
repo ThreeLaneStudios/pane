@@ -1086,7 +1086,7 @@ mod tests {
                 None,
                 None,
             );
-            new_note(
+            let strategy = new_note(
                 "Launch strategy",
                 "Start with a waitlist, then invite people in small groups.\n\n\
                  Share progress every week.",
@@ -1094,6 +1094,28 @@ mod tests {
                 None,
                 None,
             );
+            // #1410: one older version, dated a day back, so the Version
+            // history step has something that differs from the note to show.
+            {
+                let state = app.state::<DbState>();
+                let conn = state.0.lock().expect("seed_journey_fixture: database lock failed");
+                let version_id = crate::versions::save_version(
+                    &conn,
+                    &strategy.id,
+                    "Start with a waitlist, then open the doors to everyone.\n\n\
+                     Share progress every week.",
+                    "manual_edit",
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: older version failed: {e}"));
+                conn.execute(
+                    "UPDATE note_versions SET created_at = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+                        version_id
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: dating the version failed: {e}"));
+            }
             new_note(
                 "Ideal customer",
                 "A team lead at a small studio who juggles several projects.\n\n\
