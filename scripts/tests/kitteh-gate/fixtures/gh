@@ -6,6 +6,10 @@ Only `gh api [-H ...] <endpoint>` is supported. Endpoints served:
   repos/R/pulls/N/files         changed files (paged)
   repos/R/commits/SHA/statuses  statuses of that exact SHA (paged)
   repos/R/issues/N/events       issue events (paged)
+  repos/R/pulls/N/commits       the PR's commits (paged)
+  repos/R/issues/M/events       events of another issue M: served from
+                   scenario key issue_events[M]; HTTP 410 for M in gone_issues,
+                   HTTP 500 for M in broken_issues, otherwise HTTP 404.
 Optional scenario keys:
   fail_from_page   {"files": 2}: that list endpoint serves pages before 2 and
                    fails (HTTP 500) from page 2 on.
@@ -92,6 +96,20 @@ elif path.startswith(f"{base}/commits/") and path.endswith("/statuses"):
 elif path == f"{base}/issues/{num}/events":
     fail_if("events")
     paged(sc["events"], "events")
+elif path == f"{base}/pulls/{num}/commits":
+    fail_if("commits")
+    paged(sc["commits"], "commits")
+elif path.startswith(f"{base}/issues/") and path.endswith("/events"):
+    other = path[len(f"{base}/issues/"):-len("/events")]
+    if other in sc.get("issue_events", {}):
+        paged(sc["issue_events"][other], "issue_events")
+    for key, message in (("broken_issues", "Server Error (HTTP 500)"),
+                         ("gone_issues", "This issue was deleted (HTTP 410)")):
+        if other in sc.get(key, []):
+            print(f"gh: {message}", file=sys.stderr)
+            sys.exit(1)
+    print("gh: Not Found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
 else:
     print(f"fake gh: unexpected endpoint {path}", file=sys.stderr)
     sys.exit(1)

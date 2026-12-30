@@ -130,6 +130,80 @@ print(f"{len(got)} entries equal the pinned list")
 PYEOF
 then ok "core-paths.sh equals the pinned list of 35 entries, no comments"; else bad "core-paths.sh"; fi
 
+# ---------------------------------------------------------------------------
+# The auto pull request rule (#1404)
+# ---------------------------------------------------------------------------
+echo ""
+echo "auto rule checks"
+if python3 -I - "$GATE" "$REPO_ROOT/.github/workflows/kitteh-gate.yml" <<'PYEOF'
+import importlib.util
+import re
+import sys
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("gate_under_test", sys.argv[1])
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+pinned = {
+    "AUTO_LABEL": "auto-build",
+    "AUTO_BRANCH_PREFIX": "auto/",
+    "AUTO_ALLOWED_ROOTS": r"^src/|^src-tauri/src/|^CHANGELOG\.md\Z",
+    "AUTO_REFUSED_NAMES": (r"keychain|secret|consent|oauth|credential|auth(?!or)|security|migrat"
+                           r"|(?<!a)sync|backup|import|database|filesystem_policy|updater|updatebar"
+                           r"|updatingscreen|capabilit|entitle"),
+    "AUTO_TEST_FILES": r"^src-tauri/src/(.*/)?tests/|\.test\.(ts|js)$|_tests?\.rs$",
+    "AUTO_MAX_FILES": 15,
+    "AUTO_MAX_LINES": 750,
+    "AUTO_MAX_ALL_LINES": 2000,
+}
+for name, want in pinned.items():
+    got = getattr(gate, name, None)
+    if got != want:
+        sys.exit(f"{name} is {got!r}, pinned {want!r}")
+# Callable with no environment and no API.
+if gate.auto_file_refusals([{"filename": "src/a.ts", "additions": 1, "deletions": 0}]) != []:
+    sys.exit("auto_file_refusals refused an allowed file")
+types = re.search(r"pull_request_target:.*?types: \[([^\]]*)\]", open(sys.argv[2]).read(), re.S)
+if not types or "edited" not in [t.strip() for t in types.group(1).split(",")]:
+    sys.exit("kitteh-gate.yml does not run on 'edited'")
+print("pinned values and workflow types ok")
+PYEOF
+then ok "auto rule values are pinned and the gate runs on edited"; else bad "auto rule pinned values"; fi
+
+# The path lists are read from files next to the gate. One it cannot read is an
+# error, never a pass. Each case runs a copy of the gate with one list broken:
+# an empty sed script means that list is left out of the copy.
+unreadable() { # name, broken list (core or spec), sed script
+  local root="$WORK/copy-$1"
+  local core="$root/scripts/ci-guards/core-paths.sh" spec="$root/scripts/check-spec-first.sh"
+  mkdir -p "$root/scripts/kitteh-gate" "$root/scripts/ci-guards"
+  cp "$GATE" "$root/scripts/kitteh-gate/gate.py"
+  if [ "$2" != core ]; then cp "$CORE_FILE" "$core"
+  elif [ -n "$3" ]; then sed "$3" "$CORE_FILE" >"$core"; fi
+  if [ "$2" != spec ]; then cp "$REPO_ROOT/scripts/check-spec-first.sh" "$spec"
+  elif [ -n "$3" ]; then sed "$3" "$REPO_ROOT/scripts/check-spec-first.sh" >"$spec"; fi
+  (
+    export PATH="$SCRIPT_DIR/fixtures:$PATH"
+    export FAKE_SCENARIO="$WORK/scenarios/auto_branch_src_only_GREEN.json"
+    export REPO="ThreeLaneStudios/pane" PR_NUMBER=4242 GH_TOKEN=test-token-not-real
+    unset GITHUB_STEP_SUMMARY
+    python3 -I "$root/scripts/kitteh-gate/gate.py"
+  ) >"$WORK/out.txt" 2>&1
+  local got=$?
+  if [ "$got" -eq 2 ] && grep -qF "path list" "$WORK/out.txt"; then
+    ok "$1"
+  else
+    bad "$1 (exit $got, wanted 2 naming the path list)"
+    sed 's/^/       | /' "$WORK/out.txt" | head -8
+  fi
+}
+unreadable core_list_missing core ""
+unreadable core_list_array_not_found core 's/^CORE_PATHS=(/OTHER=(/'
+unreadable core_list_bad_line core 's/^  "recipes\/"/  recipes\//'
+unreadable behavioral_list_missing spec ""
+unreadable behavioral_pattern_not_found spec 's/^CORE_BEHAVIORAL_PATTERN=/OTHER=/'
+
 # The ids live only in kitteh-gate-config.sh.
 for id in "$KITTEH_BOT_ID" "$KITTEH_MATT_ID" "$KITTEH_DEPENDABOT_ID"; do
   if (cd "$REPO_ROOT" && git grep -l -w -- "$id" -- scripts .github ':!scripts/ci-guards/kitteh-gate-config.sh' | grep -q .); then
