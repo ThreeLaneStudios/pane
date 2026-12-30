@@ -40,6 +40,10 @@ const steps: JourneyStep[] = [
       await tauriPage.waitForSelector('[placeholder="Category name"]', 10000);
       await addCategory(tauriPage, 'Work', '#00e4e4');
       await addCategory(tauriPage, 'Personal', '#ff8c00');
+      // Keep the data folder path above the list out of the picture.
+      await tauriPage.evaluate(
+        `Array.from(document.querySelectorAll('.section-title')).find((el) => el.textContent.trim() === 'CATEGORIES').scrollIntoView({ block: 'start' })`,
+      );
     },
     check: async (tauriPage) => {
       expect(await tauriPage.getByText('Work', { exact: true }).isVisible()).toBe(true);
@@ -115,6 +119,8 @@ const steps: JourneyStep[] = [
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('.category-select-wrapper select')).toBe(true);
       expect(await tauriPage.inputValue('.category-select-wrapper select')).toBe('Personal');
+      // Enabled while the change is unsaved, so this fails if Save did nothing.
+      expect(await tauriPage.isDisabled('.sticky-save .btn-ghost')).toBe(true);
     },
   },
   {

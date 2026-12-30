@@ -47,7 +47,7 @@ const steps: JourneyStep[] = [
   {
     name: 'pin-it',
     title: `Pin it.`,
-    caption: `Open the note menu (⋯) and choose “Pin note.” A pinned note goes to your AI with every message in the project.`,
+    caption: `Open the note menu (⋯) and choose “Pin note.” A pinned note goes to your AI with every message in the project, up to its first 4,000 characters.`,
     action: async (tauriPage) => {
       await tauriPage.click('[aria-label="More actions"]');
       await tauriPage.waitForSelector('.tpl-menu', 10000);

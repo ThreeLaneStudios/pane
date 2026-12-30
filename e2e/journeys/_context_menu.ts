@@ -3,8 +3,9 @@
 // `tauri-plugin-playwright` 0.4.1 has no right-click: its `dispatchEvent`
 // builds a plain `Event` with no position, and `mouse.click` with the right
 // button never fires `contextmenu`. This sends the event the app listens for,
-// with the element's centre as the pointer position, so the menu opens beside
-// what was clicked. It is one synchronous event, not a wait or a retry.
+// with the pointer position just above the element's lower edge, at its centre
+// x, so the menu opens just under what was clicked and does not cover it. It is
+// one synchronous event, not a wait or a retry.
 //
 // The runner does not record what `evaluate` touches, so a step that opens a
 // menu must find the menu itself in its `check`.
@@ -42,7 +43,7 @@ export async function openContextMenu(page: EvaluatablePage, selector: string, t
       cancelable: true,
       button: 2,
       clientX: r.left + r.width / 2,
-      clientY: r.top + r.height / 2,
+      clientY: r.top + r.height - 1,
     }));
     return null;
   })()`);

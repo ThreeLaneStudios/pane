@@ -114,8 +114,8 @@ const steps: JourneyStep[] = [
     caption: `Right-click a card and choose “Move to...” to send it to another folder, or to another project.`,
     action: async (tauriPage) => {
       await tauriPage.click('[role="tab"][data-all-cards]');
-      await tauriPage.getByText('Check the pricing page', { exact: true }).waitFor(10000);
-      await openContextMenu(tauriPage, '.pane-card .card-title', 'Check the pricing page');
+      await tauriPage.getByText('Plan the demo video', { exact: true }).waitFor(10000);
+      await openContextMenu(tauriPage, '.pane-card .card-title', 'Plan the demo video');
       await tauriPage.getByText('Move to...', { exact: true }).click();
       await tauriPage.waitForSelector('[data-testid="card-menu-move-list"]', 10000);
     },
@@ -133,7 +133,7 @@ const steps: JourneyStep[] = [
     title: `Or move it from inside the note.`,
     caption: `Open a note and click the folder name at the top, then pick another folder in the same project.`,
     action: async (tauriPage) => {
-      await tauriPage.getByText('Check the pricing page', { exact: true }).click();
+      await tauriPage.getByText('Plan the demo video', { exact: true }).click();
       await tauriPage.waitForSelector('.folder-pill', 10000);
       await tauriPage.click('.folder-pill');
       await tauriPage.waitForSelector('.folder-picker-dropdown', 10000);

@@ -113,7 +113,7 @@ const steps: JourneyStep[] = [
   {
     name: 'write-the-brief',
     title: `Write the brief.`,
-    caption: `Say what the project is about. The brief goes to your AI with every message in the project.`,
+    caption: `Say what the project is about. The first 500 characters of the brief go to your AI with every message in the project.`,
     action: async (tauriPage) => {
       await tauriPage.getByText('Project Settings', { exact: true }).click();
       await tauriPage.waitForSelector('textarea.textarea', 10000);
@@ -144,6 +144,8 @@ const steps: JourneyStep[] = [
     check: async (tauriPage) => {
       expect(await tauriPage.getByText('Pinned to Context', { exact: true }).isVisible()).toBe(true);
       expect(await tauriPage.getByText('Memory', { exact: true }).isVisible()).toBe(true);
+      // Enabled while the brief is unsaved, so this fails if Save did nothing.
+      expect(await tauriPage.isDisabled('.sticky-save .btn-ghost')).toBe(true);
     },
   },
 ];
