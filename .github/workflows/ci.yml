@@ -13,6 +13,9 @@ on:
       - 'svelte.config.js'
       - 'vite.config.*'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/journeys.yml'
+      - 'e2e/docs-template/**'
+      - 'e2e/journeys/**'
   pull_request:
     branches: [main]
     # No paths filter here — must always report status
@@ -55,6 +58,9 @@ jobs:
               - 'svelte.config.js'
               - 'vite.config.*'
               - '.github/workflows/ci.yml'
+              - '.github/workflows/journeys.yml'
+              - 'e2e/docs-template/**'
+              - 'e2e/journeys/**'
 
   test:
     needs: changes
