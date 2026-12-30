@@ -291,6 +291,16 @@ This section did not exist before this PR — the wiki-link create-on-miss behav
 
 ---
 
+## Dropdowns (#1416)
+
+Every native dropdown (`<select>`) is drawn by Pane when closed. The open list stays the system's own menu.
+
+- One shared rule in `src/app.css` owns appearance and the arrow (the thin chevron) for every `<select>`.
+- Each screen owns colour and size. A full-size dropdown matches the Smart Features model dropdown in Settings. A compact dropdown (a list filter, a tool label, a Settings row) keeps its own size.
+- No component sets its own arrow, or `appearance: auto`, on a `<select>`.
+
+---
+
 ## Global Audio Player
 > **Status:** PR5a skeleton landed (#401, #1801) — NodeView wiring in PR5b.
 

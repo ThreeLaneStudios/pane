@@ -304,6 +304,5 @@
 {/if}
 
 <style>
-  select { appearance: auto; }
   .ob-hint-inline { font-weight: 400; color: #8b8b94; }
 </style>
