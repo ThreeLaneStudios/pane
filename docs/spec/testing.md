@@ -533,6 +533,8 @@ A feature's spec names the journey that covers it (the `Journey:` field in the s
 
 A template turns each journey's steps into a docs page. On a public release tag, a workflow rebuilds the pages and opens a pull request against the `release` branch of the site repo (`paneapp-ai`). Matt merges it, and merging deploys the site. The workflow can open pull requests but cannot merge.
 
+A retired page is removed by the same pull request, and leaves a redirect. The list is `e2e/docs-template/retired-pages.json`: each entry has `slug`, `to` (a docs slug, or `index` for `/docs`), and `why`. Publish removes the page, its sidebar link, its card, and any image folder that no other page names, then redirects the old address to `to`. The whole list is checked first, and a bad entry fails the run with no pull request. An entry whose target is a walkthrough that did not build is held: nothing changes for it, and the pull request says so. A walkthrough that is removed goes on the list in the same pull request, and a test fails if it does not.
+
 #### When a journey fails
 
 - A step is retried, and a whole journey is retried once — against a freshly started app with freshly seeded data, same as the journey's first attempt (rule 13). A retry never re-enters whatever state the failed attempt left behind.

@@ -367,6 +367,8 @@ jobs:
           mkdir -p /tmp/journey-status
           : > /tmp/journey-status/built.txt
           : > /tmp/journey-status/skipped.txt
+          # #1208: every walkthrough slug, built or not, for the retire script.
+          printf '%s\n' "${JOURNEY_SLUGS[@]}" > /tmp/journey-status/walkthroughs.txt
 
           for journey_file in e2e/journeys/*.journey.ts; do
             name=$(basename "$journey_file" .journey.ts)
@@ -651,6 +653,16 @@ jobs:
             git add src/lib/docs/nav.ts
           fi
 
+          # 6. #1208: remove retired pages and leave redirects
+          #    (e2e/docs-template/retired-pages.json). Runs after this run's
+          #    pages are in place; a list error fails this step.
+          node ../e2e/docs-template/retire.ts --site . \
+            --list ../e2e/docs-template/retired-pages.json \
+            --walkthroughs /tmp/journey-status/walkthroughs.txt \
+            --built /tmp/journey-status/built.txt \
+            --report /tmp/journey-status/retired.md
+          git add -A -- src/routes/docs src/lib/docs/nav.ts static/assets/tutorials
+
       # Real per-page signal, not a blanket byte-diff: a journey is
       # listed here iff staging above actually found at least one real
       # change for it (page text, an image's decoded pixels, or its own
@@ -742,6 +754,11 @@ jobs:
               [ -z "$journey_name" ] && continue
               BODY="${BODY}- \`${journey_name}\` — see the [run](${RUN_URL}) for the failure\n"
             done < /tmp/journey-status/skipped.txt
+          fi
+
+          # #1208: the Retired and Held sections.
+          if [ -s /tmp/journey-status/retired.md ]; then
+            BODY="${BODY}\n$(cat /tmp/journey-status/retired.md)\n"
           fi
 
           BODY="${BODY}\nOpened by \`.github/workflows/journeys.yml\` in \`pane\`. This PR is opened only -- it is never merged by automation. Matt merges it by hand, and merging deploys the site."
