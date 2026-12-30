@@ -189,6 +189,12 @@ mod tests {
         "due-tasks-seeded",
         "anthropic-connected",
         "docs-demo-seeded",
+        // #1411: a project with a few facts, the Smart Features settings the
+        // memory walkthrough starts from, and the stand-in's `localhost`
+        // address for the smart features walkthrough.
+        "memory-facts-seeded",
+        "ollama-extraction-on",
+        "ollama-local-endpoint",
     ];
 
     /// #585 PR 1 (item 2, the leak proof): a deliberately fake, obviously-
@@ -1211,6 +1217,77 @@ mod tests {
                 launch.id
             );
             capability_outcomes.push(("docs-demo-seeded".to_string(), Ok(None)));
+        }
+
+        // Step 2g (#1411): "memory-facts-seeded" -- one project and a few short
+        // facts, two about the person and two about the project, dated before
+        // today so the fact a walkthrough adds reads as the new one.
+        if seed_requirements.iter().any(|c| c == "memory-facts-seeded") {
+            let project = create_project_internal(
+                &CreateProjectRequest {
+                    name: "Weekly Newsletter".to_string(),
+                    description: None,
+                    color: None,
+                    category: None,
+                    first_folder_name: None,
+                    is_favorite: Some(true),
+                    agent_id: agent.id.clone(),
+                },
+                &app.state::<DbState>(),
+            )
+            .unwrap_or_else(|e| panic!("seed_journey_fixture: memory project failed: {e}"));
+
+            let facts = [
+                ("Runs a two-person design studio.", "identity", None),
+                ("Prefers short emails with one clear request.", "preference", None),
+                ("The newsletter should reach 500 readers by summer.", "goal", Some(&project.id)),
+                ("Each issue covers one topic.", "decision", Some(&project.id)),
+            ];
+            let state = app.state::<DbState>();
+            let conn = state.0.lock().expect("seed_journey_fixture: database lock failed");
+            // The app's one-time v11.28.22 cleanup empties `ai_memory` at the
+            // first launch of a database. These facts stand for an install
+            // that has already been launched, so it is marked as done.
+            database::set_ai_setting(&conn, "cleanup_v11_28_22_done", "1")
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: mark cleanup done failed: {e}"));
+            for (index, (fact, category, project_id)) in facts.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO ai_memory (id, fact, category, is_active, layer, project_id, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 1, 'work', ?4, datetime('now', '-3 days'), datetime('now', '-3 days'))",
+                    rusqlite::params![format!("mem-seed-{index}"), fact, category, project_id],
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: fact {index} failed: {e}"));
+            }
+            eprintln!(
+                "[seed_journey_fixture] seeded memory-facts-seeded: project id={} with {} facts (db={test_db})",
+                project.id,
+                facts.len()
+            );
+            capability_outcomes.push(("memory-facts-seeded".to_string(), Ok(None)));
+        }
+
+        // Step 2h (#1411): the Ollama settings, written the way Settings writes
+        // them. `localhost` is the address on which the stand-in also lists a
+        // smaller chat model and an embedding model (`mockOllamaTags`).
+        {
+            let state = app.state::<DbState>();
+            let conn = state.0.lock().expect("seed_journey_fixture: database lock failed");
+            let set = |key: &str, value: &str| {
+                database::set_ai_setting(&conn, key, value)
+                    .unwrap_or_else(|e| panic!("seed_journey_fixture: set {key} failed: {e}"))
+            };
+            const LOCAL: &str = "http://localhost:11434";
+            if seed_requirements.iter().any(|c| c == "ollama-extraction-on") {
+                set("internal_provider", "ollama");
+                set("internal_endpoint", LOCAL);
+                set("internal_configured_at", &chrono::Utc::now().to_rfc3339());
+                set("extraction_model", "llama3.2"); // CI-ALLOW: hardcoded-model
+                capability_outcomes.push(("ollama-extraction-on".to_string(), Ok(None)));
+            }
+            if seed_requirements.iter().any(|c| c == "ollama-local-endpoint") {
+                set("embeddings_endpoint", LOCAL);
+                capability_outcomes.push(("ollama-local-endpoint".to_string(), Ok(None)));
+            }
         }
 
         // Step 2e (#585 PR 1, item 1 -- "anthropic-connected"): a fourth
