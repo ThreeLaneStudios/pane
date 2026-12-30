@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Fixed: Cmd or Ctrl+Shift+F opens search when the keyboard reports a capital F, as it does with Shift held. It already opened on a Mac, and still does. (#1410)
+- internal: walkthroughs for the Home Chat and Notes and Tasks docs pages, new All Tasks and Trash pages, two more seeded tasks, and tool calls in the test stand-in AI. (#1410)
 - Dropdowns now look the same across Pane, and are easy to read on Linux, where some showed pale text on a white box. On a Mac, the Project Settings dropdowns are no longer thin. (#1416)
 - internal: walkthroughs for the Categories, Folders, Pinned notes, Templates, and Projects docs pages, with the test seed they start from. (#1409)
 

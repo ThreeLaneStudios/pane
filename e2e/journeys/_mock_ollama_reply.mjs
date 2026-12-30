@@ -1,6 +1,9 @@
 // #1410: what the stand-in Ollama answers, as a pure function of the request
-// body (`mock-ollama.mjs` calls it). Red-first version: today's text for
-// every request.
+// body (`mock-ollama.mjs` calls it). Every request gets the same fixed text,
+// with one exception for the Home chat walkthrough: a request that offers
+// tools and whose last user message holds `HOME_CHAT_ASK` gets two tool calls
+// (a project and a task due today), so the app's own tools make both, and once
+// a tool result follows that message it gets `HOME_CHAT_DONE` (§25.13 rule 41).
 // #470 Coverage PR 1 (item 5 of the scope audit): one subject, written
 // once, reused by both this PR's `answer-a-few-questions` journey (as the
 // agent's Memory/Soul, synthesized from five interview answers) and PR
@@ -35,6 +38,31 @@ export function todaysMessage() {
   return { role: 'assistant', content: MOCK_CHAT_REPLY };
 }
 
-export function mockOllamaReply(_body) {
-  return todaysMessage();
+/** The local date as the app writes it, `YYYY-MM-DD`. */
+function localDate(now) {
+  const two = (n) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+}
+
+export function mockOllamaReply(body, now = new Date()) {
+  const messages = body?.messages;
+  if (!Array.isArray(messages) || !body.tools?.length) return todaysMessage();
+  const last = messages.map((m) => m?.role).lastIndexOf('user');
+  if (last < 0 || !String(messages[last].content).includes(HOME_CHAT_ASK)) return todaysMessage();
+  if (messages.slice(last + 1).some((m) => m?.role === 'tool')) {
+    return { role: 'assistant', content: HOME_CHAT_DONE };
+  }
+  return {
+    role: 'assistant',
+    content: '',
+    tool_calls: [
+      { function: { name: 'create_project', arguments: { name: 'Garden Plan' } } },
+      {
+        function: {
+          name: 'create_note',
+          arguments: { title: 'Order seeds', project_id: 'Garden Plan', status: 'todo', due_date: localDate(now) },
+        },
+      },
+    ],
+  };
 }

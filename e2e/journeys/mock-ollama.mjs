@@ -23,52 +23,33 @@
 // steps 7/8) is the reason this constraint is "tested twice, not once":
 // slowing a mock to paper over a step's own wrong wait condition is
 // explicitly the wrong fix, so this route does not introduce the thing
-// that fix forbade. No branching on the posted body either -- both
-// callers' single-shot extraction call gets the exact same reply,
-// regardless of whether it came from five interview answers or an
-// uploaded document (`streamAndCollect` never passes `tools`, so there
-// is no agent loop here -- one request, one response, done).
+// that fix forbade. #1410: what is answered lives in
+// `_mock_ollama_reply.mjs`. Both callers' single-shot extraction call still
+// gets the exact same text (`streamAndCollect` never passes `tools`), and
+// only the Home chat walkthrough's own request gets tool calls.
 //
 // Node's `http` is a builtin -- no new dependency, no new toolchain
 // requirement. Matches §25.13's "no model, no cron at run time": a static-
 // response listener, nothing else.
 import http from 'node:http';
+import { mockOllamaReply } from './_mock_ollama_reply.mjs';
 
 const MODEL_NAME = process.env.MOCK_OLLAMA_MODEL ?? 'llama3.2';
 
-// #470 Coverage PR 1 (item 5 of the scope audit): one subject, written
-// once, reused by both this PR's `answer-a-few-questions` journey (as the
-// agent's Memory/Soul, synthesized from five interview answers) and PR
-// 2's `upload-documents` journey (same reply, synthesized from an
-// uploaded document on the same subject) -- so the reply reads as a
-// believable result of EITHER path, for the same "Research Agent" both
-// journeys create. `---MEMORY---`/`---SOUL---` markers match
-// `seedGeneration.ts`'s `parseSoulAndMemory` exactly, in the same order
-// its own extraction-prompt builders ask for (memory, then soul) --
-// letting the review screen's Memory and Soul panes both show real,
-// legible prose instead of either one falling back to the raw
-// answers/default preset. Kept to two short paragraphs each so both
-// stay readable at the size the generated docs page renders a
-// screenshot at (§25.13's "readable at docs-page size").
-const MOCK_CHAT_REPLY = [
-  '---MEMORY---',
-  'This agent tracks battery recycling and the recovery of critical minerals — lithium-ion chemistry, and the cobalt, lithium, and nickel supply chains behind it, plus the circular-economy rules shaping what happens to EV batteries at end of life.',
-  '',
-  'Its audience is a sustainability-focused product team that wants sourced, skimmable findings rather than raw technical papers. Its recurring job: read a new paper or regulatory filing and name exactly what changed since the last one, so nothing important gets missed between briefings.',
-  '',
-  '---SOUL---',
-  'Calm, precise, and citation-minded — states what a source actually says before drawing a conclusion, and says plainly when the evidence is thin rather than smoothing over the gap.',
-  '',
-  'Prefers short, well-structured answers: a finding, the number behind it, and where it came from — and matches the pace of whoever’s asking, from a quick gut-check to a full breakdown.',
-].join('\n');
-
-function drainRequestBody(req) {
-  // Unread POST body can stall some client/version pairs (same reasoning
-  // mock-openrouter.mjs's own routes already apply) -- read and discard
-  // it, never inspected: this route never branches on what was posted.
+/** The posted body as JSON, or `undefined` when it is not JSON. An unread
+ * POST body can stall some client/version pairs, so it is always drained. */
+function readRequestBody(req) {
   return new Promise((resolve) => {
-    req.on('data', () => {});
-    req.on('end', resolve);
+    let text = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => (text += chunk));
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        resolve(undefined);
+      }
+    });
   });
 }
 
@@ -79,7 +60,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (req.method === 'POST' && req.url === '/api/chat') {
-    await drainRequestBody(req);
+    const body = await readRequestBody(req);
     // `stream_ollama` (ollama.rs) reads the response as NDJSON: each
     // line is one JSON object, and it checks `message.content` then
     // `done`/`done_reason` against that SAME parsed line -- one line,
@@ -89,7 +70,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/x-ndjson' });
     res.end(
       JSON.stringify({
-        message: { role: 'assistant', content: MOCK_CHAT_REPLY },
+        message: mockOllamaReply(body),
         done: true,
         done_reason: 'stop',
       }) + '\n',

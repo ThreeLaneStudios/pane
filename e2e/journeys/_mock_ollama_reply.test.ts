@@ -6,7 +6,7 @@ import { mockOllamaReply, todaysMessage, HOME_CHAT_ASK, HOME_CHAT_DONE } from '.
 const ASK = 'Create a project called Garden Plan, and add a task due today to order seeds.';
 const TOOLS = [{ type: 'function', function: { name: 'create_project' } }];
 const NOW = new Date(2026, 0, 5, 23, 30);
-const request = (messages: unknown[], tools: unknown[] | undefined = TOOLS) => ({
+const request = (messages: unknown[], tools: unknown[] | null = TOOLS) => ({
   model: 'llama3.2',
   messages: [{ role: 'system', content: 'You are Scout.' }, ...messages],
   ...(tools ? { tools } : {}),
@@ -50,7 +50,7 @@ describe('mock Ollama reply', () => {
 
   it.each([
     ['another message with tools', request([user('What is due today?')])],
-    ['the sentence with no tools', request([user(ASK)], undefined)],
+    ['the sentence with no tools', request([user(ASK)], null)],
     ['the sentence with an empty tool list', request([user(ASK)], [])],
     ['the sentence only in an earlier user message', request([user(ASK), user('Thanks.')])],
     ['the sentence only in the system prompt', request([{ role: 'system', content: ASK }, user('Hello')])],

@@ -367,6 +367,10 @@ jobs:
             ["pinned-notes"]="pinned-notes"
             ["templates"]="templates"
             ["projects"]="projects"
+            ["home-chat"]="home-chat"
+            ["notes-and-tasks"]="notes-and-tasks"
+            ["all-tasks"]="all-tasks"
+            ["trash"]="trash"
           )
 
           mkdir -p /tmp/journey-status

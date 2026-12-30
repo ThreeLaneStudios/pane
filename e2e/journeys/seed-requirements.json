@@ -5,5 +5,8 @@
   "folders": ["docs-demo-seeded"],
   "pinned-notes": ["docs-demo-seeded"],
   "templates": ["docs-demo-seeded"],
-  "projects": ["docs-demo-seeded"]
+  "projects": ["docs-demo-seeded"],
+  "notes-and-tasks": ["docs-demo-seeded"],
+  "all-tasks": ["docs-demo-seeded"],
+  "trash": ["docs-demo-seeded"]
 }
