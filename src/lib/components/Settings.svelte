@@ -5056,13 +5056,10 @@
   .select-input {
     appearance: none;
     -webkit-appearance: none;
-    background: rgba(255,255,255,0.06);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='rgba(255,255,255,0.4)'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 10px center;
+    background-color: var(--bg-secondary);
     padding: 8px 28px 8px 12px;
     border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 6px;
+    border-radius: 8px;
     font-size: 13px;
     color: #e8e8ed;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;

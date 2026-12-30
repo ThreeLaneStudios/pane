@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Dropdowns now look the same across Pane, and are easy to read on Linux, where some showed pale text on a white box. On a Mac, the Project Settings dropdowns are no longer thin. (#1416)
+
 ## [1.0.114] - 2026-12-28
 
 - internal: removed the unused `fetch_gateway_models` command and updated internal docs that still described the old first-run setup. (#1328)

@@ -2510,20 +2510,19 @@
 
   .save-memory-select {
     width: 100%;
-    padding: 12px 14px;
-    border: 1px solid rgba(255,255,255,0.1);
-    border-radius: 4px;
-    background: #0a0a0f;
-    color: #e0e0e0;
+    padding: 10px 32px 10px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
     font-size: 14px;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif;
     outline: none;
     cursor: pointer;
-    height: 44px;
   }
 
   .save-memory-select:focus {
-    border-color: rgba(0,228,228,0.4);
+    border-color: var(--accent);
   }
 
   .save-memory-actions {
