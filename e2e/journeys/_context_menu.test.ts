@@ -34,14 +34,14 @@ function listen(): MouseEvent[] {
 }
 
 describe('openContextMenu', () => {
-  it('sends a cancelable, bubbling contextmenu at the centre of the element', async () => {
+  it('sends a cancelable, bubbling contextmenu just above the lower edge of the element, centre x', async () => {
     const el = row('App Launch');
     const seen = listen();
     await openContextMenu(jsdomPage, '.row');
     expect(seen).toHaveLength(1);
     expect(seen[0]).toBeInstanceOf(MouseEvent);
     expect(seen[0].target).toBe(el);
-    expect([seen[0].clientX, seen[0].clientY, seen[0].button]).toEqual([60, 40, 2]);
+    expect([seen[0].clientX, seen[0].clientY, seen[0].button]).toEqual([60, 59, 2]);
     expect(seen[0].cancelable).toBe(true);
   });
 
