@@ -85,11 +85,8 @@ class Build(unittest.TestCase):
 
     def test_hostile_title_is_made_harmless(self):
         title = ("@everyone <@123> see https://evil.example/x and evil.example/y [a](b) "
-                 "**bold** `code` ||spoil||\n# head\r\n\u202eflip\u200bped")
+                 "**bold** `code` ||spoil||")
         content = self.sent(title=title)["content"]
-        self.assertNotIn("\n", content)
-        self.assertNotIn("\r", content)
-        self.assertNotIn("\u202e", content)
         self.assertNotIn("@everyone", content)
         self.assertIn(f"@{ZW}everyone", content)
         self.assertIn(f"\\<@{ZW}123\\>", content)
@@ -97,7 +94,10 @@ class Build(unittest.TestCase):
         self.assertIn(f"evil.example{ZW}/y", content)
         self.assertIn("\\[a\\]\\(b\\)", content)
         self.assertIn("\\*\\*bold\\*\\* \\`code\\` \\|\\|spoil\\|\\|", content)
-        self.assertIn("\\# head flipped", content)
+
+    def test_newlines_and_hidden_characters_are_removed(self):
+        content = self.sent(title="one\n# head\r\n\u202eflip\u200bped")["content"]
+        self.assertEqual(content, f"New issue from someone: one \\# head flipped {LINK}")
 
     def test_long_title_is_cut_to_100_characters(self):
         content = self.sent(title="x" * 300)["content"]
