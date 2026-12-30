@@ -56,6 +56,8 @@ const steps: JourneyStep[] = [
       // do, so the button is clicked where it is.
       await tauriPage.evaluate(`document.querySelector('.nb-adddate').click()`);
       await tauriPage.waitForSelector('.nb-pop', 10000);
+      // The picker opens below the fold of the note; scroll to it, as a reader would.
+      await tauriPage.evaluate(`document.querySelector('.nb-pop').scrollIntoView({ block: 'nearest' })`);
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('.nb-pop')).toBe(true);
