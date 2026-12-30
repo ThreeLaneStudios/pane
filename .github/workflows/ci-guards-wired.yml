@@ -58,3 +58,9 @@ jobs:
       # pull request's own code. Needs PyYAML (installed above).
       - name: Run the release draft start tests
         run: bash scripts/tests/release-dispatch/run-tests.sh
+
+      # #1402. new-issue-alert.yml runs only when an issue is opened or by hand,
+      # so its message builder and workflow shape are tested here, on the pull
+      # request's own code. Needs PyYAML (installed above).
+      - name: Run the new issue alert tests
+        run: bash scripts/tests/issue-alert/run-tests.sh
