@@ -72,5 +72,5 @@ If we did not decide: agent code work would arrive as a set of MCP connections w
 
 - Related issues: #405, #1291, #1364, #1365, #1288, #1336, #1368
 - Spec section: §44 (`docs/spec/dev.md`)
-- Design: the Pane Dev canvas (22 large frames and 6 small), to be exported to `docs/design/dev/`
+- Design: the Pane Dev canvas (22 large frames and 6 small), in `docs/design/dev/dev-design.html`
 - Related ADRs: ADR-0064, ADR-0068, ADR-0071, ADR-0072, ADR-0073
