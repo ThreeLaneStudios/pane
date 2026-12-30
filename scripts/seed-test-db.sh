@@ -1,4 +1,5 @@
 #!/bin/bash
+# Throwaway proof comment for #1404. Not to be merged.
 # Seed the test database with sample data
 # Per spec §30 - Phase 3: Test Database Isolation
 
