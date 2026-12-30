@@ -9095,3 +9095,47 @@ for (const side of SIDES) {
     await expect.poll(() => parts1215(page)).toEqual({ place: 'Home', session: 'Home chat', said: ['Said in Home'], desk: 'Personal Journal', board: false });
   });
 }
+
+/**
+ * #1416: the Project Settings dropdowns are drawn by the app, not by the system,
+ * and look like the Smart Features model dropdowns. jsdom has no layout, so the
+ * drawn box is measured here. The attached screenshot is the macOS-engine
+ * picture of the screen (Playwright's WebKit, not the Pane app window).
+ */
+test('#1416 Project settings dropdowns are drawn like the model dropdown, not by the system', async ({ page }, testInfo) => {
+  await openMenuBoard(page, { width: 1200, height: 900 }, { category: 'Work', categories: [{ category: 'Work', color: '#4f8cff' }] });
+  await page.evaluate(() => {
+    const w = window as any;
+    const inner = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd === 'get_project_settings') return { id: args.projectId, name: 'Website Redesign', color: null, category: 'Work', is_favorite: true, description: '' };
+      if (cmd === 'list_context_pins') return [];
+      return inner(cmd, args);
+    };
+  });
+  await page.locator('[data-testid="desk-band-settings"]').click();
+  const group = (label: string) => page.locator('.input-group', { has: page.locator(`label:text-is("${label}")`) });
+  const name = group('Project Name').locator('input');
+  await expect(name).toHaveValue('Website Redesign');
+  await expect(group('Category').locator('select')).toHaveValue('Work');
+  await expect(group('Default folder').locator('select')).toBeVisible();
+  await testInfo.attach('project-settings', { body: await page.screenshot(), contentType: 'image/png' });
+
+  const nameHeight = (await name.boundingBox())!.height;
+  for (const label of ['Category', 'Default folder']) {
+    const select = group(label).locator('select');
+    const style = await select.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        appearance: cs.appearance || cs.getPropertyValue('-webkit-appearance'),
+        arrow: cs.backgroundImage.startsWith('url('),
+        padding: [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].join(' '),
+        fill: cs.backgroundColor,
+        radius: cs.borderTopLeftRadius,
+      };
+    });
+    expect(style, label).toEqual({ appearance: 'none', arrow: true, padding: '10px 32px 10px 12px', fill: 'rgb(44, 44, 46)', radius: '8px' });
+    const shorterBy = nameHeight - (await select.boundingBox())!.height;
+    expect(Math.abs(shorterBy - 2), `${label} is 2px shorter than Project Name (${shorterBy})`).toBeLessThanOrEqual(1);
+  }
+});
