@@ -1,6 +1,6 @@
 # §43 Books
 
-> **Status: DRAFT v1 (2026-12-27). Nothing in this section is built.** Written in the coordination session with Matt from his rulings of November 2026 and December 27, 2026. Tracking issue: #1134. Milestone: Quickbooks Killer. Decisions: ADR-0073.
+> **Status: DRAFT v1 (2026-12-27). Nothing in this section is built.** Written in the coordination session with Matt from his rulings of November 2026, December 27, 2026, and December 30, 2026 (how Books is paid for, §43.8). Tracking issue: #1134. Milestone: Quickbooks Killer. Decisions: ADR-0073.
 >
 > **Design:** `docs/design/books/books-design.html` (34 large-screen frames and the same 34 on a small Mac, numbered 1 to 36 with no frame 2 or 10). The in-repo file is the reference. A working copy that Matt can edit is at https://claude.ai/artifact/6eca85TCE13SocYyTRMr1V, a convenience that may not open for other readers. Every name and amount in the frames is made-up example data. Where a frame and this text disagree, this text wins.
 >
@@ -10,11 +10,11 @@
 
 ## 43.1 What Books is
 
-Books is the first paid extension for Pane. It keeps the books for a person or a small business inside their own Pane folder, so that at year end they can hand a clean package to their accountant.
+Books is a paid extension for Pane. It keeps the books for a person or a small business inside their own Pane folder, so that at year end they can hand a clean package to their accountant.
 
 A Books button sits in the left menu. Clicking it opens the ledger on the Desk, beside the chat. The user drops in bank and card statements, the agent turns them into entries, and the user accepts them. Books organizes the transactions, keeps the balances, sends invoices, runs payroll, shows what is coming due, and produces the reports.
 
-An extension is a view chosen from the left menu plus capabilities for the agent. No extension framework exists in Pane today. Books is built first and carries the framework build. Later extensions reuse it.
+An extension is a view chosen from the left menu plus capabilities for the agent. No extension framework exists in Pane today. Dev (§44) is built first (Matt, Dec 29, 2026), so the shared pieces are built for Dev and Books uses them later.
 
 ## 43.2 What Books does
 
@@ -102,7 +102,7 @@ Every row is Matt's ruling. Rows dated Dec 27, 2026 changed or settled something
 | Tabs | All five tabs show for every set of books, company or personal. A tab with nothing in it yet shows how to start. |
 | Due as the inbox | Anything that needs the user shows in Due. |
 | Setting up books | One page with four steps: name and kind, accounts, where the books start, and statements. There is no separate "new set of books" window. |
-| Before it is bought | The Books button is in every build. Until Books is unlocked, clicking it shows what Books does, a Buy button, and a place to paste a key. |
+| Before it is bought | The Books button is in every build. Until Books is unlocked, clicking it shows what Books does, a Subscribe button, a box to paste a code, and a "Manage subscription" link. |
 | Files | A top-level Books folder beside Projects, with one folder for each set of books. Inside each: Statements, Receipts, Invoices, Payroll, and Year-end packs, each split by year. |
 | File names | The app builds each name from a fixed pattern using what the agent read. A file the agent cannot place goes to Unsorted. The same file added twice is caught. |
 | Files and backups | Statement and receipt files are not in Pane's backups, because the user can add them again. The ledger is in them. |
@@ -114,10 +114,12 @@ Every row is Matt's ruling. Rows dated Dec 27, 2026 changed or settled something
 | Export | The user can export everything in a set of books at any time. |
 | Test | Matt's company is the live test. His real documents never go in the public repository. Automated tests use a made-up company. |
 | Countries | The books work in any single currency for each set of books. Payroll and tax dates are United States only. |
-| Code | Public and readable, under a license that says use requires a paid key. Chosen so users can check what Books does with their finances. No lawyer review. |
-| Price | $99, one time. All future updates included. 30-day refund, stated on the buy page. |
-| Buying | Stripe checkout from paneapp.ai. The buyer enters their computer's code, shown in Pane. A key made for that computer is shown after payment and sent in the receipt. The user pastes it into Pane once, and Pane checks it on the machine, offline. No account, no sign-in, and no email check. |
-| One computer for each purchase | A key works on one computer. A buyer who changes computers gets a new key from a page that takes the order number and the new computer's code, with a yearly cap. |
+| Code | Public and readable, under a license that says use requires a paid subscription. Chosen so users can check what Books does with their finances. No lawyer review. |
+| Price | $10 a month, through Stripe. Books is its own subscription. Cancel any time; access lasts until the paid period ends. No refunds. |
+| Buying | The Subscribe button opens Stripe's hosted payment page. The user pastes the subscription's code into Pane, Pane checks it over the internet, and Pane remembers the date the paid period ends. No account in Pane and no sign-in. |
+| More than one computer | A subscription works on any number of computers. No limit, and nothing is stored to count them. |
+| When a subscription ends | Books locks and shows the unlock page, as before it was bought. When this computer has books on it, the page also has an "Export my books" button. |
+| Free trial | None. |
 | Updates | Books ships inside Pane, so Pane's normal update carries every Books update. |
 | Screen sizes | Designed for a large, wide screen and for a small Mac. Nothing scrolls sideways at the small size. |
 | Design review | Matt reviewed the large-screen frames on Dec 27, 2026: "They look good." |
@@ -133,7 +135,9 @@ A bank connection, paying employees or sending tax deposits from Pane, filing ta
 - **Statement reading is not perfect,** and PDF layouts vary by bank. The arithmetic check and the review step are the safeguards.
 - **The Pane database is not encrypted on disk.** The books are protected the same way notes are, by the Mac's own disk encryption.
 - **Statements go to whichever model provider the agent uses.** Private books means choosing a local or privacy-focused provider.
-- **A key works on one computer, but the check can be removed.** The code is public, so someone technical can build a copy without the check. The license forbids it. A refunded key keeps working, because the key is checked offline. Accepted.
+- **The check can be removed.** The code is public, so someone technical can build a copy without it. The license forbids it. Accepted.
+- **A code can be shared.** It works on any number of computers. How sharing would be seen is not ruled.
+- **The remembered date can be changed.** The date the paid period ends is kept on the computer, so someone who edits it, or sets the clock back, can stay unlocked longer.
 - **Some accountants will still want QuickBooks access.** The year-end pack is built on what tax software imports.
 
 ## 43.6 Words
@@ -150,19 +154,31 @@ A bank connection, paying employees or sending tax deposits from Pane, filing ta
 - **One registry.** `src-tauri/src/extensions/mod.rs` lists the extensions. The frontend reads the list from one command. Books is the only row.
 - **The left menu** shows one icon for each registered extension, under the page icons, in every build, locked or not.
 - **The Desk** gains one view, `books`. `src/lib/stores/deskViews.json` is the one list of what can be on the Desk and has four views today, pinned by `canvas.deskViews.test.ts`. It becomes five, and that test changes in the same PR.
-- **Locked:** the `books` view shows the unlock page (frame 21) and nothing else. No Books tool is offered to any agent, and no Books command answers except the unlock ones.
+- **Locked:** the `books` view shows the unlock page (frame 21) and nothing else, apart from "Export my books" when this computer has books on it (§43.8). No Books tool is offered to any agent, and no Books command answers except the unlock ones and that export.
 - **Code placement.** Rust in `src-tauri/src/books/`, frontend in `src/lib/books/`. Each folder carries its own `LICENSE` (§43.8).
 
 ## 43.8 License and unlock
 
-- **The computer's code** is made from the install id Pane already keeps (`install_uuid.rs`, stored outside the Pane folder): the first 40 bits of its SHA-256, shown as `PANE-XXXX-XXXX`. It never leaves the computer except when the user types it at checkout.
-- **The key** is a short text holding the product (`books`), the computer's code, the order number, and the date, signed with Ed25519. Pane holds only the public key. The private key lives in the key service and never in this repository.
-- **The check** runs when Books opens and when Pane starts: the signature is good, the product is `books`, and the code in the key equals this computer's code. It uses no network. The key is stored in the app's own support folder, not in the Pane folder, so a restored backup or a copied folder does not carry the unlock.
-- **A changed computer** shows the unlock page again with the line "This key was made for another computer," and a link to the page that issues a new key.
+> Changed by Matt on Dec 30, 2026. A monthly subscription with an online check replaces $99 one time, the signed key, the computer's code, the new-key page, and the key service. The rulings are recorded on #405.
+
+- **The subscription.** $10 a month for each extension, paid through Stripe into Matt's own Stripe account, with no merchant of record in between. Books and Dev are separate subscriptions, and a Books subscription does not unlock Dev.
+- **Three parts, and nothing else.** Stripe. The Pane API (`api.paneapp.ai`, the `pane-ecom-backend` repository), which holds the Stripe secret and answers one question, "is this subscription active?", with the date the paid period ends. And Pane, which has a box for the code. The check stores nothing and does not use Supabase.
+- **Paying and cancelling.** Subscribe opens Stripe's hosted payment page. "Manage subscription" opens Stripe's hosted page for cancelling or changing a card. Nothing is built on paneapp.ai.
+- **Cancel any time.** Access lasts until the paid period ends, and cancelling is set in Stripe to take effect then. No refunds. No free trial.
+- **The code** is something Stripe already makes for the subscription. The proposal is the subscription's own id. **Not verified:** that the id is safe to use as a code, and how the buyer is shown it.
+- **The check** goes over the internet, first when the user pastes the code. Pane remembers the date the paid period ends, from its last check, and does not need to ask before that date. After it, Pane checks when it opens. If the subscription was renewed, Books carries on. If Pane cannot reach the Pane API, Books stays locked until it can, and then unlocks by itself. There is no grace period. The answer also says which extension the subscription pays for, and Pane unlocks only that one.
+- **What is sent.** The check sends only the code, and nothing from the books. The Pane API sees the code and the internet address it came from, and asks Stripe, so Stripe sees that the subscription was checked. The unlock page says that only the code is sent.
+- **What is kept on the computer:** the code, and the date the paid period ends. Both are in the app's own support folder, not in the Pane folder, so a restored backup or a copied folder does not carry the unlock.
+- **When a subscription ends,** Books locks and shows the unlock page, as before it was bought. When this computer has books on it, the page also has an "Export my books" button that runs the export Books already has. Someone who never subscribed sees no such button.
+- **Computers.** A subscription works on any number of computers. No limit, and nothing is stored to count them. Matt wants a way to see when a code is being shared. How is not ruled (#1401), and until then the check sends only the code.
 - **Development builds** unlock with a debug-only switch that is compiled out of release builds, the same pattern as `PANE_TEST_ROOT`.
-- **Outside this repository:** the checkout page and the new-key page (paneapp-ai), and the key service that signs keys after a Stripe payment (pane-ecom-backend). Each needs its own issue in its own repository. The new-key page takes an order number and a computer's code, and issues at most three keys for one order in a year.
-- **License text.** The repository is Apache 2.0. The two Books folders carry a separate license: the code may be read, and running it needs a paid key. The root `LICENSE`, `NOTICE`, and `README` say so. The wording is written in the build session. Ruled by Matt, Dec 27, 2026: no lawyer review.
-- **New dependency:** an Ed25519 verifier. None is in `Cargo.toml` today.
+- **Outside this repository:** in Stripe, a $10 a month product for each extension with its hosted payment page, and the hosted manage page (Matt, no code); and the check, added to the existing `pane-ecom-backend`, which needs its own issue in that repository.
+- **License text.** The repository is Apache 2.0. The two Books folders carry a separate license: the code may be read, and running it needs a paid subscription. The root `LICENSE`, `NOTICE`, and `README` say so. The wording is written in the build session. Ruled by Matt, Dec 27, 2026: no lawyer review.
+- **When this is built:** `README.md` says Pane has no server and never phones home, and lists what leaves the machine. The pull request that builds the check corrects those lines and adds the check to `docs/security/threat-model.md`.
+- **Still open:**
+  - Not verified: that the subscription's own id is safe to use as the code, and how the buyer is shown it.
+  - Not ruled: how a shared code would be seen.
+  - Not ruled: where the list of states that are not supported is shown (§43.16).
 
 ## 43.9 Places, sessions, and privacy
 
@@ -303,7 +319,7 @@ An employee with no W-4 is treated as single with nothing else entered, as Publi
 - **Checked Dec 27, 2026:** the federal payroll office's restatement of each state's formula was read at one-sentence detail. Every one read fits those operations. The survey lists each state, how it was read, and what was not checked.
 - **Inputs a recipe may use:** the wages for the run, the pay periods, the fields of the state's own form (or of the federal W-4 where the state uses it), and the federal income tax worked out for the same run, which three states subtract.
 - **The guard.** A recipe cannot be confirmed until app code has reproduced figures it did not come from. In order of preference: the worked examples in the state's guide; rows of the state's own wage bracket tables, within one dollar; or the same test wages run through a second recipe written from the federal payroll office's page for that state, to the cent. A state where none of these passes is refused with "Books cannot confirm <state>'s withholding yet," and payroll will not run for an employee there.
-- **The test set** for the build is every one of the 42, each with at least one guard passing, before payroll is released. A state that cannot pass is listed as not supported on the buy page.
+- **The test set** for the build is every one of the 42, each with at least one guard passing, before payroll is released. A state that cannot pass is listed as not supported before anyone pays. Where that list shows is not ruled.
 - **Local taxes.** Ruled by Matt, Dec 27, 2026: the user types them. On an employee (frame 36), the user adds a local tax by name, rate, and who it is paid to. Books withholds it each run, tracks it, and shows it in Due as its own line. Books does not work out which local tax applies from an address, and says so beside the field. A county tax that is part of the state's own formula (Maryland) is in the state recipe instead.
 - **Not in the first version:** state disability insurance and paid family leave. For an employee in a state that has one, the pay run names what Books is not working out. State unemployment tax is in, as a rate and a limit.
 - **Not verified:** each state's own guide, and which guard each state can use. Florida has no state income tax, so Matt's live test does not exercise any recipe.
@@ -393,7 +409,7 @@ Offered only as §43.9 says. Read tools: `books_get_summary`, `books_list_entrie
 - **Month check:** each cause in §43.14.
 - **Privacy:** a Home session and a project session are offered no Books tool; a Books job that checks yearly numbers is offered no tool that reads the books; a W-4 and a W-9 holding made-up numbers reach the model with those numbers blanked, with a mutation that removes the blanking; no string shaped like an ID number appears in any tool result, log line, or chat row.
 - **Locked year, zero-sum, and removed-not-deleted,** at the database layer.
-- **License:** a key for another computer's code, a key with a changed byte, and a key for another product are all refused, and none makes a network call.
+- **Subscription:** against a fake Pane API, with no real network: an active Books subscription unlocks; an ended one, a Dev one, and an unknown code are all refused; the request carries the code and nothing else; before the paid-through date nothing needs to be asked; after it, an unreachable Pane API leaves Books locked, and Books unlocks once the API answers with a later date; and a locked Books offers the export only when the computer has books.
 - **Matt's live test** uses his own company's statements on his own computer. None of it enters the repository.
 
 ## 43.24 Build order
@@ -421,15 +437,17 @@ One issue each. A piece marked sensitive touches a path in `scripts/ci-guards/co
 | 17 | Year end: the checklist, the S corp steps, locking, and the pack | 3 |
 | 18 | Payout reports | 2 |
 | 19 | Moving in from QuickBooks | 2 |
-| 20 | License check and the unlock page | 1 |
+| 20 | The Books unlock page, with "Export my books", on the shared subscription check (§43.8, #1401) | 1 |
 | 21 | Small-screen pass and the journeys | 2 |
 | | **In this repository** | **21 issues, about 53 pull requests** |
-| | Outside it: the checkout page, the new-key page, and the key service | 3 issues, about 4 pull requests |
+| | Outside it: the check in `pane-ecom-backend`, and the Books product in Stripe (no code) | 1 issue, not sized |
 
 Pieces 2 to 8 give a set of books Matt can run on his own statements. Payroll needs 15 before 16.
 
+The shared parts of pieces 2, 3, and 20 (#1336, #1392, and #1401) are built for Dev first, and Books uses them later (Matt, Dec 29, 2026).
+
 ## 43.25 Not verified
 
-Each is named where it applies: whether Gmail's send tool takes an attachment; each state's own guide and which guard it can use; the insurance-only run's withholding; the wage bracket guard; the 2027 form line numbers; the Stripe report's columns; and the QuickBooks export columns. Also not verified: the Step 3 amounts on the 2027 Form W-4; the Form W-2 due date, which this text takes from the general January 31 rule; the Roth 401(k) row in §43.16; and when a federal unemployment deposit is due, which this text gives as the last day of the month after the quarter.
+Each is named where it applies: whether Gmail's send tool takes an attachment; each state's own guide and which guard it can use; the insurance-only run's withholding; the wage bracket guard; the 2027 form line numbers; the Stripe report's columns; and the QuickBooks export columns. Also not verified: the Step 3 amounts on the 2027 Form W-4; the Form W-2 due date, which this text takes from the general January 31 rule; the Roth 401(k) row in §43.16; and when a federal unemployment deposit is due, which this text gives as the last day of the month after the quarter. For the subscription (§43.8): that its id is safe to use as a code, how the buyer is shown it, and which Stripe date gives the end of the period that was paid for when a renewal charge fails.
 
 **Sources read on 2026-12-27:** IRS Publication 15 (2027) sections 7, 9, 11, 12, 14, and 15; IRS Publication 15-T (2027) Worksheet 1A and the annual percentage method tables; IRS Topic 757; the IRS page on S corporation compensation and medical insurance; the Social Security Administration's 2027 wage base announcement as reported by The Tax Adviser; the Federal Register notice on the $2,000 reporting threshold; and the USDA National Finance Center's state tax formula pages.

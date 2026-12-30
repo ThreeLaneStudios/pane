@@ -1,6 +1,6 @@
 # §44 Dev
 
-> **Status: DRAFT v1 (2026-12-29). Nothing in this section is built.** Written in the coordination session with Matt from his rulings of December 29, 2026. Tracking issue: #405. Milestone: Dev extension (also holds #1291, #1364, #1365, and #1368). Decisions: ADR-0074.
+> **Status: DRAFT v1 (2026-12-29). Nothing in this section is built.** Written in the coordination session with Matt from his rulings of December 29 and 30, 2026. Tracking issue: #405. Milestone: Dev extension (also holds #1291, #1364, #1365, and #1368). Decisions: ADR-0074.
 >
 > §44.1 to §44.7 say what Dev is, record every ruling, and list the screens. §44.8 onward is the technical part. Where it says "not verified," the scope for that piece must check it before any code is written.
 >
@@ -22,7 +22,7 @@ The Dev button is in the left menu in every build, and once Dev is unlocked it o
 - **A code host.** Where the code, issues, pull requests, and checks live. GitHub first.
 - **A crew.** One agent that plans and hands out work, one that builds, and one that audits.
 
-Dev is built after Books (§43) and reuses the extension framework and the license key that Books carries (Books build pieces 2 and 20, §43.24; #1336 is piece 2).
+Dev is built first (Matt, Dec 29, 2026). The extension framework, the tool filter by place, and the subscription check are built for Dev, and Books (§43) uses them later (#1336, #1392, and #1401).
 
 ## 44.2 What Dev does
 
@@ -65,17 +65,19 @@ Dev is built after Books (§43) and reuses the extension framework and the licen
 - A workspace is one product. It holds one repo, or several that belong together, and has its own sessions and memory.
 
 **Before it is bought**
-- The Dev button is in every build. Until Dev is unlocked, clicking it shows what Dev does, a Buy button, and a place to paste a key, the same way Books does.
+- The Dev button is in every build. Until Dev is unlocked, clicking it shows what Dev does, a Subscribe button, a box to paste a code, and a "Manage subscription" link, the same way Books does.
 
 ## 44.3 Rulings
 
-All by Matt on Dec 29, 2026.
+All by Matt on Dec 29, 2026, except where a row says otherwise.
 
 | Topic | Ruling |
 | --- | --- |
 | Shape | An extension like Books: a menu icon, the chat on one side, the Desk on the other, with tabs. |
-| Price | $99, one time. Reuses the Books license key and checkout. |
-| Refunds | None. Books is to be changed to match later. |
+| Price | $10 a month, its own subscription, through Stripe (§43.8). A Books subscription does not unlock Dev. Changed by Matt on Dec 30, 2026. |
+| Refunds | None. Cancel any time, and access lasts until the paid period ends. The same for Books. |
+| When a subscription ends | Dev locks and shows the unlock page. No export button: the code and issues are on the code host, and the workspace is still there when the user subscribes again. Dec 30, 2026. |
+| Computers and trial | A subscription works on any number of computers. No free trial. Dec 30, 2026. |
 | Where code runs | A rented cloud box first. The user's own machine as a box comes later, behind the same interface. |
 | Providers | Built to be as universal as possible. One runner interface with six operations and one adapter per provider. Fly.io is the provider in the first version. |
 | Code host | Also an adapter. GitHub now. Others in this milestone only if their setup is the same and the GitHub work can be reused. |
@@ -126,19 +128,19 @@ Also decided: Dev sessions cannot write notes, and other jobs in a Dev session a
 
 ## 44.4 Not in the first version
 
-The user's own machine as a box, a second box provider, code hosts other than GitHub, changing the stages of the flow, publishing an app, previews for anything but web apps, a spending cap in dollars, and a Dev lesson in Pane Help.
+The user's own machine as a box, a second box provider, code hosts other than GitHub, changing the stages of the flow, publishing an app, previews for anything but web apps, a spending cap in dollars, a Dev lesson in Pane Help, and an OpenClaw agent as Developer or Auditor (Matt, Dec 29, 2026).
 
 ## 44.5 Known limits to state plainly
 
 - **Pane must be open.** The agents run inside Pane on the user's machine. If Pane closes or the machine sleeps, work stops, even though the box is in the cloud.
 - **Secrets given to the box can be read by the agent,** and so by the model provider. Everywhere else in Pane, agents never see secrets.
-- **The box and the model are billed by their providers.** The $99 is not the whole cost. The unlock page says so.
+- **The box and the model are billed by their providers.** The $10 a month is not the whole cost. The unlock page says so.
 - **A preview link is on the open internet** while it runs.
 - **The merge pass is kept from agents by Pane's own code,** not by the code host. It is one small path, and it must be built and tested as a safety rule. When the connected account is the user's own, "only the user merges" is held by Pane's code alone.
 - **On a free private GitHub repo, GitHub does not protect main.** Pane's own guard is the only one there.
 - **Pane cannot control the provider's environment,** only what it puts in the box.
 - **Code and issues go to whichever model provider the agent uses.**
-- **A key works on one machine, and the check can be removed,** as with Books.
+- **The subscription check can be removed** by someone who builds from source, a code can be shared, and the remembered date can be changed, as with Books (§43.5).
 
 ## 44.6 What the hand test found (Dec 29, 2026, Fly.io Sprites)
 
@@ -182,14 +184,14 @@ Other findings: Fly labels every changing tool as Deletes, which blocks all back
 
 ## 44.9 How Dev attaches
 
-Dev reuses the framework and the key that Books carries (§43.7 and §43.8). Books pieces 2 (framework) and 20 (license check and unlock page) must be on `main` first. If Dev is built before them, Dev carries them instead, unchanged.
+Dev reuses the framework and the subscription check it shares with Books (§43.7 and §43.8). Dev is built first (Matt, Dec 29, 2026): the framework (#1336) must be on `main` before the Dev view, the tool filter (#1392) before the Dev tables and sessions, and the subscription check (#1401) before the unlock page.
 
 - **Registry:** a second row, `dev`, in `src-tauri/src/extensions/mod.rs`. The left menu shows its icon in every build.
 - **Desk:** one more view, `dev`, in `src/lib/stores/deskViews.json`, and `canvas.deskViews.test.ts` changes in the same PR.
 - **Locked:** the `dev` view shows the unlock page (frame 16) and nothing else. No Dev tool is offered to any agent, and no Dev command answers except the unlock ones.
-- **Key:** the same signed key as Books, with product `dev`. One key for one machine, checked offline. A Books key does not unlock Dev.
+- **Subscription:** Dev's own $10 a month subscription, checked as §43.8 says, with the same code box, privacy rule, cancel terms, and development-build switch. The code and the paid-through date are kept in the app's own support folder. After that date Pane checks when it opens, and Dev stays locked until the Pane API can be reached. No grace period, no free trial, and any number of computers. When the subscription ends Dev locks, with no export button. A Books subscription does not unlock Dev.
 - **Code placement:** Rust in `src-tauri/src/dev/`, frontend in `src/lib/dev/`, each with the same separate license file the Books folders carry.
-- **Outside this repository:** a checkout page for Dev and the `dev` product in the key service. The new-key page (§43.8) takes product `dev` too. No refund wording.
+- **Outside this repository:** a $10 a month product for Dev in Stripe, with its payment page (Matt, no code). The Pane API check is the one Books uses, in `pane-ecom-backend` (§43.8). There is no checkout page on paneapp.ai. What §43.8 lists as not ruled or not verified is so for Dev too.
 
 ## 44.10 Places, sessions, and tools
 
@@ -246,7 +248,7 @@ One Rust trait, `CodeHost`, with one adapter for each host. GitHub is the only a
 
 - **Sign-in uses a GitHub App,** "Pane Dev", registered once by Matt under ThreeLaneStudios (#1368), with GitHub's device flow: Pane shows a short code, the browser opens GitHub, and the user types the code. Pane holds only the app's public client id, with no client secret and no server.
 - **Why an App and not a plain OAuth sign-in:** an App's passes expire after 8 hours, carry only the rights the App asks for, and reach only repos the App was installed on. A plain OAuth sign-in with the `repo` scope reaches every repo the account can, and does not expire.
-- **The App asks for:** contents (read and write), pull requests (read and write), issues (read and write), commit statuses and checks (read), and workflows (write, so an agent can add checks).
+- **The App asks for:** contents (read and write), pull requests (read and write), issues (read and write), actions (read, to read check logs), commit statuses and checks (read), and workflows (write, so an agent can add checks).
 - **One setup step for each repo:** its owner installs "Pane Dev" on it.
 - **The connected account's sign-in** is kept in the secrets store as an `oauth` secret bound to `https://api.github.com`. It has no connection row: piece 5 adds a way for app code to bind a secret to an address with no connection row, and piece 6 uses it. This amends §41.1 and ADR-0071. **Not verified:** that §41.5's refresh code can be reused for a sign-in that is not an MCP connection.
 - **Not verified, each by a run on a real repo:** that a pass for an invited account reaches a repo the App is installed on; creating a commit through the API with such a pass; accepting a repo invitation with one; the exact rights a merge needs.
@@ -383,7 +385,7 @@ Dev uses Pane's notification system (§36.7) for three things: a pull request is
 - **Pull requests from others** are never audited or previewed without the user's OK for that commit, and their boxes are given no secrets.
 - **Places:** no Dev tool is offered in Home, a project, or Books, or while Dev is locked.
 - **Secrets:** a box secret is refused for another repo, and its value never appears in a model's context, a chat row, the activity list, or a log.
-- **License:** a Books key does not unlock Dev.
+- **Subscription:** against a fake Pane API, an active Dev subscription unlocks Dev and a Books one does not; and after the paid-through date, an unreachable Pane API leaves Dev locked until it answers.
 - **Matt's live test** is a real web app of his own, from an issue to a merge, on his own machine.
 
 ## 44.24 Build order
@@ -394,7 +396,7 @@ One issue each. Kitteh sets the pull requests for each piece. A piece marked sen
 | --- | --- |
 | 1 | This spec, ADR-0074, and the frames, as a docs PR |
 | 2 | The checks in §44.27, run by hand on a real repo and a real Fly account, with the results recorded on #405 |
-| 3 | Dev as an extension: registry row, the `dev` Desk view, and the locked page (after Books pieces 2 and 20) |
+| 3 | Dev as an extension: registry row, the `dev` Desk view, and the locked page (after the extension framework, #1336) |
 | 4 | Dev as a place: sessions, the tool filter, and the tables (sensitive) |
 | 5 | The runner: the trait, the fake, and the Fly adapter (sensitive) |
 | 6 | The code host: the trait, the fake, the GitHub adapter's sign-in and read side, and the cache (sensitive) |
@@ -409,10 +411,10 @@ One issue each. Kitteh sets the pull requests for each piece. A piece marked sen
 | 15 | The Code tab: editor, terminal, the user's box, and commits |
 | 16 | Box secrets, with the ADR-0071 amendment (sensitive) |
 | 17 | Picking up after Pane was closed (sensitive) |
-| 18 | The `dev` key, the unlock page, and the two templates (sensitive) |
+| 18 | The Dev unlock page on the subscription check (after #1401), and the two templates (sensitive) |
 | 19 | Small-screen pass and the journeys |
 
-Pieces 3 to 12 give a loop Matt can run from an issue to a merge. Outside this repository: the Dev checkout page and key product, two docs pages (making an account for your agents, and publishing your app), and registering the "Pane Dev" GitHub App (#1368), which only Matt can do.
+Pieces 3 to 12 give a loop Matt can run from an issue to a merge. Outside this repository: the Dev product in Stripe, the check in `pane-ecom-backend`, two docs pages (making an account for your agents, and publishing your app), and registering the "Pane Dev" GitHub App (#1368), which only Matt can do.
 
 ## 44.25 Changes to other sections
 
