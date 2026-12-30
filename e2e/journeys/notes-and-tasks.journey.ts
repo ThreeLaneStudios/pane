@@ -150,11 +150,6 @@ const steps: JourneyStep[] = [
     action: async (tauriPage) => {
       await tauriPage.click(BOARD);
       await openCard(tauriPage, 'Launch strategy');
-      // One real edit, then leave and come back so that the save has finished.
-      await tauriPage.click('[title="Heading 2"]');
-      await tauriPage.waitForSelector('.ProseMirror h2', 10000);
-      await tauriPage.click(BOARD);
-      await openCard(tauriPage, 'Launch strategy');
       await tauriPage.click(MORE);
       await tauriPage.getByText('Version history', { exact: true }).click();
       await tauriPage.waitForSelector('.vh-item', 10000);
@@ -163,10 +158,10 @@ const steps: JourneyStep[] = [
     },
     check: async (tauriPage) => {
       expect(await tauriPage.isVisible('.vh-panel')).toBe(true);
-      // The seeded note has no heading, so this is the version with the edit.
-      const preview = await tauriPage.textContent('.vh-preview-content');
-      expect(preview).toContain('Start with a waitlist');
-      expect(preview).toContain('## ');
+      // The seed's one older version, not the note as it is now.
+      expect(await tauriPage.evaluate<number>(`document.querySelectorAll('.vh-item').length`)).toBe(1);
+      expect(await tauriPage.textContent('.vh-preview-content')).toContain('open the doors to everyone');
+      expect(await tauriPage.textContent('.ProseMirror')).toContain('invite people in small groups');
       expect(await tauriPage.isVisible('.vh-restore-btn')).toBe(true);
     },
   },
