@@ -1,4 +1,9 @@
 {
   "generate-an-image": ["openrouter-connected"],
-  "notifications": ["due-tasks-seeded"]
+  "notifications": ["due-tasks-seeded"],
+  "categories": ["docs-demo-seeded"],
+  "folders": ["docs-demo-seeded"],
+  "pinned-notes": ["docs-demo-seeded"],
+  "templates": ["docs-demo-seeded"],
+  "projects": ["docs-demo-seeded"]
 }

@@ -14,6 +14,11 @@ const PUBLISHED = [
   'answer-a-few-questions',
   'upload-documents',
   'notifications',
+  'categories',
+  'folders',
+  'pinned-notes',
+  'templates',
+  'projects',
 ];
 
 const workflow = fs.readFileSync('.github/workflows/journeys.yml', 'utf8');

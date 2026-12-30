@@ -362,6 +362,11 @@ jobs:
             ["answer-a-few-questions"]="answer-a-few-questions"
             ["upload-documents"]="upload-documents"
             ["notifications"]="notifications"
+            ["categories"]="categories"
+            ["folders"]="folders"
+            ["pinned-notes"]="pinned-notes"
+            ["templates"]="templates"
+            ["projects"]="projects"
           )
 
           mkdir -p /tmp/journey-status

@@ -9,6 +9,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 ## [Unreleased]
 
 - Dropdowns now look the same across Pane, and are easy to read on Linux, where some showed pale text on a white box. On a Mac, the Project Settings dropdowns are no longer thin. (#1416)
+- internal: walkthroughs for the Categories, Folders, Pinned notes, Templates, and Projects docs pages, with the test seed they start from. (#1409)
 
 ## [1.0.114] - 2026-12-28
 

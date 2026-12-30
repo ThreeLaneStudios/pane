@@ -125,7 +125,9 @@ mod tests {
     use crate::ai::connections::ai_configure_and_save;
     use crate::database::{self, DbState};
     use crate::notes::{create_note, CreateNoteRequest};
-    use crate::projects::{create_project_internal, CreateProjectRequest};
+    use crate::projects::{
+        create_folder_internal, create_project_internal, CreateFolderRequest, CreateProjectRequest,
+    };
     use rusqlite::Connection;
     use std::path::PathBuf;
     use tauri::Manager;
@@ -180,8 +182,14 @@ mod tests {
     // on issue #585 ("Capability name: anthropic-connected") and Reed's
     // rescope (item 6, "Setup per tester"): "a new KNOWN_SEED_CAPABILITIES
     // entry, a new dispatch arm mirroring the openrouter-connected one."
-    const KNOWN_SEED_CAPABILITIES: &[&str] =
-        &["openrouter-connected", "due-tasks-seeded", "anthropic-connected"];
+    // #1409: "docs-demo-seeded" -- the data the categories, folders, pinned
+    // notes, templates, and projects walkthroughs start from.
+    const KNOWN_SEED_CAPABILITIES: &[&str] = &[
+        "openrouter-connected",
+        "due-tasks-seeded",
+        "anthropic-connected",
+        "docs-demo-seeded",
+    ];
 
     /// #585 PR 1 (item 2, the leak proof): a deliberately fake, obviously-
     /// not-real marker string -- NEVER a real Anthropic key. Read from the
@@ -1003,6 +1011,141 @@ mod tests {
                 task.id, task.title, task.status, task.due_date,
             );
             capability_outcomes.push(("due-tasks-seeded".to_string(), Ok(None)));
+        }
+
+        // Step 2f (#1409): "docs-demo-seeded" -- four favorite projects with no
+        // category, and `App Launch` with three folders, a few Cabinet notes,
+        // and a few tasks (two due today). Without it every one of the five
+        // walkthroughs would have to build its data on screen. Same real
+        // commands as "due-tasks-seeded" above, and fatal on failure for the
+        // same reason: plain local writes.
+        if seed_requirements.iter().any(|c| c == "docs-demo-seeded") {
+            let new_project = |name: &str| {
+                create_project_internal(
+                    &CreateProjectRequest {
+                        name: name.to_string(),
+                        description: None,
+                        color: None,
+                        category: None,
+                        first_folder_name: None,
+                        is_favorite: Some(true),
+                        agent_id: agent.id.clone(),
+                    },
+                    &app.state::<DbState>(),
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: project {name} failed: {e}"))
+            };
+            let launch = new_project("App Launch");
+            for name in ["Client Work", "Newsletter", "Home Renovation"] {
+                new_project(name);
+            }
+
+            let new_folder = |name: &str| {
+                create_folder_internal(
+                    CreateFolderRequest {
+                        project_id: launch.id.clone(),
+                        name: name.to_string(),
+                        parent_id: None,
+                    },
+                    app.state::<DbState>(),
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: folder {name} failed: {e}"))
+            };
+            // `General` came with the project and is its default folder.
+            let development = new_folder("Development");
+            let marketing = new_folder("Marketing");
+
+            let new_note = |title: &str,
+                            content: &str,
+                            status: Option<&str>,
+                            folder_id: Option<String>,
+                            due_date: Option<String>| {
+                create_note(
+                    CreateNoteRequest {
+                        project_id: launch.id.clone(),
+                        folder_id,
+                        title: title.to_string(),
+                        content: Some(content.to_string()),
+                        tags: None,
+                        status: status.map(str::to_string),
+                        priority: None,
+                        due_date,
+                        parent_id: None,
+                    },
+                    app.state::<DbState>(),
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: note {title} failed: {e}"))
+            };
+            // Cabinet notes, in the default folder.
+            new_note(
+                "Project overview",
+                "A mobile app that helps small teams plan their week.\n\n\
+                 Launch goal: 500 signups in the first month.",
+                Some("cabinet"),
+                None,
+                None,
+            );
+            new_note(
+                "Launch strategy",
+                "Start with a waitlist, then invite people in small groups.\n\n\
+                 Share progress every week.",
+                Some("cabinet"),
+                None,
+                None,
+            );
+            new_note(
+                "Ideal customer",
+                "A team lead at a small studio who juggles several projects.\n\n\
+                 Wants one calm place for plans and notes.",
+                Some("cabinet"),
+                None,
+                None,
+            );
+            new_note(
+                "Daily Tasks",
+                "## Priorities\n\nThe one thing that matters most today.\n\n\
+                 ## To do\n\nSmaller jobs to clear.",
+                Some("cabinet"),
+                None,
+                None,
+            );
+
+            let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+            new_note(
+                "Write the launch post",
+                "A short post that says what the app does.",
+                Some("todo"),
+                Some(marketing.id.clone()),
+                Some(today.clone()),
+            );
+            new_note(
+                "Plan the demo video",
+                "Two minutes, one screen at a time.",
+                Some("todo"),
+                Some(marketing.id.clone()),
+                None,
+            );
+            new_note(
+                "Build the signup form",
+                "Name and email, nothing else.",
+                Some("in_progress"),
+                Some(development.id.clone()),
+                Some(today),
+            );
+            new_note(
+                "Check the pricing page",
+                "Read it once as a new visitor.",
+                Some("review"),
+                Some(marketing.id.clone()),
+                None,
+            );
+
+            eprintln!(
+                "[seed_journey_fixture] seeded docs-demo-seeded: 4 projects, App Launch id={} \
+                 (db={test_db})",
+                launch.id
+            );
+            capability_outcomes.push(("docs-demo-seeded".to_string(), Ok(None)));
         }
 
         // Step 2e (#585 PR 1, item 1 -- "anthropic-connected"): a fourth
