@@ -521,6 +521,24 @@ mod tests {
         }
     }
 
+    /// #1411: the memory, smart features, and backup walkthroughs each ask
+    /// for seed data, and every capability they name is one this file knows.
+    #[test]
+    fn seed_requirements_for_the_1411_walkthroughs_name_known_capabilities() {
+        let requirements: std::collections::HashMap<String, Vec<String>> =
+            serde_json::from_str(include_str!("../../e2e/journeys/seed-requirements.json"))
+                .expect("seed-requirements.json parses");
+        for journey in ["backup-and-restore", "memory-system", "smart-features"] {
+            let wanted = requirements
+                .get(journey)
+                .unwrap_or_else(|| panic!("{journey} has no seed requirement"));
+            assert!(!wanted.is_empty(), "{journey} asks for nothing");
+            for capability in wanted {
+                validate_capability_known(capability).expect("known capability");
+            }
+        }
+    }
+
     /// Non-vacuity, direction 2: an unrecognised token fails, and fails
     /// BY NAME -- reverting `validate_capability_known` to unconditionally
     /// return `Ok(())` (the vacuous shape) fails exactly this assertion,
