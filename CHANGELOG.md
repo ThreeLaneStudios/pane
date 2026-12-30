@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- internal: walkthroughs for the Categories, Folders, Pinned notes, Templates, and Projects docs pages, with the test seed they start from. (#1409)
+
 ## [1.0.114] - 2026-12-28
 
 - internal: removed the unused `fetch_gateway_models` command and updated internal docs that still described the old first-run setup. (#1328)
