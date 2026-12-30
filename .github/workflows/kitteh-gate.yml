@@ -13,7 +13,7 @@ name: CI - Kitteh Gate
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
