@@ -868,8 +868,21 @@
     box-shadow: 0 0 0 3px rgba(0,228,228,0.08);
   }
 
+  /* #1416: full-size dropdowns take the Smart Features model dropdown's values. */
   select.input {
     cursor: pointer;
+    padding: 10px 32px 10px 12px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    color: var(--text-primary);
+    font-size: 14px;
+  }
+
+  select.input:focus {
+    background-color: var(--bg-secondary);
+    border-color: var(--accent);
+    box-shadow: none;
   }
 
   .new-project-agent-picker {

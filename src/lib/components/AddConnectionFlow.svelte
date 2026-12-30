@@ -653,6 +653,19 @@
     outline: none;
   }
 
+  .field select {
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 10px 32px 10px 12px;
+    font-size: 14px;
+    color: var(--text-primary);
+  }
+
+  .field select:focus {
+    border-color: var(--accent);
+  }
+
   .field input.error-input {
     border: 1px solid rgba(239, 68, 68, 0.6);
   }

@@ -59,14 +59,16 @@ describe('C12 — New job dialog dropdowns no longer render too short to read', 
   /// Root cause, confirmed by §8a sibling-parity check (#3128): the 3
   /// <select class="inp">s (Project/Agent/Frequency) never got
   /// `appearance: none`, so WKWebView's native select chrome ignored
-  /// min-height above for the select's own rendered box. Mutation
-  /// (actually run — see report): remove the `select.inp { appearance:
-  /// none; ... }` rule — reddens (declaration absent).
-  it('select.inp declares appearance: none (and -webkit-appearance: none)', () => {
-    const match = panelSource.match(/select\.inp\s*\{[^}]*\}/);
-    expect(match, 'select.inp rule must exist').toBeTruthy();
-    expect(match![0]).toMatch(/appearance:\s*none/);
-    expect(match![0]).toMatch(/-webkit-appearance:\s*none/);
+  /// min-height above for the select's own rendered box. #1416 moved that
+  /// declaration out of this panel into the one shared rule in app.css,
+  /// which covers every <select>. Mutation: remove the declarations from
+  /// `select:not([multiple])` in app.css — reddens.
+  it('the shared select rule in app.css declares appearance: none (and -webkit-appearance: none)', () => {
+    const appCss = readFileSync(resolve(__dirname, '../../app.css'), 'utf-8');
+    const match = appCss.match(/select:not\(\[multiple\]\)\s*\{[^}]*\}/);
+    expect(match, 'the shared select rule must exist').toBeTruthy();
+    expect(match![0]).toMatch(/[^-]appearance:\s*none !important/);
+    expect(match![0]).toMatch(/-webkit-appearance:\s*none !important/);
   });
 });
 

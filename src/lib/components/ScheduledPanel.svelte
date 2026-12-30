@@ -1788,18 +1788,20 @@
      padding/sizing (Settings.svelte's .select-input, Editor.svelte,
      ChatPanel.svelte) — §8a sibling-parity check (git log -S'appearance'
      on this file) confirmed this was a plain omission, never a
-     deliberate removal. Same custom-arrow pattern as Settings.svelte's
-     .select-input, sized for this panel's existing 9px/12px padding.
-     #927: the arrow is SearchableSelect's chevron, as Project and Agent draw it. */
+     deliberate removal. #1416: app.css now sets appearance and the arrow
+     for every <select>; this rule makes Frequency match the Project and
+     Agent SearchableSelects beside it. */
   select.inp {
-    appearance: none;
-    -webkit-appearance: none;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none'%3E%3Cpath d='M1 1L6 6L11 1' stroke='rgba(255,255,255,0.4)' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right var(--jobs-select-arrow-inset) center;
-    padding-right: var(--jobs-select-pad-right);
+    padding: 10px 32px 10px 12px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: normal;
     cursor: pointer;
   }
+  select.inp:focus { outline: none; border-color: var(--accent); }
   .g2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .when { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .when .inp { width: auto; }
