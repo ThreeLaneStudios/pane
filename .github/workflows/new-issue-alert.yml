@@ -1,0 +1,55 @@
+name: New issue alert
+
+# #1402. Posts one line to the CI Discord channel when an issue is opened by
+# someone other than the two team accounts: the author, the title, and the
+# link. Never the body.
+#
+# `issues` runs THIS file from the default branch. The title and login are read
+# from the event file by scripts/issue-alert/build.py, so neither is ever put
+# in a shell or an expression. Issues created with a workflow's own GITHUB_TOKEN
+# start no workflow, so they are not alerted. A hand start (main only) sends
+# whichever issue you name. No concurrency group: a queued run could be
+# cancelled and its alert lost.
+#
+# Team ids: scripts/ci-guards/kitteh-gate-config.sh. Tests:
+# scripts/tests/issue-alert/.
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to post
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  new-issue-alert:
+    name: Post a new issue to Discord
+    if: github.event_name == 'issues' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build the message
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source scripts/ci-guards/kitteh-gate-config.sh
+          python3 -I scripts/issue-alert/build.py discord-payload.json
+
+      - name: Post to Discord
+        if: steps.build.outputs.send == 'true'
+        env:
+          DISCORD_CI_WEBHOOK_URL: ${{ secrets.DISCORD_CI_WEBHOOK_URL }}
+        run: bash scripts/ci/post-discord-webhook.sh discord-payload.json
