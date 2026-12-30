@@ -1014,8 +1014,8 @@ mod tests {
         }
 
         // Step 2f (#1409): "docs-demo-seeded" -- four favorite projects with no
-        // category, and `App Launch` with three folders, a few Cabinet notes,
-        // and a few tasks (two due today). Without it every one of the five
+        // category, `App Launch` with three folders, a few Cabinet notes, and a
+        // few tasks (two due today), and `Client Work` with two High tasks. Without it every one of the five
         // walkthroughs would have to build its data on screen. Same real
         // commands as "due-tasks-seeded" above, and fatal on failure for the
         // same reason: plain local writes.
@@ -1036,7 +1036,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("seed_journey_fixture: project {name} failed: {e}"))
             };
             let launch = new_project("App Launch");
-            for name in ["Client Work", "Newsletter", "Home Renovation"] {
+            let client_work = new_project("Client Work");
+            for name in ["Newsletter", "Home Renovation"] {
                 new_project(name);
             }
 
@@ -1085,7 +1086,7 @@ mod tests {
                 None,
                 None,
             );
-            new_note(
+            let strategy = new_note(
                 "Launch strategy",
                 "Start with a waitlist, then invite people in small groups.\n\n\
                  Share progress every week.",
@@ -1093,6 +1094,28 @@ mod tests {
                 None,
                 None,
             );
+            // #1410: one older version, dated a day back, so the Version
+            // history step has something that differs from the note to show.
+            {
+                let state = app.state::<DbState>();
+                let conn = state.0.lock().expect("seed_journey_fixture: database lock failed");
+                let version_id = crate::versions::save_version(
+                    &conn,
+                    &strategy.id,
+                    "Start with a waitlist, then open the doors to everyone.\n\n\
+                     Share progress every week.",
+                    "manual_edit",
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: older version failed: {e}"));
+                conn.execute(
+                    "UPDATE note_versions SET created_at = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+                        version_id
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: dating the version failed: {e}"));
+            }
             new_note(
                 "Ideal customer",
                 "A team lead at a small studio who juggles several projects.\n\n\
@@ -1139,6 +1162,30 @@ mod tests {
                 Some(marketing.id.clone()),
                 None,
             );
+
+            // #1410: two High tasks in a second project, so All Tasks shows
+            // cards from two projects and a priority filter has something to
+            // keep. No due date, so Due Today lists do not change.
+            for (title, content, status) in [
+                ("Send the proposal", "The scope and the price, on one page.", "todo"),
+                ("Update the client site", "Swap in the new photos.", "in_progress"),
+            ] {
+                create_note(
+                    CreateNoteRequest {
+                        project_id: client_work.id.clone(),
+                        folder_id: None,
+                        title: title.to_string(),
+                        content: Some(content.to_string()),
+                        tags: None,
+                        status: Some(status.to_string()),
+                        priority: Some("high".to_string()),
+                        due_date: None,
+                        parent_id: None,
+                    },
+                    app.state::<DbState>(),
+                )
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: note {title} failed: {e}"));
+            }
 
             eprintln!(
                 "[seed_journey_fixture] seeded docs-demo-seeded: 4 projects, App Launch id={} \

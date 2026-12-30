@@ -741,7 +741,7 @@
 
     // #3044 ruling: Cmd+T removed — only Cmd+N creates a note.
 
-    if (meta && e.shiftKey && e.key === 'f') {
+    if (meta && e.shiftKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       showQuickSwitcher = true;
     }

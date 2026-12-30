@@ -19,6 +19,10 @@ const PUBLISHED = [
   'pinned-notes',
   'templates',
   'projects',
+  'home-chat',
+  'notes-and-tasks',
+  'all-tasks',
+  'trash',
 ];
 
 const workflow = fs.readFileSync('.github/workflows/journeys.yml', 'utf8');
