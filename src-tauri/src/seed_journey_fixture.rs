@@ -534,7 +534,7 @@ mod tests {
         let requirements: std::collections::HashMap<String, Vec<String>> =
             serde_json::from_str(include_str!("../../e2e/journeys/seed-requirements.json"))
                 .expect("seed-requirements.json parses");
-        for journey in ["backup-and-restore", "memory-system", "smart-features"] {
+        for journey in ["backup-and-restore", "memory-system", "smart-features", "connections"] {
             let wanted = requirements
                 .get(journey)
                 .unwrap_or_else(|| panic!("{journey} has no seed requirement"));

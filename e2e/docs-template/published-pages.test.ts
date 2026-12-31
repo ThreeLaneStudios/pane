@@ -26,6 +26,7 @@ const PUBLISHED = [
   'backup-and-restore',
   'memory-system',
   'smart-features',
+  'connections',
 ];
 
 const workflow = fs.readFileSync('.github/workflows/journeys.yml', 'utf8');
