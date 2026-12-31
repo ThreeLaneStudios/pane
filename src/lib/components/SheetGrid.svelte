@@ -2231,7 +2231,8 @@
         columnId = newCols[newCols.length - 1].id;
       }
 
-      await api.updateSheetCell(rowId, columnId, char, null);
+      // A lone "=" is an unfinished formula: skip the save and let the editor take it.
+      if (char !== '=') await api.updateSheetCell(rowId, columnId, char, null);
       await refetchSheetData();
 
       const underlyingRowIdx = pivoted.rows.findIndex((r) => r.row.id === rowId);

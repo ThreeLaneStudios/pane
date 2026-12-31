@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Fixed: Pressing "=" in an empty cell below or beside a sheet's data now opens the editor, so you can type a formula there. It no longer shows an error or leaves an extra blank row. (#643)
 - Fixed: In Settings, a Smart Features connection result no longer disappears if you choose or test a provider while the page is still loading. (#1411)
 - internal: walkthroughs for the Memory System, Smart Features and Semantic Search, and Backup and Restore docs pages, with the test seed and stand-in AI replies they use. (#1411)
 - Fixed: Cmd or Ctrl+Shift+F opens search when the keyboard reports a capital F, as it does with Shift held. It already opened on a Mac, and still does. (#1410)
