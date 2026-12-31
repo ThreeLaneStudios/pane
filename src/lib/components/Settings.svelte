@@ -1043,12 +1043,6 @@
       // §29: Load internal provider settings — no fallback to primary provider per §27.6.2 rule 3
       // If internal_provider is null, dropdown stays empty (truthful UI state)
       try {
-        let intProvResult = await invoke('get_ai_setting', { key: 'internal_provider' }) as string | null;
-        console.log('[Settings] Loaded internal provider from DB:', intProvResult);
-        if (intProvResult) {
-          internalProvider = intProvResult;
-        }
-
         // C50 (#3171 PR 1): no key field to read back — openrouter/anthropic/
         // venice each resolve their key from the matching Provider Connection
         // at call time on the backend (`internalProviderOptions`, derived from
@@ -1064,6 +1058,13 @@
         let intConfiguredAtResult = await invoke('get_ai_setting', { key: 'internal_configured_at' }) as string | null;
         internalConfiguredAt = intConfiguredAtResult ?? null;
         
+        // Assigned after the endpoint: this assignment starts the Ollama auto-probe.
+        let intProvResult = await invoke('get_ai_setting', { key: 'internal_provider' }) as string | null;
+        console.log('[Settings] Loaded internal provider from DB:', intProvResult);
+        if (intProvResult) {
+          internalProvider = intProvResult;
+        }
+
         console.log('[Settings] Internal provider state after load:', internalProvider);
         
         // §28.1 INVARIANT: On-load, Ollama stays 'not-tested' — success requires a real probe.
@@ -1073,8 +1074,6 @@
         // (neutral) regardless of provider until an explicit Test/Save — the status DOT
         // (Commit 5, rendered in the template) is what shows grey/green/red now, driven by
         // internalConfiguredAt + internalConnectionStatus, not this on-load branch.
-        internalConnectionStatus = 'not-tested';
-        internalConnectionMessage = 'Not tested';
         // C50 (#3171 PR 1): openrouter/anthropic/venice no longer gate on a
         // locally-read key — Provider Connections already holds it. Ollama
         // still requires its own prior successful probe (internalConfiguredAt

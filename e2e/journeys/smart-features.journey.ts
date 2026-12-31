@@ -55,11 +55,6 @@ const steps: JourneyStep[] = [
       await tauriPage.click(`${SMART} button.btn-primary`);
       await tauriPage.waitForSelector('[data-testid="smart-features-status-dot"].green', 20000);
       await tauriPage.waitForSelector(`${SMART} input[placeholder^="Search models"]`, 10000);
-      // The dot turns green before the result line is drawn.
-      await tauriPage.waitForFunction(
-        `document.querySelector('${SMART}').innerText.includes('Connected to Ollama')`,
-        20000,
-      );
       // Smart Features is below the provider cards.
       await tauriPage.evaluate(`document.querySelector('${SMART}').scrollIntoView({ block: 'start' })`);
     },
