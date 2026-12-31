@@ -44,14 +44,50 @@ function localDate(now) {
   return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 
+// #1411: the messages the memory and smart features walkthroughs send, and the
+// two background requests they set off. Everything else keeps today's bytes.
+export const SIMPLE_QUESTION = 'Is Tokyo in Japan?';
+export const SIMPLE_ANSWER = 'Yes. Tokyo is the capital of Japan.';
+export const MEMORY_SAY = 'We decided the newsletter goes out every Friday.';
+export const MEMORY_REPLY = 'Noted. The newsletter goes out every Friday.';
+export const MEMORY_FACT = 'The newsletter goes out every Friday.';
+
+const CLASSIFIER_PROMPT = 'You are a message complexity classifier';
+const EXTRACTION_PROMPT = 'You are a memory extraction system';
+const say = (content) => ({ role: 'assistant', content });
+
+/** The shape `ai/scheduler.rs` parses, for the one trigger sentence. */
+const EXTRACTED = JSON.stringify([
+  {
+    fact: MEMORY_FACT,
+    category: 'decision',
+    confidence: 5,
+    is_personal: false,
+    attribution: 'user',
+    source: 'user',
+    scope: 'durable',
+  },
+]);
+
 export function mockOllamaReply(body, now = new Date()) {
   const messages = body?.messages;
-  if (!Array.isArray(messages) || !body.tools?.length) return todaysMessage();
+  if (!Array.isArray(messages)) return todaysMessage();
   const last = messages.map((m) => m?.role).lastIndexOf('user');
-  if (last < 0 || !String(messages[last].content).includes(HOME_CHAT_ASK)) return todaysMessage();
-  if (messages.slice(last + 1).some((m) => m?.role === 'tool')) {
-    return { role: 'assistant', content: HOME_CHAT_DONE };
+  if (last < 0) return todaysMessage();
+  const asked = String(messages[last].content);
+
+  // The two background requests are told apart first: each quotes the chat.
+  if (asked.startsWith(EXTRACTION_PROMPT)) {
+    return asked.includes(`\nUser: ${MEMORY_SAY}\nAssistant: `) ? say(EXTRACTED) : todaysMessage();
   }
+  if (String(messages[0]?.content).startsWith(CLASSIFIER_PROMPT)) {
+    return asked.includes(`User message:\n${SIMPLE_QUESTION}\n\nOutput ONLY`) ? say('YES') : todaysMessage();
+  }
+  if (asked.includes(SIMPLE_QUESTION)) return say(SIMPLE_ANSWER);
+  if (asked.includes(MEMORY_SAY)) return say(MEMORY_REPLY);
+
+  if (!body.tools?.length || !asked.includes(HOME_CHAT_ASK)) return todaysMessage();
+  if (messages.slice(last + 1).some((m) => m?.role === 'tool')) return say(HOME_CHAT_DONE);
   return {
     role: 'assistant',
     content: '',
@@ -65,4 +101,26 @@ export function mockOllamaReply(body, now = new Date()) {
       },
     ],
   };
+}
+
+/** `/api/embed`: one vector per string, the same for the same text, never all
+ * zero. `null` when the body carries no text. */
+export function mockOllamaEmbed(body) {
+  const input = body?.input;
+  const texts = typeof input === 'string' ? [input] : Array.isArray(input) ? input : null;
+  if (!texts) return null;
+  const vector = (text) => {
+    const sums = [1, 0, 0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < text.length; i++) sums[i % sums.length] += text.charCodeAt(i) / 1000;
+    return sums;
+  };
+  return { model: body.model, embeddings: texts.map((t) => vector(String(t))) };
+}
+
+/** `/api/tags`. A request addressed to `localhost` also lists a smaller chat
+ * model and an embedding model. The other walkthroughs reach the stand-in at
+ * `127.0.0.1`, so their model lists stay one model long. */
+export function mockOllamaTags(host, model) {
+  const names = String(host).startsWith('localhost') ? [model, `${model}:1b`, 'nomic-embed-text'] : [model];
+  return { models: names.map((name) => ({ name })) };
 }

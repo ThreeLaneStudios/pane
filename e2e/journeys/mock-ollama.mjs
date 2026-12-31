@@ -32,7 +32,7 @@
 // requirement. Matches §25.13's "no model, no cron at run time": a static-
 // response listener, nothing else.
 import http from 'node:http';
-import { mockOllamaReply } from './_mock_ollama_reply.mjs';
+import { mockOllamaEmbed, mockOllamaReply, mockOllamaTags } from './_mock_ollama_reply.mjs';
 
 const MODEL_NAME = process.env.MOCK_OLLAMA_MODEL ?? 'llama3.2';
 
@@ -56,7 +56,7 @@ function readRequestBody(req) {
 const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/api/tags') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ models: [{ name: MODEL_NAME }] }));
+    res.end(JSON.stringify(mockOllamaTags(req.headers.host, MODEL_NAME)));
     return;
   }
   if (req.method === 'POST' && req.url === '/api/chat') {
@@ -75,6 +75,13 @@ const server = http.createServer(async (req, res) => {
         done_reason: 'stop',
       }) + '\n',
     );
+    return;
+  }
+  // #1411: semantic search indexing.
+  if (req.method === 'POST' && req.url === '/api/embed') {
+    const vectors = mockOllamaEmbed(await readRequestBody(req));
+    res.writeHead(vectors ? 200 : 400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(vectors ?? { error: 'no input' }));
     return;
   }
   res.writeHead(404);

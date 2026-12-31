@@ -23,6 +23,9 @@ const PUBLISHED = [
   'notes-and-tasks',
   'all-tasks',
   'trash',
+  'backup-and-restore',
+  'memory-system',
+  'smart-features',
 ];
 
 const workflow = fs.readFileSync('.github/workflows/journeys.yml', 'utf8');

@@ -371,6 +371,9 @@ jobs:
             ["notes-and-tasks"]="notes-and-tasks"
             ["all-tasks"]="all-tasks"
             ["trash"]="trash"
+            ["backup-and-restore"]="backup-and-restore"
+            ["memory-system"]="memory-system"
+            ["smart-features"]="smart-features"
           )
 
           mkdir -p /tmp/journey-status

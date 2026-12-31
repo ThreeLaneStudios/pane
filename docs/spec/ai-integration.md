@@ -4773,8 +4773,10 @@ next to the "SMART FEATURES" section title (not a full pill+border — the exist
 unchanged) — grey/`!internal_configured_at`, green/configured+no error, red/configured+
 `internalConnectionStatus === 'error'`. The on-load auto-success previously in §28.1's Ollama
 probe area (which set `internalConnectionStatus = 'success'` whenever a saved key/endpoint
-existed, independent of `internal_configured_at`) is removed — load now always resets to
-`not-tested` per the §28.1 invariant, and the dot (not `internalConnectionStatus`) is what shows
+existed, independent of `internal_configured_at`) is removed — the status starts as
+`not-tested` when Settings opens, and the on-load read never writes it, so it cannot undo a
+choice or a test made while the page is loading; the saved endpoint is read before the saved
+provider, so the auto-probe uses it. The dot (not `internalConnectionStatus`) is what shows
 grey pre-Test. Ollama is the only provider still gated on a real probe; openrouter/anthropic/
 venice set `internalConnectionStatus = 'success'` immediately on selection (C50 / #3171 PR 1) —
 Provider Connections already validated the key, so there is nothing left here to test.
