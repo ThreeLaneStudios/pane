@@ -73,7 +73,7 @@ const steps: JourneyStep[] = [
   {
     name: 'give-it-a-key',
     title: `Give it a key.`,
-    caption: `If the service needs a key, paste it and click “Save and test.” Pane saves it to your system keychain. If the service uses sign-in instead, Pane opens its page in your browser.`,
+    caption: `If the service needs a key, paste it and click “Save and test.” Pane saves it to your system keychain. If the service uses sign-in instead, Pane shows a “Sign in with your browser” button.`,
     action: async (tauriPage) => {
       await tauriPage.click('[data-testid="add-connection-continue-btn"]');
       await tauriPage.waitForSelector('[data-testid="add-connection-key-dialog"]', 15000);
@@ -156,7 +156,7 @@ const steps: JourneyStep[] = [
   },
   {
     name: 'background-jobs-ask',
-    title: `Background jobs ask first.`,
+    title: `Background jobs ask before they act.`,
     caption: `In “Jobs,” click “Run now,” then “Review.” A job that needs an Acts tool asks in its own session. “Allow” lets all background jobs use Acts tools there, and “Not now” keeps them blocked. Jobs can never use Deletes tools.`,
     fork: [{ journey: 'schedule-a-job', label: 'Schedule a job' }],
     action: async (tauriPage) => {
