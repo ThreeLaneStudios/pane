@@ -554,6 +554,14 @@ pub enum CapabilityProbe {
 /// other).
 const ADDRESS_NOT_ALLOWED: &str = "Pane only connects to https addresses on the public internet.";
 
+/// #1411: which loopback address stands in for a connection's address during a
+/// walkthrough run, or `None`, which is every other case.
+#[cfg(debug_assertions)]
+#[allow(dead_code)]
+fn test_stand_in_address(_test_mode: Option<&str>, _base: Option<&str>, _raw_url: &str) -> Option<url::Url> {
+    None
+}
+
 /// The full four-step guard `web_fetch` already uses (`net_guard.rs`'s own
 /// module doc comment): scheme allowlist, hostname pre-check, DNS
 /// resolution + IP-class blocklist, THEN a client pinned to the exact
@@ -2486,6 +2494,238 @@ mod tests {
         assert_eq!(lookup.err(), Some(GuardedConnectError::LookupFailed));
         let refused = open_guarded_connection("https://127.0.0.2/mcp", "t").await;
         assert_eq!(refused.err(), Some(GuardedConnectError::NotAllowed), "a blocked address is still refused");
+    }
+
+    // ── #1411: the debug-only stand-in for walkthrough runs ─────────────
+    //
+    // `cfg(debug_assertions)` on all of it: the function does not exist in a
+    // release build, so a release-profile test build has nothing to test.
+
+    #[cfg(debug_assertions)]
+    const STAND_IN_BASE: &str = "http://127.0.0.1:49152";
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_stand_in_address_redirects_only_in_the_full_case() {
+        for (address, expected) in [
+            ("https://mcp.example.com/mcp", "http://127.0.0.1:49152/mcp"),
+            ("https://mcp.example.com/", "http://127.0.0.1:49152/"),
+            ("https://mcp.example.com/a/b?c=d", "http://127.0.0.1:49152/a/b?c=d"),
+        ] {
+            let got = test_stand_in_address(Some("1"), Some(STAND_IN_BASE), address);
+            assert_eq!(got.map(|u| u.to_string()).as_deref(), Some(expected), "{address}");
+        }
+        for base in ["http://127.0.0.1:1", "http://127.0.0.1:65535"] {
+            let got = test_stand_in_address(Some("1"), Some(base), "https://mcp.example.com/mcp");
+            assert_eq!(got.map(|u| u.to_string()), Some(format!("{base}/mcp")));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_stand_in_address_refuses_without_test_mode() {
+        for mode in [None, Some(""), Some("0"), Some("true"), Some("11"), Some(" 1"), Some("1 ")] {
+            assert_eq!(test_stand_in_address(mode, Some(STAND_IN_BASE), "https://mcp.example.com/mcp"), None, "{mode:?}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_stand_in_address_refuses_every_base_but_loopback_and_a_port() {
+        for base in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("https://127.0.0.1:49152"),
+            Some("HTTP://127.0.0.1:49152"),
+            Some("ftp://127.0.0.1:49152"),
+            Some("127.0.0.1:49152"),
+            // No port, or not a plain port number.
+            Some("http://127.0.0.1"),
+            Some("http://127.0.0.1:"),
+            Some("http://127.0.0.1:0"),
+            Some("http://127.0.0.1:00080"),
+            Some("http://127.0.0.1:65536"),
+            Some("http://127.0.0.1:99999999999"),
+            Some("http://127.0.0.1:+80"),
+            Some("http://127.0.0.1:-1"),
+            Some("http://127.0.0.1:0x50"),
+            Some("http://127.0.0.1:\u{0668}\u{0660}"),
+            // Anything after the port.
+            Some("http://127.0.0.1:49152/"),
+            Some("http://127.0.0.1:49152/mcp"),
+            Some("http://127.0.0.1:49152?x=1"),
+            Some("http://127.0.0.1:49152#x"),
+            Some("http://127.0.0.1:49152\\@evil.net"),
+            Some("http://127.0.0.1:49152@evil.net"),
+            Some("http://127.0.0.1:49152 "),
+            Some("http://127.0.0.1:49152\n"),
+            // Credentials.
+            Some("http://user:pass@127.0.0.1:49152"),
+            Some("http://127.0.0.1:80@127.0.0.1:49152"),
+            // Another host, or another spelling of loopback.
+            Some("http://localhost:49152"),
+            Some("http://[::1]:49152"),
+            Some("http://[::ffff:127.0.0.1]:49152"),
+            Some("http://127.0.0.2:49152"),
+            Some("http://127.1:49152"),
+            Some("http://2130706433:49152"),
+            Some("http://0x7f.0.0.1:49152"),
+            Some("http://0.0.0.0:49152"),
+            Some("http://127.0.0.1.:49152"),
+            Some("http://127.0.0.1.evil.net:49152"),
+            Some("http://10.0.0.1:49152"),
+            Some("http://evil.net:49152"),
+        ] {
+            assert_eq!(test_stand_in_address(Some("1"), base, "https://mcp.example.com/mcp"), None, "{base:?}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_stand_in_address_refuses_every_address_but_the_one_host() {
+        for address in [
+            "",
+            "https://",
+            "https://mcp.example.com.evil.net/mcp",
+            "https://sub.mcp.example.com/mcp",
+            "https://example.com/mcp",
+            "https://amcp.example.com/mcp",
+            "https://evil.net/mcp.example.com/",
+            "https://evil.net/?u=https://mcp.example.com/",
+            "https://127.0.0.1/mcp",
+            // The same host spelled another way is refused too.
+            "https://mcp.example.com",
+            "https://mcp.example.com./mcp",
+            "https://MCP.example.com/mcp",
+            "https://mcp.example.com:443/mcp",
+            "https://mcp.example.com:8443/mcp",
+            "https://mcp%2Eexample.com/mcp",
+            "https://mcp.example.com?x=/",
+            "https://mcp.example.com#/",
+            "https://mcp.example.com\\@evil.net/",
+            // Credentials.
+            "https://user:pass@mcp.example.com/mcp",
+            "https://mcp.example.com@evil.net/mcp",
+            "https://mcp.example.com:pw@evil.net/mcp",
+            // Another scheme.
+            "http://mcp.example.com/mcp",
+            "HTTPS://mcp.example.com/mcp",
+            "wss://mcp.example.com/mcp",
+            " https://mcp.example.com/mcp",
+        ] {
+            assert_eq!(test_stand_in_address(Some("1"), Some(STAND_IN_BASE), address), None, "{address:?}");
+        }
+    }
+
+    /// A path can never move the request off loopback or off the port.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_stand_in_address_never_leaves_loopback_whatever_the_path() {
+        for path in ["/evil.net/", "\\evil.net", "@evil.net", "../../x", ":80/", "%2f%2fevil.net", "?x=http://evil.net", "#@evil.net"] {
+            let url = test_stand_in_address(Some("1"), Some(STAND_IN_BASE), &format!("https://mcp.example.com/{path}"))
+                .unwrap_or_else(|| panic!("{path}: expected a stand-in address"));
+            assert_eq!(
+                (url.scheme(), url.host_str(), url.port(), url.username(), url.password()),
+                ("http", Some("127.0.0.1"), Some(49152), "", None),
+                "{path}"
+            );
+        }
+    }
+
+    /// Sets the two variables for one test and puts them back, also on panic.
+    #[cfg(debug_assertions)]
+    struct StandInEnv(Option<String>, Option<String>);
+
+    #[cfg(debug_assertions)]
+    impl StandInEnv {
+        fn set(mode: Option<&str>, base: Option<&str>) -> Self {
+            let prior = StandInEnv(std::env::var("PANE_TEST_MODE").ok(), std::env::var("PANE_TEST_MCP_BASE_URL").ok());
+            Self::write(mode, base);
+            prior
+        }
+        fn write(mode: Option<&str>, base: Option<&str>) {
+            for (key, value) in [("PANE_TEST_MODE", mode), ("PANE_TEST_MCP_BASE_URL", base)] {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    impl Drop for StandInEnv {
+        fn drop(&mut self) {
+            Self::write(self.0.as_deref(), self.1.as_deref());
+        }
+    }
+
+    /// The real entry point, all conditions met: the stand-in is reached, its
+    /// redirect comes back unfollowed, and the client is pinned to loopback for
+    /// the connection's own host name too.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root)]
+    async fn open_guarded_connection_reaches_the_stand_in_and_follows_no_redirect() {
+        let mut server = mockito::Server::new_async().await;
+        let mcp = server.mock("POST", "/mcp").with_status(302).with_header("location", "/elsewhere").create_async().await;
+        let elsewhere = server.mock("GET", "/elsewhere").expect(0).create_async().await;
+        let pinned = server.mock("GET", "/pinned").with_status(204).create_async().await;
+        let base = server.url();
+        let _env = StandInEnv::set(Some("1"), Some(&base));
+
+        let (url, client) = open_guarded_connection("https://mcp.example.com/mcp", "t").await.expect("the stand-in");
+        assert_eq!(url.as_str(), format!("{base}/mcp"));
+        let status = client.post(url.clone()).send().await.unwrap().status();
+        assert_eq!(status.as_u16(), 302, "the redirect is returned, not followed");
+        let own_name = format!("http://mcp.example.com:{}/pinned", url.port().unwrap());
+        assert_eq!(client.get(own_name).send().await.unwrap().status().as_u16(), 204);
+        mcp.assert_async().await;
+        elsewhere.assert_async().await;
+        pinned.assert_async().await;
+    }
+
+    /// With the stand-in on, every other address gets the guard's own answer.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root)]
+    async fn open_guarded_connection_still_refuses_other_addresses_with_the_stand_in_on() {
+        let _env = StandInEnv::set(Some("1"), Some(STAND_IN_BASE));
+        for address in [
+            "https://127.0.0.2/mcp",
+            "https://10.0.0.1/mcp",
+            "https://169.254.169.254/mcp",
+            "https://[::1]/mcp",
+            "https://printer.local/mcp",
+            "https://localhost/mcp",
+            "http://mcp.example.com/mcp",
+            "http://127.0.0.1:49152/mcp",
+        ] {
+            assert_eq!(open_guarded_connection(address, "t").await.err(), Some(GuardedConnectError::NotAllowed), "{address}");
+        }
+        assert_eq!(
+            open_guarded_connection("https://pane-1411.invalid/mcp", "t").await.err(),
+            Some(GuardedConnectError::LookupFailed)
+        );
+    }
+
+    /// Each missing condition leaves the real path in charge: never loopback.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[serial_test::serial(pane_test_root)]
+    async fn open_guarded_connection_ignores_the_stand_in_when_a_condition_is_missing() {
+        for (mode, base, address) in [
+            (None, Some(STAND_IN_BASE), "https://mcp.example.com/mcp"),
+            (Some("1"), None, "https://mcp.example.com/mcp"),
+            (Some("1"), Some("http://localhost:49152"), "https://mcp.example.com/mcp"),
+            (Some("1"), Some(STAND_IN_BASE), "https://sub.mcp.example.com/mcp"),
+        ] {
+            let _env = StandInEnv::set(mode, base);
+            if let Ok((url, _)) = open_guarded_connection(address, "t").await {
+                assert_eq!(url.as_str(), address, "{mode:?} {base:?}");
+            }
+        }
     }
 
     /// #938: a sign-in discovery leg that cannot look its name up is that
