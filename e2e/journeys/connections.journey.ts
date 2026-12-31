@@ -178,7 +178,7 @@ const steps: JourneyStep[] = [
   {
     name: 'see-recent-activity',
     title: `See recent activity.`,
-    caption: `Back in “Connections,” open the connection and scroll to “Recent activity.” It lists the last 90 days: the tool, the agent, and whether it worked, but never what was sent or returned.`,
+    caption: `Back in “Connections,” open the connection and scroll to “Recent activity.” It shows the latest 50 calls: the tool, the agent, and whether it worked, but never what was sent or returned.`,
     action: async (tauriPage) => {
       await openConnections(tauriPage);
       await tauriPage.waitForSelector('[data-testid="connection-row"]', 10000);
