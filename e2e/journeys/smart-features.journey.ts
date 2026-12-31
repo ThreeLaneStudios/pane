@@ -74,7 +74,7 @@ const steps: JourneyStep[] = [
   {
     name: 'pick-the-models',
     title: `Pick the models.`,
-    caption: `“Smart Routing Model” answers simple messages, “Extraction Model” picks facts out of your chats, and “Rerank Model” re-orders what your agents’ searches find.`,
+    caption: `“Smart Routing Model” answers simple messages, “Extraction Model” picks facts out of your chats, and “Rerank Model” can re-order what your agents’ searches find once you turn reranking on (the last step).`,
     action: async (tauriPage) => {
       const routing = await markPicker(tauriPage, SMART, 'Smart Routing Model', 'routing');
       await pickModel(tauriPage, routing, SMALL);
@@ -161,7 +161,7 @@ const steps: JourneyStep[] = [
   {
     name: 'tune-recall',
     title: `Tune what gets recalled.`,
-    caption: `In “Memories,” turn on “AI-powered reranking” to re-order your agents’ search results with the Rerank Model. The sliders set how older memories fade and how much facts outrank chats.`,
+    caption: `In “Memories,” turn on “AI-powered reranking” to re-order your agents’ search results with the Rerank Model. The sliders set how much recent memories count when a search asks about time, and how much facts outrank chats.`,
     fork: [{ journey: 'memory-system', label: 'Memory System' }],
     action: async (tauriPage) => {
       await tauriPage.getByText('Memories', { exact: true }).click();
