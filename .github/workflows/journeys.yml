@@ -374,6 +374,7 @@ jobs:
             ["backup-and-restore"]="backup-and-restore"
             ["memory-system"]="memory-system"
             ["smart-features"]="smart-features"
+            ["connections"]="connections"
           )
 
           mkdir -p /tmp/journey-status

@@ -195,6 +195,8 @@ mod tests {
         "memory-facts-seeded",
         "ollama-extraction-on",
         "ollama-local-endpoint",
+        // #1411: the one background job of the connections walkthrough.
+        "connection-job-seeded",
     ];
 
     /// #585 PR 1 (item 2, the leak proof): a deliberately fake, obviously-
@@ -1288,6 +1290,44 @@ mod tests {
                 set("embeddings_endpoint", LOCAL);
                 capability_outcomes.push(("ollama-local-endpoint".to_string(), Ok(None)));
             }
+        }
+
+        // Step 2i (#1411): "connection-job-seeded" -- one weekly job for the
+        // connections walkthrough's Run now. Its day is three days from today, so
+        // the schedule cannot fire during a run. No connection is seeded: the
+        // walkthrough adds it on screen.
+        if seed_requirements.iter().any(|c| c == "connection-job-seeded") {
+            use chrono::Datelike;
+            let day = (chrono::Local::now() + chrono::Duration::days(3)).weekday().num_days_from_sunday();
+            let cron = format!("0 7 * * {day}");
+            let (kind, next_run_at) = crate::ai::tools::resolve_kind_and_next_run_at(None, Some(&cron))
+                .unwrap_or_else(|e| panic!("seed_journey_fixture: job schedule failed: {e}"));
+            let state = app.state::<DbState>();
+            let conn = state.0.lock().expect("seed_journey_fixture: database lock failed");
+            let job_id = crate::ai::scheduler::create_job(
+                &conn,
+                crate::ai::scheduler::NewJobParams {
+                    kind,
+                    title: "Ask about the venue",
+                    brief: "Add a comment to the venue task in Team Tracker that asks for an update.",
+                    agent_id: &agent.id,
+                    project_id: "workspace",
+                    cron: Some(&cron),
+                    run_at: None,
+                    next_run_at: &next_run_at,
+                    origin_session_id: None,
+                    origin_message_id: None,
+                    parent_job_id: None,
+                    root_job_id: None,
+                    chain_depth: 0,
+                    wake_origin: true,
+                },
+            )
+            .unwrap_or_else(|e| panic!("seed_journey_fixture: job failed: {e}"));
+            eprintln!(
+                "[seed_journey_fixture] seeded connection-job-seeded: job id={job_id} next_run_at={next_run_at} (db={test_db})"
+            );
+            capability_outcomes.push(("connection-job-seeded".to_string(), Ok(None)));
         }
 
         // Step 2e (#585 PR 1, item 1 -- "anthropic-connected"): a fourth

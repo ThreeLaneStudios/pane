@@ -1217,12 +1217,40 @@
     cursor: pointer;
   }
 
+  /* #1420: drawn by Pane, like a note's task checkbox. The system's own control is a black square on Linux. */
   .select-all input,
   .tool-tick {
+    -webkit-appearance: none;
+    appearance: none;
+    position: relative;
+    box-sizing: border-box;
     flex-shrink: 0;
+    width: 14px;
+    height: 14px;
     margin: 0;
-    accent-color: var(--accent);
+    border: 1.5px solid rgba(255, 255, 255, 0.4);
+    border-radius: 3px;
+    background: transparent;
     cursor: pointer;
+  }
+
+  .select-all input:checked,
+  .tool-tick:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .select-all input:checked::after,
+  .tool-tick:checked::after {
+    content: '';
+    position: absolute;
+    left: 3px;
+    top: 0;
+    width: 3px;
+    height: 7px;
+    border: solid #0a0a0f;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
   }
 
   .bulk-count {

@@ -150,7 +150,11 @@ describe('the walkthrough runner', () => {
   });
 
   it('still stops it when the run is cancelled', async () => {
-    const { seen } = run('echo "$PANE_TEST_MCP_BASE_URL" > "$BOX/seen"; kill -TERM $(ps -o ppid= -p $PPID)', true);
+    // The outermost process of this seed step's own parents that is the runner.
+    const cancel =
+      'p=$PPID; while ps -o args= -p $p | grep -q run-journeys-isolated.sh; do runner=$p; p=$(ps -o ppid= -p $p | tr -d " "); done; kill -TERM $runner';
+    const { out, seen } = run(`echo "$PANE_TEST_MCP_BASE_URL" > "$BOX/seen"; ${cancel}`, true);
+    expect(out.signal).toBe('SIGTERM');
     expect(seen).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     await expect(fetch(seen!)).rejects.toThrow();
   });

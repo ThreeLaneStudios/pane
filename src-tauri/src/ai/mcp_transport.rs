@@ -554,12 +554,57 @@ pub enum CapabilityProbe {
 /// other).
 const ADDRESS_NOT_ALLOWED: &str = "Pane only connects to https addresses on the public internet.";
 
-/// #1411: which loopback address stands in for a connection's address during a
-/// walkthrough run, or `None`, which is every other case.
+/// #1411: the one address a walkthrough run may answer itself. `example.com` is
+/// reserved for documentation (RFC 2606), so it is never a real service.
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
-fn test_stand_in_address(_test_mode: Option<&str>, _base: Option<&str>, _raw_url: &str) -> Option<url::Url> {
-    None
+const TEST_STAND_IN_HOST: &str = "mcp.example.com";
+
+/// #1411, tests only: the loopback address that answers for `raw_url`, or `None`,
+/// which is every case but one. Compiled out of a release build with its caller,
+/// like `ai::provider::resolve_test_base_url`.
+///
+/// Pure, and compares text instead of parsing: a value in any other spelling is
+/// refused, so nothing a parser would normalize can widen it. All must hold:
+/// - `test_mode` is exactly `1`.
+/// - `base` is exactly `http://127.0.0.1:<port>`, a plain port from 1 to 65535,
+///   with nothing after it.
+/// - `raw_url` starts with exactly `https://mcp.example.com/`.
+#[cfg(debug_assertions)]
+fn test_stand_in_address(test_mode: Option<&str>, base: Option<&str>, raw_url: &str) -> Option<url::Url> {
+    if test_mode != Some("1") {
+        return None;
+    }
+    let digits = base?.strip_prefix("http://127.0.0.1:")?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = digits.parse().ok()?;
+    let rest = raw_url.strip_prefix("https://")?.strip_prefix(TEST_STAND_IN_HOST)?.strip_prefix('/')?;
+    url::Url::parse(&format!("http://127.0.0.1:{port}/{rest}")).ok()
+}
+
+/// #1411, tests only: the stand-in's address and a client for it, or `None` when
+/// `test_stand_in_address` refuses. The client follows no redirect, uses no
+/// proxy, has the guard's own timeouts, and is pinned to loopback for the
+/// connection's host name as well, so a caller that keeps its own address
+/// instead of the returned one still cannot leave this computer.
+#[cfg(debug_assertions)]
+fn test_stand_in_connection(raw_url: &str, user_agent: &str) -> Option<(url::Url, reqwest::Client)> {
+    let test_mode = std::env::var("PANE_TEST_MODE").ok();
+    let base = std::env::var("PANE_TEST_MCP_BASE_URL").ok();
+    let url = test_stand_in_address(test_mode.as_deref(), base.as_deref(), raw_url)?;
+    let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(CONNECT_TIMEOUT)
+        .user_agent(user_agent)
+        .resolve(TEST_STAND_IN_HOST, loopback)
+        .build()
+        .ok()?;
+    eprintln!("[MCP] open_guarded_connection: test run, {} is answered by the local stand-in", TEST_STAND_IN_HOST);
+    Some((url, client))
 }
 
 /// The full four-step guard `web_fetch` already uses (`net_guard.rs`'s own
@@ -590,6 +635,11 @@ pub(crate) async fn open_guarded_connection(
     }
     let host = parsed.host_str().ok_or(GuardedConnectError::NotAllowed)?.to_string();
     net_guard::hostname_precheck(&host).map_err(|_| GuardedConnectError::NotAllowed)?;
+    // #1411: a walkthrough run's stand-in service, never in a release build.
+    #[cfg(debug_assertions)]
+    if let Some(stand_in) = test_stand_in_connection(raw_url, user_agent) {
+        return Ok(stand_in);
+    }
     let port = parsed.port_or_known_default().unwrap_or(443);
     // A failed lookup returns here, before `build_pinned_client`: no client
     // and no connection exists for a name that could not be looked up (#938).

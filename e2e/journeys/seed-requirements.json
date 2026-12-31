@@ -11,5 +11,6 @@
   "trash": ["docs-demo-seeded"],
   "backup-and-restore": ["docs-demo-seeded"],
   "memory-system": ["memory-facts-seeded", "ollama-extraction-on"],
-  "smart-features": ["docs-demo-seeded", "memory-facts-seeded", "ollama-local-endpoint"]
+  "smart-features": ["docs-demo-seeded", "memory-facts-seeded", "ollama-local-endpoint"],
+  "connections": ["connection-job-seeded"]
 }
