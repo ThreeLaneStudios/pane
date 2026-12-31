@@ -584,6 +584,28 @@ describe('SheetGrid — ghost typing-to-commit (§4, batch-shaped per item 23 / 
     // never reached the refetch step.
     expect(getSheetDataMock).toHaveBeenCalledTimes(1);
   });
+
+  it('"=" on a ghost row opens the editor with "=" without writing it as a formula (#643)', async () => {
+    const initial = baseSheetData({ cells: [cell({ raw_value: 'a' })] });
+    await renderGrid(initial);
+
+    const newRow = row({ id: 'row-ghost-1', sort_order: 1 });
+    createSheetRowsBatchMock.mockResolvedValue([newRow]);
+    // The backend rejects a lone "=" as an empty formula.
+    updateSheetCellMock.mockRejectedValue(new Error('Invalid formula: #PARSE! (empty formula)'));
+    getSheetDataMock.mockResolvedValue(baseSheetData({
+      rows: [row({ id: 'row-1', sort_order: 0 }), newRow],
+      cells: [cell({ raw_value: 'a' })],
+    }));
+
+    await fireEvent.mouseDown(screen.getByTestId('sheet-ghost-cell-1-0'));
+    await tick();
+    await fireEvent.keyDown(screen.getByTestId('sheet-grid-wrap'), { key: '=' });
+
+    await vi.waitFor(() => expect(screen.getByDisplayValue('=')).toBeTruthy());
+    expect(createSheetRowsBatchMock).toHaveBeenCalledTimes(1);
+    expect(updateSheetCellMock).not.toHaveBeenCalled();
+  });
 });
 
 // #2874 item 44 / §33.3.5 amendment: "Typing into a ghost column never

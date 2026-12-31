@@ -154,7 +154,7 @@
     selectedCaptainId = id;
     // A captain can never be its own crew member — defensive, mirrors the
     // backend's own crew-pool exclusion.
-    selectedCrew.delete(id);
+    selectedCrew = new Set([...selectedCrew].filter((c) => c !== id));
     const agent = agents.find(a => a.id === id);
     if (agent?.runtime_type === 'openclaw') {
       // OpenClaw captains bring their own crew — any prior selection is

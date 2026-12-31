@@ -51,6 +51,22 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('NewSessionSheet — crew pick made captain (#704)', () => {
+  it('making a crew agent the captain removes it from the crew count and the footer avatars', async () => {
+    const agents = [mkAgent({ id: 'a1', name: 'Scout', is_default: true }), mkAgent({ id: 'a2', name: 'Juno' })];
+    const { container } = render(NewSessionSheet, { agents, onConfirm: vi.fn(), onCancel: vi.fn() });
+    const byName = (selector: string) =>
+      Array.from(container.querySelectorAll(selector)).find((e) => e.textContent?.includes('Juno')) as HTMLButtonElement;
+
+    await fireEvent.click(byName('.ns-cc'));
+    expect(container.querySelector('.ns-cnt2')?.textContent?.trim()).toBe('1 selected');
+
+    await fireEvent.click(byName('.ns-ag'));
+    expect(container.querySelector('.ns-cnt2')?.textContent?.trim()).toBe('None');
+    expect(container.querySelectorAll('.ns-cl .ns-av')).toHaveLength(1);
+  });
+});
+
 describe('NewSessionSheet — captain pre-selection and Start', () => {
   it('pre-selects the DEFAULT agent as captain, not just the first agent', async () => {
     const agents = [
