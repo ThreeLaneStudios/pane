@@ -52,6 +52,24 @@ export const MEMORY_SAY = 'We decided the newsletter goes out every Friday.';
 export const MEMORY_REPLY = 'Noted. The newsletter goes out every Friday.';
 export const MEMORY_FACT = 'The newsletter goes out every Friday.';
 
+// #1411: the connections walkthrough's chat message and job brief. Each calls one
+// tool on the stand-in service, and is answered only once that call's own result
+// (the service's tasks, or Pane's refusal) is in the request.
+export const CONNECTION_ASK = 'What is open in Team Tracker?';
+export const CONNECTION_DONE = 'Two tasks are open in Team Tracker: Book the venue, and Send the invitations.';
+export const CONNECTION_JOB_BRIEF = 'Add a comment to the venue task in Team Tracker that asks for an update.';
+export const CONNECTION_JOB_DONE = 'I could not add the comment. Background jobs need your OK to act on Team Tracker.';
+const CONNECTION_CALLS = [
+  { asked: CONNECTION_ASK, tool: 'team-tracker__list_tasks', arguments: {}, result: 'Open tasks: Book the venue', reply: CONNECTION_DONE },
+  {
+    asked: CONNECTION_JOB_BRIEF,
+    tool: 'team-tracker__add_comment',
+    arguments: { task: 'Book the venue', comment: 'Is there an update on the venue?' },
+    result: 'Needs your OK: background jobs are not allowed to act on Team Tracker yet.',
+    reply: CONNECTION_JOB_DONE,
+  },
+];
+
 const CLASSIFIER_PROMPT = 'You are a message complexity classifier';
 const EXTRACTION_PROMPT = 'You are a memory extraction system';
 const say = (content) => ({ role: 'assistant', content });
@@ -85,6 +103,17 @@ export function mockOllamaReply(body, now = new Date()) {
   }
   if (asked.includes(SIMPLE_QUESTION)) return say(SIMPLE_ANSWER);
   if (asked.includes(MEMORY_SAY)) return say(MEMORY_REPLY);
+
+  const call = CONNECTION_CALLS.find((c) => asked.includes(c.asked));
+  if (call && body.tools?.some((t) => t?.function?.name === 'connection_tool_call')) {
+    const results = messages.slice(last + 1).filter((m) => m?.role === 'tool');
+    if (results.length) return results.some((m) => String(m.content).includes(call.result)) ? say(call.reply) : todaysMessage();
+    return {
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ function: { name: 'connection_tool_call', arguments: { tool: call.tool, arguments: call.arguments } } }],
+    };
+  }
 
   if (!body.tools?.length || !asked.includes(HOME_CHAT_ASK)) return todaysMessage();
   if (messages.slice(last + 1).some((m) => m?.role === 'tool')) return say(HOME_CHAT_DONE);

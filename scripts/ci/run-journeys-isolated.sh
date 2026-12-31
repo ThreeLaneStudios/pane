@@ -167,9 +167,36 @@ keyring_stop_if_needed() {
 # re-sends the same signal to this process so bash's own default
 # disposition still applies afterwards -- the script still ends up killed
 # by the signal it was killed by, it just reaps its keyring first.
-trap keyring_stop_if_needed EXIT
-trap 'keyring_stop_if_needed; trap - INT; kill -INT $$' INT
-trap 'keyring_stop_if_needed; trap - TERM; kill -TERM $$' TERM
+#
+# #1411: the stand-in MCP server below is stopped at the same three points.
+mock_mcp_pid=""
+mock_mcp_stop() {
+  if [ -n "$mock_mcp_pid" ]; then
+    kill "$mock_mcp_pid" 2>/dev/null || true
+    mock_mcp_pid=""
+  fi
+}
+trap 'keyring_stop_if_needed; mock_mcp_stop' EXIT
+trap 'keyring_stop_if_needed; mock_mcp_stop; trap - INT; kill -INT $$' INT
+trap 'keyring_stop_if_needed; mock_mcp_stop; trap - TERM; kill -TERM $$' TERM
+
+# #1411 (§25.13 rule 43): the service the `connections` walkthrough connects to.
+# One per run, not per attempt: it holds no state. It prints its address once it
+# is listening, so reading that line is the readiness check. A server that does
+# not start is reported and leaves the address unset; `connections` then fails by
+# name, and every other walkthrough still runs.
+unset PANE_TEST_MCP_BASE_URL
+coproc MOCK_MCP { exec node e2e/journeys/mock-mcp.mjs 2>/tmp/mock-mcp.log; }
+mock_mcp_pid=$!
+mock_mcp_line=""
+read -r -t 10 mock_mcp_line <&"${MOCK_MCP[0]}" || true
+if [[ "$mock_mcp_line" =~ ^MOCK_MCP_BASE_URL=(http://127\.0\.0\.1:[0-9]+)$ ]]; then
+  export PANE_TEST_MCP_BASE_URL="${BASH_REMATCH[1]}"
+  echo "✅ stand-in MCP server listening on ${PANE_TEST_MCP_BASE_URL}"
+else
+  echo "❌ the stand-in MCP server did not start (see /tmp/mock-mcp.log); the connections walkthrough will fail"
+  cat /tmp/mock-mcp.log 2>/dev/null || true
+fi
 
 # #637 PR 1: keep a failed attempt's evidence (screenshots, failure.json) in
 # e2e/journeys-attempts/ before the next attempt's cleanup deletes the live

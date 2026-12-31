@@ -13,6 +13,10 @@ import {
   MEMORY_FACT,
   SIMPLE_QUESTION,
   SIMPLE_ANSWER,
+  CONNECTION_ASK,
+  CONNECTION_DONE,
+  CONNECTION_JOB_BRIEF,
+  CONNECTION_JOB_DONE,
 } from './_mock_ollama_reply.mjs';
 
 const ASK = 'Create a project called Garden Plan, and add a task due today to order seeds.';
@@ -166,5 +170,52 @@ describe('mock Ollama model list', () => {
       'llama3.2:1b',
       'nomic-embed-text',
     ]);
+  });
+});
+
+// #1411: what the connections walkthrough needs: one chat message that calls a
+// tool labelled Reads, and one job brief that calls a tool labelled Acts.
+describe('mock Ollama reply for the connections walkthrough', () => {
+  const CONNECTION_TOOLS = [
+    { type: 'function', function: { name: 'create_note' } },
+    { type: 'function', function: { name: 'connection_tool_call' } },
+  ];
+  const JOB = 'Add a comment to the venue task in Team Tracker that asks for an update.';
+  const CHAT = 'What is open in Team Tracker?';
+  const listed = { role: 'tool', content: 'Open tasks: Book the venue, Send the invitations.' };
+  const refused = { role: 'tool', content: 'Needs your OK: background jobs are not allowed to act on Team Tracker yet.' };
+  const asked = { role: 'assistant', content: '', tool_calls: [] };
+
+  it.each([
+    ['the chat message', CHAT, 'team-tracker__list_tasks', {}],
+    ['the job brief', JOB, 'team-tracker__add_comment', { task: 'Book the venue', comment: 'Is there an update on the venue?' }],
+  ])('calls one tool on the connection for %s', (_name, message, tool, args) => {
+    expect([CONNECTION_ASK, CONNECTION_JOB_BRIEF]).toContain(message);
+    expect(mockOllamaReply(request([user(message)], CONNECTION_TOOLS), NOW)).toEqual({
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ function: { name: 'connection_tool_call', arguments: { tool, arguments: args } } }],
+    });
+  });
+
+  it('says what the service answered, only once its answer is in the request', () => {
+    expect(mockOllamaReply(request([user(CHAT), asked, listed], CONNECTION_TOOLS))).toEqual({ role: 'assistant', content: CONNECTION_DONE });
+    expect(CONNECTION_DONE).toContain('Book the venue');
+  });
+
+  it('says the job needs an OK, only once the refusal is in the request', () => {
+    expect(mockOllamaReply(request([user(JOB), asked, refused], CONNECTION_TOOLS))).toEqual({ role: 'assistant', content: CONNECTION_JOB_DONE });
+  });
+
+  it.each([
+    ['the chat message with no connection tool offered', request([user(CHAT)])],
+    ['the job brief with no connection tool offered', request([user(JOB)])],
+    ['the chat message with no tools', request([user(CHAT)], null)],
+    ['the chat message after a tool result that is not the service’s', request([user(CHAT), asked, refused], CONNECTION_TOOLS)],
+    ['the job brief after the service answered', request([user(JOB), asked, listed], CONNECTION_TOOLS)],
+    ['the chat message only in an earlier message', request([user(CHAT), user('Thanks.')], CONNECTION_TOOLS)],
+    ['another message with the connection tool offered', request([user('Hello')], CONNECTION_TOOLS)],
+  ])('keeps today’s reply byte for byte for %s', (_name, body) => {
+    expect(same(mockOllamaReply(body, NOW))).toBe(same(todaysMessage()));
   });
 });

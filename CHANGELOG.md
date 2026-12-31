@@ -8,6 +8,8 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Fixed: On Linux, the checkboxes in a connection's tool list are now outlined boxes that fill in when ticked. They used to look like solid black squares. (#1420)
+- internal: a walkthrough for a new Connections docs page, with a stand-in service for tests, a rule that lets only debug builds in test mode reach it, and the test seed it starts from. (#1411)
 - Fixed: In Settings, a Smart Features connection result no longer disappears if you choose or test a provider while the page is still loading. (#1411)
 - internal: walkthroughs for the Memory System, Smart Features and Semantic Search, and Backup and Restore docs pages, with the test seed and stand-in AI replies they use. (#1411)
 - Fixed: Cmd or Ctrl+Shift+F opens search when the keyboard reports a capital F, as it does with Shift held. It already opened on a Mac, and still does. (#1410)
