@@ -734,7 +734,7 @@ Enabling is an explicit user action in **Settings → AI → Semantic Search**:
 - Only after the user enables it and selects an engine does any indexing occur (Pane connects to the chosen provider's embeddings endpoint; it downloads no model).
 - Until then, embeddings are never fetched, the pipeline never runs, and search is FTS-only.
 
-The card's on-load read never replaces a switch, provider, model, or endpoint the user has changed since the page opened, and never starts a second model fetch.
+The card's on-load read never replaces a switch, provider, model, or endpoint the user has changed since the page opened, and does not fetch the model list while one is loaded or loading.
 
 #### 5.9.2 Engine options
 
