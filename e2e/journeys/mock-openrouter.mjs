@@ -7,7 +7,7 @@
 // already goes through (`PANE_TEST_OPENROUTER_BASE_URL` ->
 // `ai::openrouter::openrouter_api_base()`) — no new override mechanism.
 //
-// Four routes, each matching the real contract read directly off
+// The routes, each matching the real contract read directly off
 // `src-tauri/src/ai/openrouter.rs` (the chat/stream shape) and
 // `src-tauri/src/ai/image_gen.rs` (§39.1's OpenRouter image adapter),
 // never invented:
@@ -36,7 +36,9 @@
 //     orange cat astronaut floating among the stars," not a stand-in.
 //   GET /images/models — §39.2's Settings → AI → Image generation model
 //     dropdown (`fetch_openrouter_image_models_at`).
-//   GET /models — best-effort only. `lib.rs`'s eager, detached
+//   GET /auth/key and GET /models — `_mock_openrouter_reply.mjs` (#1325).
+//     For any key but the onboarding walkthrough's, /models is an empty list:
+//     `lib.rs`'s eager, detached
 //     `populate_model_registry_from_provider` startup spawn dials every
 //     CONNECTED provider's chat-model list once at launch, openrouter
 //     included now that the fixture connects it (`seed_journey_fixture.
@@ -55,6 +57,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mockOpenRouterReply } from './_mock_openrouter_reply.mjs';
 
 // PR 547 fix pass 6: the original fixture here was a hand-built 32x32
 // placeholder PNG (warm-orange fill, darker border) — real, decodable
@@ -239,12 +242,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'GET' && req.url === '/models') {
-      // Best-effort only -- see this file's own header comment. An empty
-      // list is a valid, harmless response; nothing in this journey reads
-      // it.
+    // #1325: the key check and the chat model list, see
+    // `_mock_openrouter_reply.mjs`.
+    const reply = mockOpenRouterReply({ method: req.method, url: req.url, authorization: req.headers.authorization });
+    if (reply) {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data: [] }));
+      res.end(JSON.stringify(reply));
       return;
     }
 

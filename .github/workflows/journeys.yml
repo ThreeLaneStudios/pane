@@ -375,6 +375,9 @@ jobs:
             ["memory-system"]="memory-system"
             ["smart-features"]="smart-features"
             ["connections"]="connections"
+            ["getting-started"]="getting-started"
+            ["onboard-openrouter"]="onboard-openrouter"
+            ["onboard-ollama"]="onboard-ollama"
           )
 
           mkdir -p /tmp/journey-status

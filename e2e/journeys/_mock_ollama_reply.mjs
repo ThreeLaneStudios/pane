@@ -70,6 +70,11 @@ const CONNECTION_CALLS = [
   },
 ];
 
+// #1325: Getting Started sends lesson 2's own "Try it" sentence
+// (`src-tauri/src/help/lessons.md`).
+export const LESSON_ASK = 'Create a project called Test, with a note called First note.';
+export const LESSON_DONE = 'I made the Test project with a note called First note.';
+
 const CLASSIFIER_PROMPT = 'You are a message complexity classifier';
 const EXTRACTION_PROMPT = 'You are a memory extraction system';
 const say = (content) => ({ role: 'assistant', content });
@@ -112,6 +117,18 @@ export function mockOllamaReply(body, now = new Date()) {
       role: 'assistant',
       content: '',
       tool_calls: [{ function: { name: 'connection_tool_call', arguments: { tool: call.tool, arguments: call.arguments } } }],
+    };
+  }
+
+  if (body.tools?.length && asked.includes(LESSON_ASK)) {
+    if (messages.slice(last + 1).some((m) => m?.role === 'tool')) return say(LESSON_DONE);
+    return {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        { function: { name: 'create_project', arguments: { name: 'Test' } } },
+        { function: { name: 'create_note', arguments: { title: 'First note', project_id: 'Test' } } },
+      ],
     };
   }
 

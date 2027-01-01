@@ -28,6 +28,23 @@ const SEED_REQUIREMENTS_PATH = path.join(JOURNEYS_DIR, 'seed-requirements.json')
 /** `{ "journey-name": ["capability-token", ...] }` -- the file's own shape. */
 export type SeedRequirements = Record<string, string[]>;
 
+/**
+ * #1325: not a seed capability. A walkthrough that declares it starts from an
+ * empty app: `run-journeys-isolated.sh` skips the seed step, so the app makes
+ * its own database at launch. It is the walkthrough's only entry, and a seed
+ * manifest on disk means the seed ran after all.
+ */
+export const EMPTY_APP = 'empty-app';
+
+function assertEmptyAppIsAlone(journeyName: string, capabilities: string[]): void {
+  if (capabilities.includes(EMPTY_APP) && capabilities.length > 1) {
+    throw new Error(
+      `journey "${journeyName}" declares "${EMPTY_APP}" with other entries (${capabilities.join(', ')}). ` +
+      `An empty app is not seeded, so "${EMPTY_APP}" must be the only entry.`,
+    );
+  }
+}
+
 /** Reads and parses `seed-requirements.json`. The only I/O in this module. */
 export function loadSeedRequirements(): SeedRequirements {
   const raw = fs.readFileSync(SEED_REQUIREMENTS_PATH, 'utf8');
@@ -62,6 +79,9 @@ export function requiredCapabilitiesFor(
  * Throws naming every unmatched key at once (not just the first) -- a
  * typo'd second entry should not have to wait for a second run to surface
  * once the first is fixed.
+ *
+ * Also fails a list that mixes `empty-app` with anything else, so the run
+ * stops before the first journey rather than seeding half of it.
  */
 export function validateSeedRequirementsJourneyNames(
   requirements: SeedRequirements,
@@ -74,6 +94,9 @@ export function validateSeedRequirementsJourneyNames(
       `e2e/journeys/<name>.journey.ts file: ${unknown.join(', ')}. Fix the key (a typo) or ` +
       `add the journey file it refers to.`,
     );
+  }
+  for (const [name, capabilities] of Object.entries(requirements)) {
+    assertEmptyAppIsAlone(name, capabilities);
   }
 }
 
@@ -94,12 +117,25 @@ export type SeedManifest = {
  * error, never silently skipped. No-op when `requiredCapabilities` is
  * empty -- a journey that declared nothing extra never reads the manifest
  * at all.
+ *
+ * `empty-app` is the reverse case (#1325): it passes only when there is no
+ * manifest, because any manifest means the seed step ran.
  */
 export function assertSeedManifestSatisfiesRequirements(
   manifest: SeedManifest | null,
   journeyName: string,
   requiredCapabilities: string[],
 ): void {
+  assertEmptyAppIsAlone(journeyName, requiredCapabilities);
+  if (requiredCapabilities.includes(EMPTY_APP)) {
+    if (manifest !== null) {
+      throw new Error(
+        `journey "${journeyName}" declares "${EMPTY_APP}", but seed-manifest.json is present, so the ` +
+        `seed step ran and the app is not empty.`,
+      );
+    }
+    return;
+  }
   for (const capability of requiredCapabilities) {
     const outcome = manifest?.outcomes[capability];
     if (outcome === undefined) {
