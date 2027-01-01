@@ -583,7 +583,7 @@ pub async fn stream_ollama<R: tauri::Runtime>(
                     }
                 }
                 
-                // §4.5.8 — Ollama sends each tool call complete, on any line,
+                // §4.5.8: Ollama sends each tool call complete, on any line,
                 // usually one before the `done: true` line (#1054).
                 native_tool_calls.extend(parse_ollama_tool_calls_after(&data, tool_call_entries));
                 tool_call_entries += data["message"]["tool_calls"].as_array().map_or(0, Vec::len);
