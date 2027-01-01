@@ -12,5 +12,8 @@
   "backup-and-restore": ["docs-demo-seeded"],
   "memory-system": ["memory-facts-seeded", "ollama-extraction-on"],
   "smart-features": ["docs-demo-seeded", "memory-facts-seeded", "ollama-local-endpoint"],
-  "connections": ["connection-job-seeded"]
+  "connections": ["connection-job-seeded"],
+  "getting-started": ["empty-app"],
+  "onboard-openrouter": ["empty-app"],
+  "onboard-ollama": ["empty-app"]
 }

@@ -341,8 +341,13 @@ for journey_file in e2e/journeys/*.journey.ts; do
       continue
     fi
 
+    # #1325 (§25.13 rule 44): `empty-app`, alone, means this walkthrough starts
+    # from a new install: the seed step is skipped, and only the seed step.
     seed_ok=0
-    if (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
+    if [ "$seed_requirements" = "empty-app" ]; then
+      echo "=== ${name}: empty app, so nothing is seeded ==="
+      seed_ok=1
+    elif (cd src-tauri && cargo test --lib seed_journey_fixture -- --ignored --nocapture); then
       seed_ok=1
     fi
 
