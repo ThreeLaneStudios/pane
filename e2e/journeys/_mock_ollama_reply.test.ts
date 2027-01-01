@@ -1,5 +1,6 @@
 // #1410: the stand-in AI's reply to a Home chat request (§25.13 rule 41).
 import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
 // @ts-expect-error -- plain JS module, run by node in mock-ollama.mjs
 import {
   mockOllamaReply,
@@ -17,6 +18,8 @@ import {
   CONNECTION_DONE,
   CONNECTION_JOB_BRIEF,
   CONNECTION_JOB_DONE,
+  LESSON_ASK,
+  LESSON_DONE,
 } from './_mock_ollama_reply.mjs';
 
 const ASK = 'Create a project called Garden Plan, and add a task due today to order seeds.';
@@ -215,6 +218,43 @@ describe('mock Ollama reply for the connections walkthrough', () => {
     ['the job brief after the service answered', request([user(JOB), asked, listed], CONNECTION_TOOLS)],
     ['the chat message only in an earlier message', request([user(CHAT), user('Thanks.')], CONNECTION_TOOLS)],
     ['another message with the connection tool offered', request([user('Hello')], CONNECTION_TOOLS)],
+  ])('keeps today’s reply byte for byte for %s', (_name, body) => {
+    expect(same(mockOllamaReply(body, NOW))).toBe(same(todaysMessage()));
+  });
+});
+
+// #1325: Getting Started sends lesson 2's own "Try it" sentence.
+describe('mock Ollama reply for the Getting Started walkthrough', () => {
+  const LESSON = 'Create a project called Test, with a note called First note.';
+
+  it('uses the sentence lesson 2 still asks the reader to try', () => {
+    expect(LESSON_ASK).toBe(LESSON);
+    expect(fs.readFileSync('src-tauri/src/help/lessons.md', 'utf8')).toContain(`**Try it:** ask “${LESSON}”`);
+  });
+
+  it('makes a project and a note when the sentence is offered tools', () => {
+    expect(mockOllamaReply(request([user(LESSON)]), NOW)).toEqual({
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        { function: { name: 'create_project', arguments: { name: 'Test' } } },
+        { function: { name: 'create_note', arguments: { title: 'First note', project_id: 'Test' } } },
+      ],
+    });
+  });
+
+  it('answers with one sentence once a tool result is in the request', () => {
+    const body = request([user(LESSON), { role: 'assistant', content: '', tool_calls: [] }, { role: 'tool', content: 'Created project' }]);
+    expect(mockOllamaReply(body, NOW)).toEqual({ role: 'assistant', content: LESSON_DONE });
+    expect(LESSON_DONE).toContain('First note');
+  });
+
+  it.each([
+    ['the sentence with no tools', request([user(LESSON)], null)],
+    ['the sentence with an empty tool list', request([user(LESSON)], [])],
+    ['the sentence only in an earlier user message', request([user(LESSON), user('Thanks.')])],
+    ['the sentence only in Guide’s lesson', request([{ role: 'assistant', content: LESSON }, user('Hello')])],
+    ['another request for a project', request([user('Create a project called Test.')])],
   ])('keeps today’s reply byte for byte for %s', (_name, body) => {
     expect(same(mockOllamaReply(body, NOW))).toBe(same(todaysMessage()));
   });

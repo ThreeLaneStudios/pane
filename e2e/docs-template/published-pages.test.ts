@@ -27,6 +27,11 @@ const PUBLISHED = [
   'memory-system',
   'smart-features',
   'connections',
+  'getting-started',
+  'onboard-openrouter',
+  'onboard-ollama',
+  // Retired (#1293): pinned here so its redirect entry cannot be dropped.
+  'quickstart',
 ];
 
 const workflow = fs.readFileSync('.github/workflows/journeys.yml', 'utf8');
