@@ -345,6 +345,12 @@ fn format_tools_for_ollama(tools: &[ToolDef]) -> serde_json::Value {
     serde_json::Value::Array(formatted)
 }
 
+/// `parse_ollama_tool_calls_after` for a single line on its own.
+#[cfg(test)]
+pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
+    parse_ollama_tool_calls_after(data, 0)
+}
+
 /// Parse `message.tool_calls` from an Ollama NDJSON chunk.
 ///
 /// Ollama's format is OpenAI-shaped but with two differences from the OpenAI wire format:
@@ -352,7 +358,11 @@ fn format_tools_for_ollama(tools: &[ToolDef]) -> serde_json::Value {
 /// 2. `function.arguments` is a JSON **object**, not a JSON-encoded string.
 ///
 /// Returns a `Vec<ToolCall>` (may be empty if no tool calls are present).
-pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
+///
+/// `earlier` is how many `tool_calls` entries the stream lines before this one
+/// held, so that made-up ids stay unique across the whole reply. Ids Ollama
+/// sends are kept.
+fn parse_ollama_tool_calls_after(data: &serde_json::Value, earlier: usize) -> Vec<ToolCall> {
     let Some(arr) = data["message"]["tool_calls"].as_array() else {
         return vec![];
     };
@@ -366,7 +376,7 @@ pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
         let call_id = call["id"]
             .as_str()
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("ollama_tool_{}", idx + 1));
+            .unwrap_or_else(|| format!("ollama_tool_{}", earlier + idx + 1));
         // arguments may be an object (Ollama native) or a JSON string (OpenAI compat).
         // §4.5.9 (#2874 item 60) PR 4 — mirrors `OpenAIAdapter::extract_tool_calls`
         // (adapter.rs): a string-arguments payload that fails to parse is NEVER
@@ -400,6 +410,37 @@ pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
         });
     }
     result
+}
+
+/// Serialize messages for Ollama's `/api/chat`, with `tool_calls` and
+/// `tool_call_id`. `tool_calls` are stored in canonical format (#395 PR5) and
+/// go out OpenAI-shaped, except that Ollama takes `function.arguments` as an
+/// object and refuses the JSON string the other providers need (#1054).
+fn ollama_wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut msg = json!({
+                "role": m.role,
+                "content": m.content,
+            });
+            if let Some(ref tc) = m.tool_calls {
+                let canonical = super::canonical_format::detect_and_normalize_stored_tool_calls(tc);
+                let mut wire = super::canonical_format::canonical_to_openai_wire(&canonical);
+                let calls = wire.as_array_mut().into_iter().flatten();
+                for (call, item) in calls.zip(canonical.as_array().into_iter().flatten()) {
+                    let params = &item["params"];
+                    call["function"]["arguments"] =
+                        if params.is_object() { params.clone() } else { json!({}) };
+                }
+                msg["tool_calls"] = wire;
+            }
+            if let Some(ref tcid) = m.tool_call_id {
+                msg["tool_call_id"] = json!(tcid);
+            }
+            msg
+        })
+        .collect()
 }
 
 /// Build the JSON request body for Ollama's `/api/chat` streaming endpoint.
@@ -467,26 +508,7 @@ pub async fn stream_ollama<R: tauri::Runtime>(
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     
-    // Serialize messages with tool_calls and tool_call_id support.
-    // tool_calls are stored in canonical format — translate to OpenAI wire here (#395 PR5).
-    // Ollama speaks the OpenAI-compatible tool format (same wire shape as openrouter.rs).
-    let msg_values: Vec<Value> = messages.iter()
-        .map(|m| {
-            let mut msg = json!({
-                "role": m.role,
-                "content": m.content,
-            });
-            if let Some(ref tc) = m.tool_calls {
-                // Translate canonical → OpenAI wire format (#395 PR5)
-                let canonical = super::canonical_format::detect_and_normalize_stored_tool_calls(tc);
-                msg["tool_calls"] = super::canonical_format::canonical_to_openai_wire(&canonical);
-            }
-            if let Some(ref tcid) = m.tool_call_id {
-                msg["tool_call_id"] = json!(tcid);
-            }
-            msg
-        })
-        .collect();
+    let msg_values = ollama_wire_messages(&messages);
     
     let body = build_ollama_chat_body(model, msg_values, tools, max_tokens);
     if !tools.is_empty() {
@@ -520,6 +542,7 @@ pub async fn stream_ollama<R: tauri::Runtime>(
     
     let mut full_text = String::new();
     let mut native_tool_calls: Vec<ToolCall> = Vec::new();
+    let mut tool_call_entries = 0;
     // §4.5.9 (#2874 item 60) — Ollama's cut-off signal is `done_reason` on
     // the terminal NDJSON line (the same line that carries `done: true`).
     let mut done_reason: Option<String> = None;
@@ -560,6 +583,11 @@ pub async fn stream_ollama<R: tauri::Runtime>(
                     }
                 }
                 
+                // §4.5.8 — Ollama sends each tool call complete, on any line,
+                // usually one before the `done: true` line (#1054).
+                native_tool_calls.extend(parse_ollama_tool_calls_after(&data, tool_call_entries));
+                tool_call_entries += data["message"]["tool_calls"].as_array().map_or(0, Vec::len);
+                
                 // Check for done: true (final chunk)
                 if data["done"].as_bool() == Some(true) {
                     eprintln!("[OLLAMA-STREAM] Stream complete (done: true)");
@@ -579,16 +607,6 @@ pub async fn stream_ollama<R: tauri::Runtime>(
                         output_tokens
                     );
 
-                    // §4.5.8 — Parse native tool calls from the done chunk.
-                    // Ollama delivers tool_calls as a complete block (not streaming deltas).
-                    native_tool_calls = parse_ollama_tool_calls(&data);
-                    if !native_tool_calls.is_empty() {
-                        eprintln!(
-                            "[OLLAMA-STREAM] Parsed {} native tool call(s)",
-                            native_tool_calls.len()
-                        );
-                    }
-                    
                     break;
                 }
             } else {
@@ -598,6 +616,9 @@ pub async fn stream_ollama<R: tauri::Runtime>(
     }
     
     eprintln!("[OLLAMA-STREAM] Stream complete. full_text len: {}", full_text.len());
+    if !native_tool_calls.is_empty() {
+        eprintln!("[OLLAMA-STREAM] Parsed {} native tool call(s)", native_tool_calls.len());
+    }
 
     let cutoff_signal = ollama_cutoff_signal(done_reason.as_deref());
 
