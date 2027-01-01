@@ -3,6 +3,8 @@ import { describe, it, expect } from 'vitest';
 // @ts-expect-error -- plain JS module, run by node in mock-ollama.mjs
 import {
   mockOllamaReply,
+  mockOllamaLines,
+  mockOllamaRefusal,
   mockOllamaEmbed,
   mockOllamaTags,
   todaysMessage,
@@ -217,5 +219,41 @@ describe('mock Ollama reply for the connections walkthrough', () => {
     ['another message with the connection tool offered', request([user('Hello')], CONNECTION_TOOLS)],
   ])('keeps today’s reply byte for byte for %s', (_name, body) => {
     expect(same(mockOllamaReply(body, NOW))).toBe(same(todaysMessage()));
+  });
+});
+
+// #1054: the two things real Ollama does that the stand-in must do too. Tool
+// calls arrive on a `done:false` line before an empty final line, and a request
+// whose `function.arguments` is a string is refused.
+describe('mock Ollama wire shape', () => {
+  const call = { function: { name: 'create_project', arguments: { name: 'Garden Plan' } } };
+  const sent = (args: unknown) => ({
+    messages: [user('Hi'), { role: 'assistant', content: '', tool_calls: [call, { function: { name: 'create_note', arguments: args } }] }],
+  });
+
+  it('sends tool calls on an unfinished line, then an empty final line', () => {
+    const message = { role: 'assistant', content: '', tool_calls: [call] };
+    expect(mockOllamaLines(message)).toEqual([
+      { message, done: false },
+      { message: { role: 'assistant', content: '' }, done: true, done_reason: 'stop' },
+    ]);
+  });
+
+  it('sends a reply with no tool calls as one final line', () => {
+    const message = { role: 'assistant', content: 'Hello' };
+    expect(mockOllamaLines(message)).toEqual([{ message, done: true, done_reason: 'stop' }]);
+  });
+
+  it('refuses a request whose tool call arguments are a string', () => {
+    expect(mockOllamaRefusal(sent('{"title":"Order seeds"}'))).toEqual({ error: expect.stringContaining('cannot unmarshal string') });
+  });
+
+  it.each([
+    ['object arguments', sent({ title: 'Order seeds' })],
+    ['no tool calls', { messages: [user('Hi')] }],
+    ['no messages', {}],
+    ['no body', undefined],
+  ])('accepts a request with %s', (_name, body) => {
+    expect(mockOllamaRefusal(body)).toBeNull();
   });
 });
