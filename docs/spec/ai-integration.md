@@ -1011,9 +1011,6 @@ the OpenAI wire format; direct Anthropic is native (see §29).
 - After native parsing completes for a response, **if and only if** native parsing yielded
   **zero** tool calls, Pane runs the text-fallback parser over the response text.
 - The fallback fires for **any** provider. It is **not** gated on provider identity.
-  *(Current state: the fallback is gated `is_openclaw` only - an artifact of the early OC
-  prototype, not a principled decision. OR and Ollama models that emit tool calls as text are
-  silently dropped today: the tool never runs and the user sees raw JSON. Remove the gate.)*
 - When the fallback extracts one or more tool calls, the text spans that encoded them are
   stripped from the message before it is displayed or persisted, so the user never sees raw
   tool-call JSON (consistent with §4.4). This applies to a complete call wherever it occurs in
