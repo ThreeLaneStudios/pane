@@ -999,19 +999,18 @@ the OpenAI wire format; direct Anthropic is native (see §29).
   `function.arguments` fragments across deltas into complete calls.
 - **Anthropic:** tool calls arrive as `tool_use` content blocks. `content_block_start` opens
   the block; `input_json_delta` events accumulate the `input` JSON.
-- **Ollama:** tool calls arrive as `message.tool_calls` in the NDJSON stream (OpenAI-shaped,
-  per §4.3). Pane MUST parse these. *(Current state: Ollama returns an empty tool-call list
-  unconditionally - native tool calls in the stream are never read. Closing this is required;
-  see the build note.)*
+- **Ollama:** tool calls arrive as `message.tool_calls` in the NDJSON stream, each one complete,
+  usually on a `"done": false` line before the final line (capture in §4A.2.4). Pane MUST collect
+  `message.tool_calls` from **every** stream line, in order. Tool-call ids are unique within a
+  reply: an id Ollama sends is kept, and Pane numbers the others across the whole reply. When
+  Pane sends an earlier tool call back to Ollama, `function.arguments` is a JSON **object**, not
+  the JSON string of the OpenAI wire format, which Ollama refuses.
 
 **Text-fallback rule:**
 
 - After native parsing completes for a response, **if and only if** native parsing yielded
   **zero** tool calls, Pane runs the text-fallback parser over the response text.
 - The fallback fires for **any** provider. It is **not** gated on provider identity.
-  *(Current state: the fallback is gated `is_openclaw` only - an artifact of the early OC
-  prototype, not a principled decision. OR and Ollama models that emit tool calls as text are
-  silently dropped today: the tool never runs and the user sees raw JSON. Remove the gate.)*
 - When the fallback extracts one or more tool calls, the text spans that encoded them are
   stripped from the message before it is displayed or persisted, so the user never sees raw
   tool-call JSON (consistent with §4.4). This applies to a complete call wherever it occurs in
@@ -1049,10 +1048,9 @@ Native parse → 0 tool calls → fallback fires:
   - displayed / persisted text: "I'll create that note for you." (JSON block stripped)
 ```
 
-**Build note (two PRs, one contract):** the Ollama native-parsing fix (`ollama.rs` - read
-`message.tool_calls` from the stream) and the text-fallback de-gating (`commands.rs` - remove
-the `is_openclaw` condition, keep the empty-result guard) are independent code changes and
-will likely land as two PRs. This contract governs both.
+**Build note:** Ollama native parsing and the request shape are in `ai/ollama.rs`
+(`stream_ollama`, #1054). The text fallback is in the agentic loop (`ai/chat.rs`), separate from
+the native parsers, and keeps the empty-result guard.
 
 **Minimum supported versions.** *(#2874 item 63 - Matt's ruling: no version check in the
 app; publish the minimum supported versions here instead.)* Pane does not gate, warn, or block
@@ -2237,6 +2235,32 @@ Not all providers use the same streaming format:
 ```json
 {"model":"llama3.2","message":{"role":"assistant","content":"The"},"done":false}
 {"model":"llama3.2","message":{"role":"assistant","content":""},"done":true,"eval_count":290,"prompt_eval_count":26}
+```
+
+<!-- Ollama tool-call capture (ADR-0023)
+     Stream source: https://github.com/ollama/ollama/blob/v0.8.0/server/routes.go (ChatHandler)
+     Type source: https://github.com/ollama/ollama/blob/v0.8.0/api/types.go (ToolCall, ToolCallFunctionArguments)
+     Ollama version: v0.8.0 (the floor in §4.5.8)
+     Captured: 2027-01-01, read from source, not from a running Ollama
+     Versioning: re-check on an Ollama upgrade that changes tool calling -->
+
+**Ollama tool calls:** with `tools` in the request, each tool call arrives complete in
+`message.tool_calls` on a `"done": false` line with empty `content`, and the final line carries
+none. `arguments` is a JSON object, and v0.8.0 sends no `id`.
+
+```json
+{"model":"llama3.2","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"create_note","arguments":{"title":"Order seeds"}}}]},"done":false}
+{"model":"llama3.2","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}
+```
+
+The next request sends the call and its result back. `arguments` must be an object: Ollama's type
+is a map, so a JSON string is refused.
+
+```json
+{"messages":[
+  {"role":"assistant","content":"","tool_calls":[{"id":"ollama_tool_1","type":"function","function":{"name":"create_note","arguments":{"title":"Order seeds"}}}]},
+  {"role":"tool","content":"Created note","tool_call_id":"ollama_tool_1"}
+]}
 ```
 
 The streaming dispatcher in `commands.rs` routes to the correct parser based on `AiProvider` variant.

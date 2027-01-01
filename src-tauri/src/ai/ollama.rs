@@ -345,6 +345,12 @@ fn format_tools_for_ollama(tools: &[ToolDef]) -> serde_json::Value {
     serde_json::Value::Array(formatted)
 }
 
+/// `parse_ollama_tool_calls_after` for a single line on its own.
+#[cfg(test)]
+pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
+    parse_ollama_tool_calls_after(data, 0)
+}
+
 /// Parse `message.tool_calls` from an Ollama NDJSON chunk.
 ///
 /// Ollama's format is OpenAI-shaped but with two differences from the OpenAI wire format:
@@ -352,7 +358,11 @@ fn format_tools_for_ollama(tools: &[ToolDef]) -> serde_json::Value {
 /// 2. `function.arguments` is a JSON **object**, not a JSON-encoded string.
 ///
 /// Returns a `Vec<ToolCall>` (may be empty if no tool calls are present).
-pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
+///
+/// `earlier` is how many `tool_calls` entries the stream lines before this one
+/// held, so that made-up ids stay unique across the whole reply. Ids Ollama
+/// sends are kept.
+fn parse_ollama_tool_calls_after(data: &serde_json::Value, earlier: usize) -> Vec<ToolCall> {
     let Some(arr) = data["message"]["tool_calls"].as_array() else {
         return vec![];
     };
@@ -366,7 +376,7 @@ pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
         let call_id = call["id"]
             .as_str()
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("ollama_tool_{}", idx + 1));
+            .unwrap_or_else(|| format!("ollama_tool_{}", earlier + idx + 1));
         // arguments may be an object (Ollama native) or a JSON string (OpenAI compat).
         // §4.5.9 (#2874 item 60) PR 4 — mirrors `OpenAIAdapter::extract_tool_calls`
         // (adapter.rs): a string-arguments payload that fails to parse is NEVER
@@ -400,6 +410,37 @@ pub fn parse_ollama_tool_calls(data: &serde_json::Value) -> Vec<ToolCall> {
         });
     }
     result
+}
+
+/// Serialize messages for Ollama's `/api/chat`, with `tool_calls` and
+/// `tool_call_id`. `tool_calls` are stored in canonical format (#395 PR5) and
+/// go out OpenAI-shaped, except that Ollama takes `function.arguments` as an
+/// object and refuses the JSON string the other providers need (#1054).
+fn ollama_wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut msg = json!({
+                "role": m.role,
+                "content": m.content,
+            });
+            if let Some(ref tc) = m.tool_calls {
+                let canonical = super::canonical_format::detect_and_normalize_stored_tool_calls(tc);
+                let mut wire = super::canonical_format::canonical_to_openai_wire(&canonical);
+                let calls = wire.as_array_mut().into_iter().flatten();
+                for (call, item) in calls.zip(canonical.as_array().into_iter().flatten()) {
+                    let params = &item["params"];
+                    call["function"]["arguments"] =
+                        if params.is_object() { params.clone() } else { json!({}) };
+                }
+                msg["tool_calls"] = wire;
+            }
+            if let Some(ref tcid) = m.tool_call_id {
+                msg["tool_call_id"] = json!(tcid);
+            }
+            msg
+        })
+        .collect()
 }
 
 /// Build the JSON request body for Ollama's `/api/chat` streaming endpoint.
@@ -467,26 +508,7 @@ pub async fn stream_ollama<R: tauri::Runtime>(
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     
-    // Serialize messages with tool_calls and tool_call_id support.
-    // tool_calls are stored in canonical format — translate to OpenAI wire here (#395 PR5).
-    // Ollama speaks the OpenAI-compatible tool format (same wire shape as openrouter.rs).
-    let msg_values: Vec<Value> = messages.iter()
-        .map(|m| {
-            let mut msg = json!({
-                "role": m.role,
-                "content": m.content,
-            });
-            if let Some(ref tc) = m.tool_calls {
-                // Translate canonical → OpenAI wire format (#395 PR5)
-                let canonical = super::canonical_format::detect_and_normalize_stored_tool_calls(tc);
-                msg["tool_calls"] = super::canonical_format::canonical_to_openai_wire(&canonical);
-            }
-            if let Some(ref tcid) = m.tool_call_id {
-                msg["tool_call_id"] = json!(tcid);
-            }
-            msg
-        })
-        .collect();
+    let msg_values = ollama_wire_messages(&messages);
     
     let body = build_ollama_chat_body(model, msg_values, tools, max_tokens);
     if !tools.is_empty() {
@@ -520,6 +542,7 @@ pub async fn stream_ollama<R: tauri::Runtime>(
     
     let mut full_text = String::new();
     let mut native_tool_calls: Vec<ToolCall> = Vec::new();
+    let mut tool_call_entries = 0;
     // §4.5.9 (#2874 item 60) — Ollama's cut-off signal is `done_reason` on
     // the terminal NDJSON line (the same line that carries `done: true`).
     let mut done_reason: Option<String> = None;
@@ -560,6 +583,11 @@ pub async fn stream_ollama<R: tauri::Runtime>(
                     }
                 }
                 
+                // §4.5.8: Ollama sends each tool call complete, on any line,
+                // usually one before the `done: true` line (#1054).
+                native_tool_calls.extend(parse_ollama_tool_calls_after(&data, tool_call_entries));
+                tool_call_entries += data["message"]["tool_calls"].as_array().map_or(0, Vec::len);
+                
                 // Check for done: true (final chunk)
                 if data["done"].as_bool() == Some(true) {
                     eprintln!("[OLLAMA-STREAM] Stream complete (done: true)");
@@ -579,16 +607,6 @@ pub async fn stream_ollama<R: tauri::Runtime>(
                         output_tokens
                     );
 
-                    // §4.5.8 — Parse native tool calls from the done chunk.
-                    // Ollama delivers tool_calls as a complete block (not streaming deltas).
-                    native_tool_calls = parse_ollama_tool_calls(&data);
-                    if !native_tool_calls.is_empty() {
-                        eprintln!(
-                            "[OLLAMA-STREAM] Parsed {} native tool call(s)",
-                            native_tool_calls.len()
-                        );
-                    }
-                    
                     break;
                 }
             } else {
@@ -598,6 +616,9 @@ pub async fn stream_ollama<R: tauri::Runtime>(
     }
     
     eprintln!("[OLLAMA-STREAM] Stream complete. full_text len: {}", full_text.len());
+    if !native_tool_calls.is_empty() {
+        eprintln!("[OLLAMA-STREAM] Parsed {} native tool call(s)", native_tool_calls.len());
+    }
 
     let cutoff_signal = ollama_cutoff_signal(done_reason.as_deref());
 
@@ -1261,54 +1282,6 @@ mod tests {
         assert!(body.get("tools").is_none());
     }
 
-    /// Test: Ollama message serialization includes canonical tool_calls as OpenAI wire (#395 PR5, W-2).
-    ///
-    /// Verifies that a ChatMessage with canonical tool_calls produces an OpenAI-compatible
-    /// `tool_calls` array in the serialized message body — not silently dropped.
-    #[test]
-    fn test_ollama_msg_serialization_includes_tool_calls() {
-        use serde_json::json;
-
-        // Canonical tool_calls stored in the message (as written by tool_calls_to_canonical)
-        let canonical_tc = json!([
-            {"id": "call_abc", "name": "create_note", "params": {"title": "Hello"}}
-        ]);
-
-        let msg = ChatMessage {
-            role: "assistant".to_string(),
-            content: "".to_string(),
-            tool_calls: Some(canonical_tc.clone()),
-            tool_call_id: None,
-            content_blocks: None,
-            attachment_ids: None,
-            id: None,
-        };
-
-        // Replicate the stream_ollama serialization logic
-        let mut serialized = json!({
-            "role": msg.role,
-            "content": msg.content,
-        });
-        if let Some(ref tc) = msg.tool_calls {
-            let canonical = crate::ai::canonical_format::detect_and_normalize_stored_tool_calls(tc);
-            serialized["tool_calls"] = crate::ai::canonical_format::canonical_to_openai_wire(&canonical);
-        }
-        if let Some(ref tcid) = msg.tool_call_id {
-            serialized["tool_call_id"] = json!(tcid);
-        }
-
-        // Must include tool_calls in OpenAI wire format
-        let tcs = serialized["tool_calls"].as_array().expect("tool_calls must be present");
-        assert_eq!(tcs.len(), 1, "tool_calls must not be dropped");
-        assert_eq!(tcs[0]["id"], "call_abc");
-        assert_eq!(tcs[0]["type"], "function");
-        assert_eq!(tcs[0]["function"]["name"], "create_note");
-        // arguments must be a valid JSON string
-        let args_str = tcs[0]["function"]["arguments"].as_str().expect("arguments must be a string");
-        let args: serde_json::Value = serde_json::from_str(args_str).expect("arguments must parse as JSON");
-        assert_eq!(args["title"], "Hello", "tool params must survive canonical -> OpenAI wire roundtrip");
-    }
-
     /// Test: Ollama message with tool_call_id (tool result message) serializes correctly.
     #[test]
     fn test_ollama_msg_serialization_tool_call_id() {
@@ -1341,6 +1314,195 @@ mod tests {
         assert_eq!(serialized["tool_call_id"], "call_abc");
         assert!(serialized.get("tool_calls").is_none() || serialized["tool_calls"].as_array().map(|a| a.is_empty()).unwrap_or(false),
             "tool result message must not have tool_calls");
+    }
+}
+
+/// #1054: these drive the real `stream_ollama` against a local server, with
+/// the stream shapes Ollama sends.
+#[cfg(test)]
+mod ollama_tool_calls_1054 {
+    use super::*;
+
+    /// One call on an unfinished line, as Ollama sends it.
+    const CALL_LINE: &str = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"create_note","arguments":{"title":"Order seeds"}}}]},"done":false}"#;
+    const SECOND_CALL_LINE: &str = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"create_project","arguments":{"name":"Garden Plan"}}}]},"done":false}"#;
+    const END_LINE: &str = r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}"#;
+
+    fn message(role: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            content_blocks: None,
+            attachment_ids: None,
+            id: None,
+        }
+    }
+
+    fn ndjson(lines: &[&str]) -> String {
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    async fn run(server: &mockito::ServerGuard, messages: Vec<ChatMessage>) -> (String, Vec<ToolCall>, CutoffSignal) {
+        let app = tauri::test::mock_app();
+        stream_ollama(app.handle(), "s-1054", &server.url(), "m", messages, &[], 100)
+            .await
+            .expect("stream_ollama")
+    }
+
+    async fn reply_to(lines: &[&str]) -> (String, Vec<ToolCall>, CutoffSignal) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_body(ndjson(lines))
+            .create_async()
+            .await;
+        let reply = run(&server, vec![message("user", "go")]).await;
+        mock.assert_async().await;
+        reply
+    }
+
+    /// The request body `stream_ollama` posts for this history.
+    async fn request_for(messages: Vec<ChatMessage>) -> Value {
+        let body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = body.clone();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .match_request(move |request| {
+                *seen.lock().unwrap() = request.utf8_lossy_body().unwrap_or_default().into_owned();
+                true
+            })
+            .with_status(200)
+            .with_body(ndjson(&[END_LINE]))
+            .create_async()
+            .await;
+        run(&server, messages).await;
+        mock.assert_async().await;
+        let sent = body.lock().unwrap().clone();
+        serde_json::from_str(&sent).expect("request body is JSON")
+    }
+
+    fn names(calls: &[ToolCall]) -> Vec<&str> {
+        calls.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    fn ids(calls: &[ToolCall]) -> Vec<&str> {
+        calls.iter().map(|c| c.call_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn t1_a_call_before_the_final_line_is_returned() {
+        let (_, calls, _) = reply_to(&[CALL_LINE, END_LINE]).await;
+        assert_eq!(names(&calls), ["create_note"]);
+        assert_eq!(calls[0].params, json!({"title": "Order seeds"}));
+    }
+
+    #[tokio::test]
+    async fn t2_text_then_a_call_keeps_both() {
+        let text = r#"{"message":{"role":"assistant","content":"On it."},"done":false}"#;
+        let (reply, calls, _) = reply_to(&[text, CALL_LINE, END_LINE]).await;
+        assert_eq!(reply, "On it.");
+        assert_eq!(names(&calls), ["create_note"]);
+    }
+
+    #[tokio::test]
+    async fn t3_calls_on_separate_lines_keep_order_and_get_different_ids() {
+        let (_, calls, _) = reply_to(&[CALL_LINE, SECOND_CALL_LINE, END_LINE]).await;
+        assert_eq!(names(&calls), ["create_note", "create_project"]);
+        assert_eq!(ids(&calls), ["ollama_tool_1", "ollama_tool_2"]);
+    }
+
+    #[tokio::test]
+    async fn t3_ids_that_ollama_sends_are_kept() {
+        let with_id = r#"{"message":{"content":"","tool_calls":[{"id":"call_a","function":{"name":"navigate","arguments":{}}}]},"done":false}"#;
+        let (_, calls, _) = reply_to(&[with_id, CALL_LINE, END_LINE]).await;
+        assert_eq!(ids(&calls), ["call_a", "ollama_tool_2"]);
+    }
+
+    #[tokio::test]
+    async fn t3_a_skipped_entry_does_not_cause_a_repeated_id() {
+        let nameless = r#"{"message":{"content":"","tool_calls":[{"function":{"arguments":{}}},{"function":{"name":"navigate","arguments":{}}}]},"done":false}"#;
+        let (_, calls, _) = reply_to(&[nameless, CALL_LINE, END_LINE]).await;
+        assert_eq!(ids(&calls), ["ollama_tool_2", "ollama_tool_3"]);
+    }
+
+    #[tokio::test]
+    async fn t4_two_calls_on_one_unfinished_line_are_both_returned() {
+        let two = r#"{"message":{"content":"","tool_calls":[{"function":{"name":"create_project","arguments":{}}},{"function":{"name":"create_note","arguments":{}}}]},"done":false}"#;
+        let (_, calls, _) = reply_to(&[two, END_LINE]).await;
+        assert_eq!(names(&calls), ["create_project", "create_note"]);
+        assert_eq!(ids(&calls), ["ollama_tool_1", "ollama_tool_2"]);
+    }
+
+    #[tokio::test]
+    async fn t5_a_call_before_a_cut_off_final_line_is_returned_as_cut_off() {
+        let cut = r#"{"message":{"content":""},"done":true,"done_reason":"length"}"#;
+        let (_, calls, signal) = reply_to(&[CALL_LINE, cut]).await;
+        assert_eq!(names(&calls), ["create_note"]);
+        assert_eq!(signal, CutoffSignal::ConfirmedCutoff);
+    }
+
+    #[tokio::test]
+    async fn t6_an_earlier_call_goes_back_with_object_arguments() {
+        let mut assistant = message("assistant", "");
+        assistant.tool_calls = Some(json!([
+            {"id": "call_abc", "name": "create_note", "params": {"title": "Hello"}},
+            {"id": "call_def", "name": "navigate", "params": null}
+        ]));
+        let mut result = message("tool", "Created note");
+        result.tool_call_id = Some("call_abc".to_string());
+
+        let body = request_for(vec![message("user", "go"), assistant, result]).await;
+
+        let calls = &body["messages"][1]["tool_calls"];
+        assert_eq!(calls.as_array().map(Vec::len), Some(2));
+        assert_eq!(calls[0]["id"], "call_abc");
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "create_note");
+        assert_eq!(calls[0]["function"]["arguments"], json!({"title": "Hello"}));
+        assert_eq!(calls[1]["function"]["arguments"], json!({}));
+        assert_eq!(
+            body["messages"][2],
+            json!({"role": "tool", "content": "Created note", "tool_call_id": "call_abc"})
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_a_call_on_the_final_line_is_returned_once() {
+        let last = r#"{"message":{"content":"","tool_calls":[{"function":{"name":"create_note","arguments":{}}}]},"done":true,"done_reason":"stop"}"#;
+        let (_, calls, _) = reply_to(&[last]).await;
+        assert_eq!(names(&calls), ["create_note"]);
+    }
+
+    #[tokio::test]
+    async fn p2_a_text_reply_is_unchanged() {
+        let first = r#"{"message":{"content":"Hello"},"done":false}"#;
+        let second = r#"{"message":{"content":" world"},"done":false}"#;
+        let (reply, calls, signal) = reply_to(&[first, second, END_LINE]).await;
+        assert_eq!(reply, "Hello world");
+        assert!(calls.is_empty());
+        assert_eq!(signal, CutoffSignal::ConfirmedNormalStop);
+    }
+
+    #[tokio::test]
+    async fn p3_a_final_line_cut_across_two_writes_is_rejoined() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/chat")
+            .with_status(200)
+            .with_chunked_body(|w| {
+                w.write_all(br#"{"message":{"content":"","tool_calls":[{"function":{"name":"crea"#)?;
+                w.flush()?;
+                w.write_all(b"te_note\",\"arguments\":{}}}]},\"done\":true}\n")
+            })
+            .create_async()
+            .await;
+        let (_, calls, _) = run(&server, vec![message("user", "go")]).await;
+        mock.assert_async().await;
+        assert_eq!(names(&calls), ["create_note"]);
     }
 }
 

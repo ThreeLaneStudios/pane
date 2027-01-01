@@ -149,6 +149,27 @@ export function mockOllamaReply(body, now = new Date()) {
   };
 }
 
+// #1054: the two things real Ollama does that the stand-in must do too.
+
+/** The NDJSON lines for one reply, as objects. Tool calls arrive on a
+ * `done:false` line and the final line is empty; text is one final line. */
+export function mockOllamaLines(message) {
+  const end = { done: true, done_reason: 'stop' };
+  if (!message.tool_calls?.length) return [{ message, ...end }];
+  return [
+    { message, done: false },
+    { message: { role: 'assistant', content: '' }, ...end },
+  ];
+}
+
+/** The HTTP 400 body for a request Ollama would refuse, else `null`. Ollama
+ * takes `function.arguments` as an object only, never as a JSON string. */
+export function mockOllamaRefusal(body) {
+  const calls = (body?.messages ?? []).flatMap((m) => m?.tool_calls ?? []);
+  if (!calls.some((c) => typeof c?.function?.arguments === 'string')) return null;
+  return { error: 'json: cannot unmarshal string into tool call arguments, which must be an object' };
+}
+
 /** `/api/embed`: one vector per string, the same for the same text, never all
  * zero. `null` when the body carries no text. */
 export function mockOllamaEmbed(body) {
