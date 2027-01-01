@@ -357,6 +357,11 @@
   // "connected" status for both now comes from `ssProviderOptions` directly.
   let ssEndpoint = $state('http://localhost:11434');
   let ssModel = $state('');
+  // Set once the user changes a choice, so the late read in loadAiConfig()
+  // does not put the saved value back over it (#1435).
+  let ssToggled = false;
+  let ssPicked = false;
+  let ssEndpointTyped = false;
   // Status payload from embeddings://status event or durable DB read
   let ssStatus = $state<{
     stage: string;
@@ -1094,13 +1099,13 @@
       // Live transitions come from the embeddings://status event listener above.
       try {
         const ssEnabledResult = await invoke('get_ai_setting', { key: 'embeddings_enabled' }) as string | null;
-        ssEnabled = ssEnabledResult === 'true';
+        if (!ssToggled) ssEnabled = ssEnabledResult === 'true';
 
         const ssEngineResult = await invoke('get_ai_setting', { key: 'embeddings_engine' }) as string | null;
-        if (ssEngineResult) ssProvider = ssEngineResult;
+        if (ssEngineResult && !ssPicked) ssProvider = ssEngineResult;
 
         const ssModelResult = await invoke('get_ai_setting', { key: 'embeddings_model' }) as string | null;
-        if (ssModelResult) ssModel = ssModelResult;
+        if (ssModelResult && !ssPicked) ssModel = ssModelResult;
 
         // Read durable terminal status for mount-time reconciliation
         const ssStatusResult = await invoke('get_ai_setting', { key: 'embeddings_status' }) as string | null;
@@ -1124,16 +1129,16 @@
         // `embeddings_api_key` is retired entirely (was plaintext — the
         // credential-handling defect C50 fixed).
         const savedEmbedEndpoint = await invoke('get_ai_setting', { key: 'embeddings_endpoint' }) as string | null;
-        if (savedEmbedEndpoint) {
+        if (savedEmbedEndpoint && !ssEndpointTyped) {
           ssEndpoint = savedEmbedEndpoint;
         }
         // Endpoint fallback: if no card endpoint saved yet, fall back to primary provider endpoint.
-        if (!savedEmbedEndpoint && ssEndpoint === 'http://localhost:11434' && endpoint && endpoint !== 'http://localhost:11434') {
+        if (!ssEndpointTyped && !savedEmbedEndpoint && ssEndpoint === 'http://localhost:11434' && endpoint && endpoint !== 'http://localhost:11434') {
           ssEndpoint = endpoint;
         }
 
         // Populate model list if a provider is already configured
-        if (ssEnabled && ssProvider) {
+        if (ssEnabled && ssProvider && !ssLoadingModels && ssModels.length === 0) {
           await loadEmbeddingModels();
         }
       } catch (e) {
@@ -1358,6 +1363,7 @@
 
   /// Toggle semantic search on/off and persist to DB.
   async function handleSsToggle() {
+    ssToggled = true;
     ssEnabled = !ssEnabled;
     try {
       await invoke('set_ai_setting', { key: 'embeddings_enabled', value: ssEnabled ? 'true' : 'false' });
@@ -1590,6 +1596,7 @@
 
   /// Handle provider dropdown change — show confirm modal if an index already exists.
   async function handleSsProviderChange(newProvider: string) {
+    ssPicked = true;
     if (ssProvider && ssProvider !== newProvider && ssStatus?.stage === 'ready') {
       // An index exists under the current provider — confirm before clearing it
       ssPendingProvider = newProvider;
@@ -3191,7 +3198,7 @@
                         provider={ssProvider}
                         selectedModel={ssModel}
                         placeholder={ssProvider === 'venice' ? "Search models… (e.g. text-embedding-bge-m3)" : "Search models… (e.g. text-embedding-3-small)"}
-                        onSelect={async (modelId: string) => { ssModel = modelId; }}
+                        onSelect={async (modelId: string) => { ssPicked = true; ssModel = modelId; }}
                       />
                     {/if}
                   </div>
@@ -3206,7 +3213,7 @@
                     <div class="form-row-sublabel">Your Ollama server URL</div>
                   </div>
                   <div class="form-row-right" style="flex:1;max-width:300px">
-                    <input type="text" class="input input-wide" bind:value={ssEndpoint} placeholder="http://localhost:11434" />
+                    <input type="text" class="input input-wide" bind:value={ssEndpoint} oninput={() => { ssEndpointTyped = true; }} placeholder="http://localhost:11434" />
                   </div>
                 </div>
                 <!-- Embedding model picker -->
@@ -3226,7 +3233,7 @@
                         provider={ssProvider}
                         selectedModel={ssModel}
                         placeholder="Search models… (e.g. nomic-embed-text)"
-                        onSelect={async (modelId: string) => { ssModel = modelId; }}
+                        onSelect={async (modelId: string) => { ssPicked = true; ssModel = modelId; }}
                       />
                     {:else}
                       <div style="flex:1;font-size:13px;color:rgba(255,255,255,0.3);padding:8px 12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.05);border-radius:6px">

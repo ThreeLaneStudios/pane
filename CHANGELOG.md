@@ -8,6 +8,7 @@ Format: [Semantic Versioning](https://semver.org/). Each entry includes the vers
 
 ## [Unreleased]
 
+- Fixed: In Settings, Semantic Search no longer reloads its model list or puts back old values if you change it while the page is still loading. (#1435)
 - Fixed: Pressing "=" in an empty cell below or beside a sheet's data now opens the editor, so you can type a formula there. It no longer shows an error or leaves an extra blank row. (#643)
 - Fixed: In New Session, making a crew agent the captain now removes it from the crew, so the count and the pictures at the bottom are right. (#704)
 - Fixed: On Linux, the checkboxes in a connection's tool list are now outlined boxes that fill in when ticked. They used to look like solid black squares. (#1420)
