@@ -28,6 +28,7 @@ async function pickModel(tauriPage: TauriPage, model: string): Promise<void> {
   await tauriPage.dispatchEvent(`[data-testid="model-option-${model}"]`, 'mousedown');
 }
 const MODEL_ID = 'llama3.2';
+const PREREQUISITE = `**Before you start:** Ollama installed and running, with a model pulled.`;
 const COMPOSER = 'textarea.message-input';
 // Lesson 2's own "Try it" sentence.
 const ASK = 'Create a project called Test, with a note called First note.';
@@ -137,6 +138,7 @@ const journey: Journey = {
   name: 'getting-started',
   title: 'Getting Started: What to Do First',
   docsSection: 'Getting started',
+  prerequisite: PREREQUISITE,
   steps,
 };
 
